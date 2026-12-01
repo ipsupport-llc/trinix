@@ -5,6 +5,7 @@
  * The map is docs/ISA-RV64.md "Devices". The shared devices are used
  * under m->dev; device IRQs go to hart 0, as trivm's do. */
 #include "rv64.h"
+#include "../disk.h"
 #include "../slirp/nic.h"
 #include <stdlib.h>
 
@@ -79,10 +80,15 @@ static int con_size(int cols)
 static void blk_cmd(RV *rv, int64_t cmd)
 {
     Machine *m = rv->m;
+    if (cmd == 0) {                             /* flush: the image onto the host's disk (../disk.c) */
+        rv->blk_stat = disk_flush(m->disk, "guest");
+        return;
+    }
     uint8_t *p = rv_ram(rv, rv->blk_buf, DISK_SECT);
     rv->blk_stat = -1;
-    if (!m->disk || !cmd || !p || rv->blk_sect >= m->disk_sects) return;
+    if (!m->disk || !p || rv->blk_sect >= m->disk_sects) return;
     if (fseeko(m->disk, (off_t)(rv->blk_sect * DISK_SECT), SEEK_SET)) return;
+    if (cmd < 0) disk_written();
     if (cmd > 0 ? fread(p, DISK_SECT, 1, m->disk) != 1
                 : fwrite(p, DISK_SECT, 1, m->disk) != 1 || fflush(m->disk)) return;
     rv->blk_stat = 0;

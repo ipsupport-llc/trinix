@@ -8,6 +8,7 @@
 | /bin, /sbin, /lib | links to /usr/bin, /usr/sbin, /usr/lib |
 | /usr/src | the sources trinix rebuilds itself from (chapter 7) |
 | /usr/share/doc | the greeting (`welcome`), examples (`examples/`), this handbook (`handbook/`) and the reference (`reference/`) |
+| /usr/share/licenses | trinix's license and NOTICE, and the license of each program by others in the base (and of TriLM, the model trivm can download); a package's is in /pkg/share/licenses, and screen's screen.SOURCE there says where its source is |
 | /etc | the machine's settings: users, rc.conf, the host name. /etc/rc.d and /etc/defaults are links into the base |
 | /home | users' homes; root's is /root |
 | /var | data that changes: /var/www (httpd), /var/db/nn (neural networks' weights), /var/log, /var/run |

@@ -6,7 +6,7 @@ else comes as packages, which `pkg` installs into /pkg, never into
 
 ## Using pkg
 
-    pkg list                    # what is installed (the disk comes with kilo and screen)
+    pkg list                    # what is installed (the disk comes with awk, diff, kilo, patch and screen)
     pkg update                  # fetch the list of packages for this release
     pkg search                  # all of them; pkg search WORD: those with WORD
     pkg info fortune            # one package: version, license, size
@@ -19,6 +19,23 @@ else comes as packages, which `pkg` installs into /pkg, never into
     pkg gc                      # leftovers and the download cache
 
 Installing and removing need root (`su`, chapter 4).
+
+## The packages on a new disk
+
+A new disk comes with these installed (pkg/default); they are packages
+like any other, so `pkg upgrade` updates them and `pkg remove` takes
+them away:
+
+| package | what |
+|---|---|
+| awk | The One True Awk, the second edition: `awk '{ print $2 }' FILE`, `awk -F: '$3 >= 1000 { print $1 }' /etc/passwd`; characters, not bytes, in `length`, `substr` and the regular expressions |
+| diff | trinix's own diff: `diff -u OLD NEW`, `-c`, `-e` for ed, `-r` and `-N` for directories, `-q`; `-i` knows the case of every script |
+| patch | OpenBSD's patch: `patch -p1 < CHANGES`, `-R` to take one back; it reads what `diff -u` and the host's diff write |
+| kilo | a small editor (chapter 3) |
+| screen | windows that keep running when you detach (chapter 3) |
+
+diff and patch take their options before the file names (`diff -u a
+b`, not `diff a b -u`).
 
 ## Where things go
 

@@ -108,3 +108,4 @@ echo "readonly-prefix-status=$?"
 "$sh_under_test" -c 'set -u; echo "bang=$!"' 2>/dev/null
 echo "unset-bang-status=$?"
 "$sh_under_test" -c 'echo "bang-default=${!:-none}"'
+"$sh_under_test" -c '(exit 3) & p=$!; set -m; sleep 1; wait $p; echo "wait-before-m=$?"' 2>/dev/null

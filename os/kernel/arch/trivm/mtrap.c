@@ -49,15 +49,16 @@ void arch_thread_frame(struct proc *p, long pc, long sp)
     p->tf[TF_ST] = ESTAT_USER;
 }
 
-/* enter handler h for sig: the whole frame, then the signal number, go
- * on the user stack, and the handler returns into the process's
- * trampoline (libc's __sigtramp), which calls sigreturn. -1: the stack
- * cannot take it. */
-int arch_sig_push(struct proc *p, int sig, long h)
+/* enter handler h for sig: the signal mask to restore (a word), below
+ * it the whole frame, then the signal number go on the user stack, and
+ * the handler returns into the process's trampoline (libc's
+ * __sigtramp), which calls sigreturn. -1: the stack cannot take it. */
+int arch_sig_push(struct proc *p, int sig, long h, long mask)
 {
-    long sp = p->tf[TF_SP] - TF_WORDS * WORD;
+    long sp = p->tf[TF_SP] - (TF_WORDS + 1) * WORD;
     long argw = sig;
     if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0 ||
+        copyout(p, sp + TF_WORDS * WORD, (char *)&mask, WORD) < 0 ||
         copyout(p, sp - WORD, (char *)&argw, WORD) < 0)
         return -1;
     p->tf[TF_SP] = sp - WORD;
@@ -67,13 +68,15 @@ int arch_sig_push(struct proc *p, int sig, long h)
     return 0;
 }
 
-/* sigreturn: the frame sits one word above sp (above the argument). Of
- * ESTAT only the flag comes back; -1: it cannot be read */
-int arch_sig_pop(struct proc *p)
+/* sigreturn: the frame sits one word above sp (above the argument), the
+ * mask above it. Of ESTAT only the flag comes back; -1: it cannot be
+ * read */
+int arch_sig_pop(struct proc *p, long *mask)
 {
-    long saved[TF_WORDS];
+    long saved[TF_WORDS + 1];
     long sp = p->tf[TF_SP];
-    if (copyin(p, (char *)saved, sp + WORD, TF_WORDS * WORD) < 0) return -1;
+    if (copyin(p, (char *)saved, sp + WORD, (TF_WORDS + 1) * WORD) < 0) return -1;
+    *mask = saved[TF_WORDS];
     long nz = saved[TF_ST] - ESTAT_USER;                       /* keep only the flag */
     if (nz < -1 || nz > 1) nz = 0;
     for (int i = 1; i < TF_PC + 1; i++) p->tf[i] = saved[i];   /* r1..pc */

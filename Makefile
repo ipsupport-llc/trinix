@@ -41,8 +41,8 @@ $(OUT):
 	@mkdir -p $(OUT)
 
 # ---------------- host toolchain ----------------
-EMU      = emulator/src/main.c emulator/src/host/posix.c $(wildcard emulator/src/trivm/*.c emulator/src/rv64/*.c emulator/src/slirp/*.c)
-EMUH     = emulator/src/host.h $(wildcard emulator/src/*/*.h) os/include/sys/boot.h
+EMU      = emulator/src/main.c emulator/src/disk.c emulator/src/host/posix.c $(wildcard emulator/src/trivm/*.c emulator/src/rv64/*.c emulator/src/slirp/*.c)
+EMUH     = emulator/src/host.h emulator/src/disk.h $(wildcard emulator/src/*/*.h) os/include/sys/boot.h
 TRC_SRC  = $(wildcard tools/trc/*.c tools/trc/trivm/*.c tools/trc/rv64/*.c)
 TRC_HDR  = $(wildcard tools/trc/*.h tools/trc/*/*.h)
 TAS_SRC  = tools/tas/tas.c tools/tas/trivm.c tools/tas/rv64.c tools/tas/rv64d.c tools/tas/rv64f.c tools/trc/cval.c
@@ -139,10 +139,10 @@ OSHDRS   = $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os
 # libc's C files (the machine's from os/lib/arch/MACHINE when it has
 # them); LIBC_ASM, LIBC_SKIP (names that are another machine's) and
 # LIBC_MORE (names only this machine has) come from its Makefile.inc
-LIBC_ALL = string ctype stdlib stdio printf pthread unix unix2 crypt time signal pwd posix syslog libgen locale strings glob regex rt rt64 fp math termcap tfconv fpconv tbytes tnn tlm tlmtok tlmpar socket tyrt tylist tylib tylm tyexc tybytes tynet tyio tyhttp tygc tydict tyfile tyos typroc tyjson scanf
+LIBC_ALL = string ctype wctype stdlib stdio printf pthread unix unix2 crypt time signal mman sem spawn ftw wordexp pwd posix syslog libgen locale strings glob regex rt rt64 fp math termcap tfconv fpconv tbytes tnn tlm tlmtok tlmpar socket tyrt tylist tylib tylm tyexc tybytes tynet tyio tyhttp tygc tydict tyfile tyos typroc tyjson scanf utmpx
 LIBC_C   = $(filter-out $(LIBC_SKIP),$(LIBC_ALL)) $(LIBC_MORE)
 LIBC_OBJ = $(patsubst %,$(OSO)/lib/%.o,$(LIBC_ASM) $(LIBC_C))
-KERN_C   = main bootinfo mem pmap proc thread trap mtrap exec binfmt bio fs file fd ktab tty pty sysfile sysproc flock signal dev random procfs mdev sysctl core smp module net usock $(KERN_BUILTIN)
+KERN_C   = main bootinfo mem pmap mmap proc thread trap mtrap exec binfmt bio fs file fd ktab tty pty sysfile sysproc flock fifo signal sigctl dev random procfs mdev sysctl core smp module net usock $(KERN_BUILTIN)
 KERN_OBJ = $(OSO)/kernel/entry.o $(patsubst %,$(OSO)/kernel/%.o,$(KERN_C)) $(KERN_MORE)
 # the same links as source paths, in link order, for os/gensrcmk.sh (the
 # build inside trinix): a name's source is NAME.tas or NAME.c in the
@@ -184,8 +184,19 @@ SELF     = $(patsubst tools/%.c,$(OSO)/usr/%.$(X),$(SELF_C)) $(OSO)/usr/tas.$(X)
 # a program links crt0, its objects and libc (the machine's base address)
 PLINK    = $(TLD) $(PROG_LDFLAGS) -o $@ $(OSO)/lib/crt0.o
 
+# the manual (man(7)): man/manN/*.md are ours; the ports' own troff
+# pages (NAME_MAN in their Makefile.trinix) become pages of the same
+# shape in $(OUT)/man, for every machine, with PAGE.trinix.md beside each
+PORTMAN  = $(foreach p,$(PORTS),$(addprefix ports/$(p)/,$($(p)_MAN)))
+MANSTAMP = $(OUT)/man/.stamp
+
 buildkernel: $(KERNEL) $(BOOT)
-buildworld: $(OSO)/lib/libc.a $(OSO)/lib/crt0.o $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGPROGS) $(PKGBIN) $(OSO)/src.mk
+buildworld: $(OSO)/lib/libc.a $(OSO)/lib/crt0.o $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGPROGS) $(PKGBIN) $(OSO)/src.mk $(MANSTAMP)
+
+$(MANSTAMP): man/troff2md.py $(PORTMAN) $(addsuffix .trinix.md,$(PORTMAN))
+	@mkdir -p $(OUT)/man
+	python3 man/troff2md.py $(OUT)/man $(PORTMAN)
+	@touch $@
 
 # kernel modules: compiled against the kernel's headers, linked by insmod
 MODHDRS  = os/kernel/kernel.h os/kernel/klimits.h os/kernel/net.h $(wildcard os/kernel/arch/*/*.h) $(wildcard os/modules/*.h os/modules/*/*.h)
@@ -280,7 +291,7 @@ endef
 $(foreach p,$(PORTS),$(eval $(call PORT_RULES,$(p))))
 
 define PKG_RULES
-$(OSO)/pkg/$(1)/%.tas: pkg/src/$(1)/%.c $(OSHDRS) $(OUT)/trc
+$(OSO)/pkg/$(1)/%.tas: pkg/src/$(1)/%.c $(wildcard pkg/src/$(1)/*.h) $(OSHDRS) $(OUT)/trc
 	@mkdir -p $$(dir $$@)
 	$(TRC) -o $$@ $$<
 $(OSO)/pkg/$(1)/$(1).$(X): $(patsubst pkg/src/$(1)/%.c,$(OSO)/pkg/$(1)/%.o,$(wildcard pkg/src/$(1)/*.c)) $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
@@ -305,7 +316,7 @@ $(PKGBIN): $(OSO)/pkg/pkg.o $(OSO)/ports/sqlite/libsqlite3.a $(OSO)/ports/tls/li
 # install.sh takes the default packages from and trinix.sh serves
 MIRROR_STAMP = $(OSO)/.mirror
 mirror: $(MIRROR_STAMP)
-$(MIRROR_STAMP): $(PKGPROGS) $(PORTPROGS) $(OUT)/tfs pkg/mkmirror.py pkg/ed25519.py os/release $(wildcard pkg/recipes/*.recipe pkg/src/*/*)
+$(MIRROR_STAMP): $(PKGPROGS) $(PORTPROGS) $(MANSTAMP) $(wildcard man/*/*.md) $(OUT)/tfs pkg/mkmirror.py pkg/ed25519.py os/release $(wildcard pkg/recipes/*.recipe pkg/src/*/*)
 	python3 pkg/mkmirror.py --machine $(MACHINE)
 	@touch $@
 .PHONY: mirror
@@ -373,7 +384,7 @@ $(KERNEL): $(KERN_OBJ) $(OUT)/tld
 image: $(INSTALLED)
 
 $(INSTALLED): $(KERNEL) $(BOOT) $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGBIN) $(MIRROR_STAMP) $(OSO)/lib/libc.a $(OSO)/lib/crt0.o \
-                   $(OUT)/tfs os/mkdisk.sh os/install.sh $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os/etc/* os/share/*/* os/share/*/*/* docs/*.md docs/handbook/*.md ports/*/install.trinix nn/*.tnn nn/*.txt)
+                   $(OUT)/tfs os/mkdisk.sh os/install.sh $(MANSTAMP) $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os/etc/* os/share/*/* os/share/*/*/* docs/*.md docs/handbook/*.md man/*/*.md ports/*/install.trinix nn/*.tnn nn/*.txt)
 	@if pgrep -f "[t]rivm .*-d $(DISK)( |$$)" >/dev/null; then \
 	   echo "$(DISK) is in use by a running trivm: not installing into it (quit it first, Ctrl-])"; exit 1; fi
 	@if [ ! -f $(DISK) ]; then echo "creating $(DISK)"; MACHINE=$(MACHINE) sh os/mkdisk.sh $(DISK); \

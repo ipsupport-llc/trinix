@@ -149,6 +149,32 @@ and the same hash.
   and `file` lines saying which built file goes where in the package.
   The programs themselves are built by the Makefile like the base's
   (ports/NAME or pkg/src/NAME), for each machine.
+- **Licenses:** every package carries its license text as
+  `file = share/licenses/NAME TEXT` and `link = share/licenses/NAME`:
+  a port's text as licenses/components names it, or LICENSE for a
+  package of trinix's own; `license =` is the same SPDX expression as
+  the manifest's (licenses/check.py checks both). A GPL package also
+  has `source = share/licenses/NAME.SOURCE` (and its link): mkmirror
+  writes that file, which says where the package's Corresponding
+  Source is. Given $TRINIX_SOURCE_COMMIT and $TRINIX_SOURCE_URL (a
+  release's build sets them) it names the commit the package was built
+  from and the archive of that source tree, which the mirror keeps
+  under src/ for as long as it offers the package (GPL-3.0 section
+  6(d)); without them it says the package was built from a development
+  tree. When the release's index already lists the same
+  version-revision and its package, less that note, is the same as the
+  new build, the old package stays (from out/mirror/files or, in a
+  release's build, $TRINIX_PREVIOUS_MIRROR, checked against the
+  index's hash): its note names the older commit's source, which the
+  mirror keeps, and `pkg upgrade` fetches screen only when it changed.
+- **Manual pages:** a package carries the pages of its commands (man(7)
+  for the form), each as a file and a link of its own:
+  `file = share/man/man1/NAME.md man/man1/NAME.md` and
+  `link = share/man/man1/NAME.md` (a port's converted troff page is
+  `out/man/man1/NAME.md`). They appear in /pkg/share/man, which man
+  searches after /usr/share/man; install.sh leaves a page a recipe
+  names out of the base. The man suite checks that every program in
+  /pkg/bin of a new disk has one.
 - `make mirror` (pkg/mkmirror.py) builds the package files of every
   recipe for both machines, writes out/mirror (the tree above) and
   signs each index with out/pkg-key (made on the first run; the public

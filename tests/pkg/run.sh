@@ -37,7 +37,7 @@ srv=$!
 guest=
 trap 'kill $srv $guest 2>/dev/null; wait $srv 2>/dev/null; rm -f $D $D.new' EXIT
 i=0
-while [ ! -s $O/port ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ ! -s $O/port ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 PORT=$(cat $O/port)
 printf 'mirror http://mirror.trinixos.com:%s/\n' $PORT > $O/pkg.conf
 out/tfs put $D $O/pkg.conf /etc/pkg.conf

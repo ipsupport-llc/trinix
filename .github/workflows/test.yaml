@@ -32,8 +32,22 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends build-essential clang zstd openssl
+          # the emulator answers a guest's ping through an unprivileged ICMP
+          # socket (emulator/src/slirp): allow them for every group
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - name: tools (macOS)
         if: runner.os == 'macOS'
         run: brew install coreutils        # timeout
       - run: make -j4 toolchain
       - run: make test
+      - name: the suites' logs, when one fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: |
+            out/test-logs/
+            out/test-*/*.log
+            out/test-*/*.got
+          if-no-files-found: ignore
+          retention-days: 14

@@ -6,8 +6,9 @@
  * loads its segments).
  *
  * The kernel goes into the slot that is not running now (kernel.bootslot),
- * with its checksum, and only then does one write of the boot block make
- * that slot the active one, on trial: the BIOS boots it next, and falls
+ * with its checksum, and only then (fsync: on the host's disk first) does
+ * one write of the boot block, fsynced too, make that slot the active
+ * one, on trial: the BIOS boots it next, and falls
  * back to the other slot if it fails its checksum or never reaches a good
  * start (init confirms one) within the boot block's tries. MAP, the
  * kernel's symbols, is copied to /boot/kernel.<slot>.map for insmod. */
@@ -161,8 +162,9 @@ int main(int argc, char **argv)
     bb[BB_LOAD] = load;
     bb[BB_ENTRY] = entry;
     bb[BB_TRIES] = 0;
+    if (fsync(disk) < 0) { perror("/dev/disk"); return 1; }   /* the kernel on the host's disk before the switch */
     lseek(disk, 0, SEEK_SET);                /* the one write that switches */
-    if (write(disk, (char *)bb, BLOCK) != BLOCK) { perror("/dev/disk"); return 1; }
+    if (write(disk, (char *)bb, BLOCK) != BLOCK || fsync(disk) < 0) { perror("/dev/disk"); return 1; }
     char map[32];                            /* this slot's symbols, for insmod */
     snprintf(map, sizeof map, "/boot/kernel.%c.map", (int)('A' + t));
     if (argc == 3) { if (copy(argv[2], map) < 0) perror(map); }

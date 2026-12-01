@@ -20,7 +20,7 @@ python3 -I tests/inet/inet.py $O &
 hosts=$!
 trap 'kill "$hosts" 2>/dev/null; wait "$hosts" 2>/dev/null; rm -f "$D" "$D.new"' EXIT
 i=0
-while [ ! -s $O/ports ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ ! -s $O/ports ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 read http < $O/ports || exit 1
 # wait in trinix until a port listens (netstat), then go on
 listening() { printf 'while ! netstat | grep -q "[*]:%s "; do :; done; echo listening-%s\n?^listening-%s$\n' $1 $1 $1; }
@@ -39,17 +39,17 @@ ping -c 2 127.0.0.1
 ping -c 2 10.0.2.2
 # Plain nc sends bytes. The UDP case below also checks the tryte view.
 seq 1 25000 > /tmp/a
-nc -l 7777 > /tmp/got &
+nc -l 7777 < /dev/null > /tmp/got &
 $(listening 7777)
 nc localhost 7777 < /tmp/a; wait; cmp /tmp/a /tmp/got && echo SAME""-LO
 $udp_setup
-nc -l -u $udp_flags -w 3 7778 > /tmp/u &
+nc -l -u $udp_flags -w 3 7778 < /dev/null > /tmp/u &
 $(listening 7778)
 nc -u $udp_flags localhost 7778 < /tmp/t; wait; cmp /tmp/t /tmp/u && echo SAME""-UDP
 wget -q -O - http://10.0.2.2:$http/hi.txt
 wget -q -O /tmp/big.txt http://host:$http/big.txt; wc -l < /tmp/big.txt
 mkdir /tmp/www; echo guest page > /tmp/www/g.txt; cp /bin/sh /tmp/www/sh
-nc -l 9999 > /tmp/hostsays &
+nc -l 9999 < /dev/null > /tmp/hostsays &
 httpd -p 8080 -d /tmp/www &
 $(listening 8080)
 wget -q -O /tmp/sh3 http://127.0.0.1:8080/sh; cmp /tmp/sh3 /bin/sh && echo SAME""-EXE

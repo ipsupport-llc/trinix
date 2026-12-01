@@ -57,8 +57,8 @@ if [ -n "$UPDATE" ]; then                          # write the idle tree, all of
     echo "install: updating base tree $idle (the running one is ${cur:-A})"
 fi
 for d in /usr/bin /usr/sbin /usr/lib /usr/lib/modules /usr/include /usr/src /usr/share /usr/share/doc \
-         /usr/share/doc/examples /usr/share/doc/handbook /usr/share/doc/reference /usr/share/nn \
-         /usr/share/pkg /usr/share/pkg/keys \
+         /usr/share/doc/examples /usr/share/doc/handbook /usr/share/doc/reference /usr/share/man /usr/share/nn \
+         /usr/share/pkg /usr/share/pkg/keys /usr/share/licenses \
          /usr/etc /usr/etc/defaults /usr/etc/rc.d; do
     $T mkdir $IMG $d
 done
@@ -111,6 +111,22 @@ for f in docs/OS.md docs/NET.md docs/ISA.md docs/ISA-RV64.md docs/TOOLCHAIN.md d
          docs/TRYTON-MEMORY.md; do
     put $f /usr/share/doc/reference/$(basename $f)
 done
+# the manual (man(7)): our pages and the ports' converted ones (make
+# buildworld: out/man), less those a package ships (pkg/recipes)
+for d in man/man[1-9] $OUT/man/man[1-9]; do
+    [ -d $d ] || continue
+    $T mkdir $IMG /usr/share/man/${d##*/}
+    for f in $d/*.md; do
+        grep -q "share/man/${d##*/}/${f##*/} " pkg/recipes/*.recipe && continue
+        put $f /usr/share/man/${d##*/}/${f##*/}
+    done
+done
+# the licenses (licenses/README.md): trinix's, and the text of each
+# component of the base by others (and of a model it offers), as
+# licenses/check.py reads licenses/components; a package carries its own
+python3 -I licenses/check.py --disk $MACHINE > $IMG.lic || { echo "install: licenses/check.py failed"; rm -f $IMG.lic; exit 1; }
+while read src dst; do put "$src" "$dst"; done < $IMG.lic
+rm -f $IMG.lic
 if [ $MACHINE = trivm ]; then                     # the ternary networks and their programs
 for f in nn/digits.tnn nn/digits-test.txt; do put $f /var/db/nn/$(basename $f); done
 put nn/trilm/trilm.ty /usr/share/nn/trilm.ty      # the programs are the base's;

@@ -1,6 +1,7 @@
 /* dev.c - console, disk, timer, IRQ and control registers (ISA v2).
  * Register map: docs/ISA.md "Device and control registers". */
 #include "vm.h"
+#include "../disk.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,7 +122,7 @@ static int64_t con_in(void)
 
 int blk_attach(Mach *m, const char *path)
 {
-    m->blk = fopen(path, "r+b");
+    m->blk = disk_open(path);
     if (!m->blk) return 0;
     fseeko(m->blk, 0, SEEK_END);
     m->blk_size = (int64_t)ftello(m->blk) / (SECT_WORDS * 8);
@@ -134,7 +135,11 @@ static void blk_cmd(VM *vm, int64_t cmd)
     uint64_t buf[SECT_WORDS];
     int64_t s = m->blk_sect, a = m->blk_buf;
     m->blk_stat = -1;
-    if (!m->blk || cmd == 0 || s < 0 || s >= m->blk_size) return;
+    if (cmd == 0) {                          /* flush: the image onto the host's disk (../disk.c) */
+        m->blk_stat = disk_flush(m->blk, "guest");
+        return;
+    }
+    if (!m->blk || s < 0 || s >= m->blk_size) return;
     if (a < 0 || a % 3 || a + SECT_WORDS * 3 > vm->memsz) return;
     if (fseeko(m->blk, (off_t)(s * SECT_WORDS * 8), SEEK_SET)) return;
     if (cmd > 0) {
@@ -144,6 +149,7 @@ static void blk_cmd(VM *vm, int64_t cmd)
     } else {
         m->disk_wr++;
         for (int i = 0; i < SECT_WORDS; i++) buf[i] = val_to_bct(mem_rw(vm, a + i * 3));
+        disk_written();                      /* even a short write may have changed the file */
         if (fwrite(buf, 8, SECT_WORDS, m->blk) != SECT_WORDS) return;
         fflush(m->blk);
     }

@@ -39,6 +39,7 @@ void arch_irq_ack(long n);
 #define DISK_WRITE 1
 long arch_disk_io(long op, long blk, void *buf);
 long arch_disk_blocks(void);
+long arch_disk_flush(void);
 long arch_entropy(void);
 long arch_instret(void);
 long arch_uinstret(void);

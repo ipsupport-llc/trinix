@@ -36,12 +36,16 @@ run sh    sh tests/sh/run.sh
 run self  sh tests/self/run.sh
 run tty   python3 -I tests/tty/run.py
 run more  python3 -I tests/more/run.py
+run man   sh tests/man/run.sh
+run licenses sh tests/licenses/run.sh
 run fsck  sh tests/fsck/run.sh
 run boot  sh tests/boot/run.sh
 run baseab sh tests/baseab/run.sh
 run zip   sh tests/zip/run.sh
 run smp   sh tests/smp/run.sh
 run threads sh tests/threads/run.sh
+run posix sh tests/posix/run.sh
+run jobs  sh tests/jobs/run.sh
 run nn    sh tests/nn/run.sh
 run net   sh tests/net/run.sh
 run inet  sh tests/inet/run.sh
@@ -62,11 +66,15 @@ run rv64self sh tests/rv64/self/run.sh
 run rv64boot sh tests/rv64/boot/run.sh
 run rv64smp sh tests/rv64/smp/run.sh
 run rv64threads sh tests/rv64/threads/run.sh
+run rv64posix sh tests/rv64/posix/run.sh
+run rv64jobs sh tests/rv64/jobs/run.sh
 run pkg   sh tests/pkg/run.sh
 run rv64pkg sh tests/rv64/pkg/run.sh
+run utils sh tests/utils/run.sh
+run rv64utils sh tests/rv64/utils/run.sh
 wait
 fail=0
-for n in tri rv64csr isa cc tools arch tern os sh self tty more fsck boot baseab zip smp threads nn net inet ty tynet crypto sqlite ssh trilm openai rv64 rv64enc rv64cc rv64os rv64inet rv64ssh rv64self rv64boot rv64smp rv64threads pkg rv64pkg; do
+for n in tri rv64csr isa cc tools arch tern os sh self tty more man licenses fsck boot baseab zip smp threads posix jobs nn net inet ty tynet crypto sqlite ssh trilm openai rv64 rv64enc rv64cc rv64os rv64inet rv64ssh rv64self rv64boot rv64smp rv64threads rv64posix rv64jobs pkg rv64pkg utils rv64utils; do
     read rc secs < $L/$n.rc
     cat $L/$n.log
     [ "$rc" -eq 0 ] || { echo "FAIL suite $n (exit $rc, log $L/$n.log)"; fail=1; }

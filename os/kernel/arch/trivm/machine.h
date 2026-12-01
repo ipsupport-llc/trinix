@@ -81,6 +81,9 @@ typedef char refcnt_t;              /* a frame's reference count: a tryte holds 
 #define arch_disk_io(op, blk, buf) \
     (MMIO(R_BLK_SECT) = (blk), MMIO(R_BLK_BUF) = (long)(buf), MMIO(R_BLK_CMD) = (op), MMIO(R_BLK_STAT))
 #define arch_disk_blocks()      MMIO(R_BLK_SIZE)
+/* the host writes the disk image to its own disk (command 0, ISA.md);
+ * the status, 0 when it went well, -1 also from an emulator without it */
+#define arch_disk_flush()       (MMIO(R_BLK_CMD) = 0, MMIO(R_BLK_STAT))
 #define arch_entropy()          MMIO(R_ENTROPY)         /* 0: none */
 #define arch_instret()          MMIO(R_INSTRET)         /* thousands of instructions */
 #define arch_uinstret()         MMIO(R_UINSTRET)        /* of them in user mode */

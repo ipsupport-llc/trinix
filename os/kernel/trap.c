@@ -3,11 +3,19 @@
 
 int stack_fault(struct proc *p, long va);
 
-/* a user page fault holds no kernel scratch: the stack may grow unlocked */
+/* a user page fault holds no kernel scratch: the stack may grow unlocked,
+ * a mapping's page be zeroed unlocked */
 static int stack_fault_unlocked(struct proc *p, long va)
 {
     int r;
     UNLOCK_OK(r = stack_fault(p, va));
+    return r;
+}
+
+static int mm_fault_unlocked(struct proc *p, long va, int write)
+{
+    int r;
+    UNLOCK_OK(r = mm_fault(p, va, write));
     return r;
 }
 
@@ -39,7 +47,8 @@ static void fault(long cause, long val)
                     cur->pid, val, fr, prot, cur->tg->pt, arch_pt_current(), this_cpu);
     }
     if (cur->tkill) { thread_leave(); return; }   /* its process is ending anyway */
-    if ((cause == EXC_PFLT_R || cause == EXC_PFLT_W) && stack_fault_unlocked(cur, val) == 0) {
+    if ((cause == EXC_PFLT_R || cause == EXC_PFLT_W) &&
+        (mm_fault_unlocked(cur, val, cause == EXC_PFLT_W) == 0 || stack_fault_unlocked(cur, val) == 0)) {
         arch_pt_load(cur->tg->pt);        /* new PTEs: flush the TLB */
         return;
     }
@@ -58,13 +67,22 @@ void trap(void)
     if (cause == EXC_IRQ) {
         irq_from_user = arch_irq_from_user();
         handle_irqs();
-    } else if (cause == EXC_SYSCALL) { kst.syscalls++; syscall(arch_sysno(val)); }
+    } else if (cause == EXC_SYSCALL) {
+        kst.syscalls++;
+        /* stopped while it ran on this hart (its parent may already have
+         * been told): the call starts when the process continues. Also
+         * when the thread must leave too (SIGKILL, exit): the loop below
+         * ends it, and the call never runs */
+        if (cur->tg->stopped) arch_restart(cur->tf);
+        else syscall(arch_sysno(val));
+    }
     else { kst.faults++; fault(cause, val); }
     for (;;) {
-        if (need_resched || cur->state != P_RUNNING) schedule();
+        if (need_resched || cur->state != P_RUNNING || proc_parked(cur)) schedule();
         if (cur->tkill) { thread_leave(); continue; }       /* exit or exec in another thread */
         if (cur->killed) { do_exit(-cur->killed); continue; }
         if (sig_pending(cur) && deliver_signals()) continue;
+        if (proc_parked(cur)) continue;          /* stopped (job control) */
         return;
     }
 }
@@ -72,7 +90,8 @@ void trap(void)
 static long sys_sbrk(long n)
 {
     long old = cur->tg->brk, nb = old + n;
-    if (nb < cur->tg->heap_lo || nb > cur->tg->stack_lo - PAGE) return -ENOMEM;
+    long top = cur->tg->mmap_lo ? cur->tg->mmap_lo : cur->tg->stack_lo;   /* the mappings, else the stack */
+    if (nb < cur->tg->heap_lo || nb > top - PAGE) return -ENOMEM;
     int r = 0;
     if (n > 0) UNLOCK_OK(r = uvm_map_zero(cur, old, nb));
     if (r < 0) {
@@ -95,7 +114,7 @@ static long sys_procinfo(long slot, long va)
     if (slot < 0 || slot >= NPROC) return -EINVAL;
     struct proc *p = &proc[slot];
     kmemset((char *)&pi, 0, sizeof pi);
-    pi.state = p->state;
+    pi.state = p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state;
     if (p->state != P_UNUSED) {
         pi.pid = p->pid;
         pi.ppid = p->ppid;
@@ -122,6 +141,7 @@ void syscall(long num)
     case 2: r = do_fork(); break;
     case 7: r = do_wait(a1, 0); break;
     case 55: r = do_wait(a1, (int)(a2 % 2)); break;
+    case 85: r = do_waitpid((int)a1, a2, (int)a3); break;   /* waitpid(pid, &st, options) */
     case 57: {                                        /* atbase(fd): next lookup starts there */
         struct file *f = fd_get(cur->tg, a1);
         if (cur->atbase) { iput(cur->atbase); cur->atbase = 0; }
@@ -133,8 +153,9 @@ void syscall(long num)
     }
     case 58: {                                        /* klog(op, buf, n) */
         if (a1 == 1) { r = cur->uid ? -EPERM : (klog_clear(), 0); break; }   /* clear */
-        if (a1 == 2) {                                /* append a line (syslog) */
+        if (a1 == 2) {                                /* append a line (syslog; root) */
             char m[243];
+            if (cur->uid) { r = -EPERM; break; }
             long n = a3 < 0 ? 0 : a3 > 242 ? 242 : a3;
             if (copyin(cur, m, a2, n) < 0) { r = -EFAULT; break; }
             klog_user(m, n);
@@ -149,6 +170,8 @@ void syscall(long num)
     case 62: r = sys_modload(a1); break;
     case 63: r = sys_modunload(a1); break;
     case 64: r = sys_socketcall(a1, a2); break;     /* net.c */
+    case 90: case 91: case 92: r = sys_mmap(num, a1, a2, a3); break;             /* mmap.c */
+    case 93: case 94: case 95: case 96: r = sys_sigctl(num, a1, a2, a3); break;  /* sigctl.c */
     case 59: {                                        /* statfs(path, buf[5]) */
         char path[MAXPATH];
         long st[5];
@@ -200,14 +223,12 @@ void syscall(long num)
     case 37: {
         long now = clock_ms();
         r = cur->alarm_at ? (cur->alarm_at - now + 999) / 1000 : 0;
-        cur->alarm_at = a1 > 0 ? now + a1 * 1000 : 0;
+        cur->alarm_at = a1 > 0 ? alarm_due(now, a1 > 1000000000L ? 1000000000000L : a1 * 1000) : 0;   /* no overflow */
+        cur->alarm_itv = 0;                           /* alarm() is ITIMER_REAL with no interval */
         break;
     }
-    case 38:                           /* pause: wait for any signal */
-        sleep_on(-3);
-        arch_unrestart(tf);
-        cur->restart = 0;
-        arch_sysret(tf, -4);           /* EINTR */
+    case 38:                           /* pause: wait for a handler (sigctl.c) */
+        sig_suspend(sig_maskword(cur));
         return;
     case 19: r = clock_ms(); break;
     case 34: r = epoch(); break;
