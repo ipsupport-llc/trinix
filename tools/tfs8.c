@@ -44,6 +44,7 @@ static void raw_write8(long b, unsigned char *d)
 #include "tfscore.h"
 #include "tfsck.h"
 #include "tfsgrow.h"
+#include "tfsexport.h"
 
 #define SLOT8 128                      /* blocks per kernel slot: 512 KiB, twice today's kernel */
 
@@ -220,6 +221,7 @@ int tfs8_main(int argc, char **argv)
         if (!t) die("no such base tree", argv[3]);
         clear_dir(t, sys);
     }
+    else if (!strcmp(cmd, "export") && argc == 5) cmd_export(argv[3], argv[4]);
     else if (!strcmp(cmd, "mkdir") && argc == 4) {
         long dir = nameiparent(argv[3], last);
         if (!dirlookup(dir, last)) make_dir(dir, last);

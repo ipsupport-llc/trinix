@@ -1,0 +1,10 @@
+# trinix build of The One True Awk (TRINIX.md): awk from main.c and the
+# rest in libport.a. awkgram.tab.[ch] and proctab.c are generated on the
+# host once (Berkeley yacc, maketab) and kept here, as TRINIX.md says;
+# compat.c is what trinix's libc lacks. A package
+# (pkg/recipes/awk.recipe), not part of the base.
+awk_PROGS = awk
+awk_LIBSRC = awkgram.tab.c b.c lex.c lib.c math.c parse.c proctab.c run.c tran.c compat.c
+# the program is main.c, not awk.c: an explicit link
+$(OSO)/ports/awk/awk.$(X): $(OSO)/ports/awk/main.o $(OSO)/ports/awk/libport.a $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
+	$(TLD) $(PROG_LDFLAGS) -o $@ $(OSO)/lib/crt0.o $< $(OSO)/ports/awk/libport.a $(OSO)/lib/libc.a

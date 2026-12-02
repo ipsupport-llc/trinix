@@ -47,6 +47,12 @@ static void hist_add(char *s, int save)
     }
 }
 
+/* the shell's own terminal modes again (after a job stopped or was killed) */
+void edit_tmodes(void)
+{
+    if (have_sane) tcsetattr(0, TCSADRAIN, &sane);
+}
+
 void edit_init(void)
 {
     char line[1024];
@@ -436,6 +442,7 @@ static int rdc(void)
 {
     char ch;
     long n = read(0, &ch, 1);
+    for (int i = 0; n < 0 && i < 3 && jobs_retake(); i++) n = read(0, &ch, 1);   /* a job took the terminal */
     if (n <= 0) return -1;
     return (unsigned char)ch;
 }

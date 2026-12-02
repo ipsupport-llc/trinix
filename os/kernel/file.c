@@ -3,7 +3,8 @@
  * Open files and pipes live in tables that grow in chunks of frames
  * (ktab.c). kernel.maxfiles caps the open files (ENFILE beyond it;
  * root is exempt, as on Linux, so it can still raise the limit); a
- * pipe's buffer is a frame taken when the pipe is made. */
+ * pipe's buffer is a frame taken when the pipe is made. A named pipe
+ * (fifo.c) is the same pipe, its ends opened by name. */
 #include "kernel.h"
 
 static struct ktab ftable = { sizeof(struct file), 3 };
@@ -36,11 +37,10 @@ void file_close(struct file *f)
     if (--f->ref > 0) return;
     openfiles--;
     if (f->type == FD_PIPE) {
-        struct pipe *p = f->pipe;
-        if (f->writable) { p->writeopen = 0; wakeup((long)&p->nread); }
-        else { p->readopen = 0; wakeup((long)&p->nwrite); }
-        if (!p->readopen && !p->writeopen) { frame_unref(V2P(p->data) / PAGE); p->data = 0; p->used = 0; }
+        pipe_drop(f->pipe, f->readable, f->writable);
+        if (f->ip) iput(f->ip);
     } else if (f->type == FD_INODE) {
+        if (nlocks) flock_release(f);                 /* flock(): the open file's lock */
         if (f->ip->type == T_DEV) dev_close(f);
         iput(f->ip);
     } else if (f->type == FD_SOCKET) {
@@ -49,24 +49,46 @@ void file_close(struct file *f)
     f->type = FD_NONE;
 }
 
-int pipe_alloc(struct file **rf, struct file **wf)
+/* a reader (r) and/or a writer (w) of p is gone: a file closed, or a
+ * FIFO's waiting open undone (fifo.c). The pipe and its data go with the
+ * last of them */
+void pipe_drop(struct pipe *p, int r, int w)
+{
+    if (w) { p->writeopen--; wakeup((long)&p->nread); }
+    if (r) { p->readopen--; wakeup((long)&p->nwrite); }
+    if (p->readopen || p->writeopen) return;
+    frame_unref(V2P(p->data) / PAGE);
+    p->data = 0;
+    p->used = 0;
+    if (p->ip) p->ip->fifo = 0;
+}
+
+/* a pipe with no file open on it yet */
+struct pipe *pipe_new(int *err)
 {
     struct pipe *p = 0;
     for (long i = 0; !p; i++) {
-        if (i >= ktab_len(&ptable) && ktab_grow(&ptable) < 0) return -ENFILE;
+        if (i >= ktab_len(&ptable) && ktab_grow(&ptable) < 0) { *err = -ENFILE; return 0; }
         struct pipe *q = (struct pipe *)ktab_at(&ptable, i);
         if (!q->used) p = q;
     }
+    long fr = frame_alloc_raw();         /* filled before it is read */
+    if (!fr) { *err = -ENOMEM; return 0; }
+    kmemset((char *)p, 0, sizeof(struct pipe));
+    p->data = P2V(fr * PAGE);
+    p->used = 1;
+    return p;
+}
+
+int pipe_alloc(struct file **rf, struct file **wf)
+{
+    int err;
     *rf = file_alloc();
     if (!*rf) return -ENFILE;
     *wf = file_alloc();
     if (!*wf) { file_close(*rf); return -ENFILE; }
-    long fr = frame_alloc_raw();         /* filled before it is read */
-    if (!fr) { file_close(*rf); file_close(*wf); return -ENOMEM; }
-    p->data = P2V(fr * PAGE);
-    p->used = 1;
-    p->nread = 0;
-    p->nwrite = 0;
+    struct pipe *p = pipe_new(&err);
+    if (!p) { file_close(*rf); file_close(*wf); return err; }
     p->readopen = 1;
     p->writeopen = 1;
     (*rf)->type = FD_PIPE;
@@ -81,7 +103,7 @@ int pipe_alloc(struct file **rf, struct file **wf)
 static long pipe_read(struct file *f, struct pipe *p, long va, long n)
 {
     if (p->nread == p->nwrite) {
-        if (!p->writeopen) return 0;
+        if (!p->writeopen) return 0;                  /* end of file once the writers are gone */
         if (f->nonblock) return -EAGAIN;
         sleep_on((long)&p->nread);
         return 0;
@@ -124,6 +146,23 @@ static long pipe_write(struct file *f, struct pipe *p, long va, long n)
     }
     wakeup((long)&p->nread);
     return done;
+}
+
+/* poll() on a pipe's end. A FIFO's reader that opened with no writer
+ * (O_NONBLOCK) sees no hangup until a writer has come, as on Linux */
+long pipe_poll(struct file *f)
+{
+    struct pipe *p = f->pipe;
+    long r = 0;
+    if (f->readable) {
+        if (p->nwrite > p->nread) r += POLLIN;
+        if (!p->writeopen && (!p->ip || f->gen < 0 || f->gen != p->wopens)) r += POLLHUP;
+    }
+    if (f->writable) {
+        if (!p->readopen) r += POLLERR;
+        else if (p->readopen && p->nwrite - p->nread < PIPESZ) r += POLLOUT;
+    }
+    return r;
 }
 
 long file_read(struct file *f, long va, long n)

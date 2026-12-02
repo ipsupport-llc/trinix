@@ -20,7 +20,7 @@ python3 -I tests/ty/net/server.py $O &
 srv=$!
 trap 'kill $srv 2>/dev/null; wait $srv 2>/dev/null; rm -f $D' EXIT INT TERM
 i=0
-while [ ! -s $O/port ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ ! -s $O/port ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 [ -s $O/port ] || { echo "FAIL tynet: the host's HTTP server did not start"; exit 1; }
 read port lport tlsa tlsb tlsc tlsd < $O/port
 fail=0

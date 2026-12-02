@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tests/tty/run.py - drive trinix through a real pty: status line, raw
-mode (top with VTIME refresh, q to quit), back to cooked mode."""
+mode (top with VTIME refresh, q to quit), back to cooked mode, the
+console's ONLCR."""
 import os, pty, re, select, subprocess, sys, time
 
 os.chdir(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -71,6 +72,10 @@ os.write(fd, b"\x1b[B"); pump(0.2)
 os.write(fd, b"\x1b[F"); pump(0.2)
 step(b"a!\x1b:wq\r", PROMPT)
 step(b"cat /tmp/v.txt; echo vi-rc=$?\r", "\nvi-rc=")
+# the console's ONLCR reaches the host terminal (CON_MODE): off, a newline
+# only moves down, as screen's cursor motion needs (with the host pty's
+# own CR it drew deco in screen garbled); on again, it is CR LF
+step(b"stty -onlcr; printf 'nl1\\nnl2\\n'; stty onlcr; printf 'nl3\\nnl4\\n'\r", "\nnl4")
 # line editing: Tab completes commands, paths and $variables, Tab Tab
 # lists, Up recalls history, ^C drops the line, Left moves the cursor
 os.write(fd, b"ech\t")
@@ -94,6 +99,11 @@ for want in ["Load average:", "Tasks:", "Uptime:", "spin", "cooked-again", "byte
              "\ntab-cmd-ok", "\ntrinix\n", "passwd    pkg.conf  profile", "\n/root\n", "^C", "\nedXYit", "\nпервая строка\nsecond line!\nvi-rc=0"]:
     if want not in plain:
         fails.append("missing " + want)
+nostatus = re.sub(rb"\x1b7.*?\x1b8", b"", buf, flags=re.S)
+if b"nl1\nnl2\n" not in nostatus:
+    fails.append("with -onlcr a newline was not a bare LF")
+if b"nl3\r\nnl4\r\n" not in nostatus:
+    fails.append("with onlcr a newline was not CR LF")
 if not re.search(r"cpu +\d+% u *\d+% +[\d.]+Mips \| mem \d+/\d+pg \| \d+ procs", txt):
     fails.append("no status line")
 if os.WEXITSTATUS(status) != 0:
@@ -101,4 +111,4 @@ if os.WEXITSTATUS(status) != 0:
 if fails:
     print("FAIL tty:", "; ".join(fails))
     sys.exit(1)
-print("ok   tty (status line, raw mode top, back to cooked, kilo edit+save+compile, vi, sh Tab/history/editing)")
+print("ok   tty (status line, raw mode top, back to cooked, kilo edit+save+compile, vi, console ONLCR, sh Tab/history/editing)")
