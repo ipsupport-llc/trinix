@@ -55,8 +55,13 @@ the other side's authorized_keys) and keeps ~/.ssh/known_hosts;
   byte view to copy a program: `ssh host 'tbytes /bin/x' | ...`.
 - Not ported: the post-quantum key exchanges (OpenSSH warns that the
   connection does not use one), agent forwarding (no Unix-domain
-  sockets), compression (no zlib in libc), utmp/wtmp/lastlog, PAM,
-  dropbearconvert.
+  sockets), compression (no zlib in libc), utmp/wtmp/wtmpx/lastlog,
+  PAM, dropbearconvert.
+- Login records: a session with a pty writes its utmpx record through
+  libc's `<utmpx.h>` (loginrec.c, turned on in
+  ports/crypto/dropbear/config.h), so `who` shows it, with the
+  client's host, and marks it dead when it ends (docs/OS.md "Login
+  records").
 - Privilege dropping (DROPBEAR_SVR_DROP_PRIVS) is off: the connection's
   process stays root until the shell, which runs as the user.
 - Eight ptys (/dev/pty0-7), so eight sessions with a terminal at once.

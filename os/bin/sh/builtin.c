@@ -8,7 +8,7 @@
 static char *builtins[] = {
     ":", "true", "false", "cd", "pwd", "exit", "export", "readonly", "unset", "set", "shift", "read",
     "test", "[", "echo", "printf", "source", ".", "eval", "exec", "wait", "type", "help", "alias", "unalias",
-    "break", "continue", "return", "history", "umask", "ulimit", 0
+    "break", "continue", "return", "history", "umask", "ulimit", "jobs", "fg", "bg", "kill", 0
 };
 
 /* ---- ulimit [-HS] [-a | -c | -f | -n] [N | unlimited], as bash ---- */
@@ -178,6 +178,7 @@ static int set_options(char *s, int on)
         else if (*p == 'u') opt_u = on;
         else if (*p == 'f') opt_f = on;
         else if (*p == 'n') opt_n = on;
+        else if (*p == 'm') { if (on && !jobctl) jobs_init(0); else if (!on && jobctl) jobs_off(); }
         else { char op[2] = { *p, 0 }; sh_error("unknown option -%s", op, 0); return 2; }
     }
     return 0;
@@ -372,23 +373,11 @@ int run_builtin(int argc, char **argv)
         if (!interactive) exit(st);
         return st;
     }
-    if (!strcmp(c, "wait")) {
-        int st, pid;
-        if (argc == 1) {
-            do pid = wait(&st);
-            while (pid > 0 || errno == EINTR);
-            return 0;
-        }
-        int rc = 0;
-        for (int i = 1; i < argc; i++) {
-            int want = fd_number(argv[i]);
-            if (want <= 0) { rc = 127; continue; }
-            do pid = waitpid(want, &st, 0);
-            while (pid < 0 && errno == EINTR);
-            rc = pid < 0 ? 127 : status_of(st);
-        }
-        return rc;
-    }
+    if (!strcmp(c, "wait")) return b_wait(argc, argv);
+    if (!strcmp(c, "jobs")) return b_jobs(argc, argv);
+    if (!strcmp(c, "fg")) return b_fg(argc, argv);
+    if (!strcmp(c, "bg")) return b_bg(argc, argv);
+    if (!strcmp(c, "kill")) return b_kill(argc, argv);
     if (!strcmp(c, "type")) {
         int rc = 0;
         for (int i = 1; i < argc; i++) {
@@ -440,11 +429,13 @@ int run_builtin(int argc, char **argv)
         printf("  builtins: cd pwd echo printf read test [ export readonly unset set shift source .\n");
         printf("            alias unalias (alias ll='ls -l'; unalias -a)\n");
         printf("            eval exec wait type exit break continue return true false : history\n");
+        printf("  jobs:     ^Z stops the job; jobs, fg [%%n], bg [%%n], kill %%n, wait %%n (%%+ %%- %%name)\n");
         printf("            umask ulimit (-a; -n open files, -c core; -H hard, -S soft)\n");
         printf("  editing:  Tab completes (twice: lists), Up/Down history, Left/Right, ^A ^E\n");
         printf("            ^U ^K ^W ^L ^C; history is kept in ~/.sh_history\n");
         printf("  prompt:   PS1 with \\u \\h \\w \\W \\$ \\t \\n \\e \\[ \\]; set in /etc/profile\n");
         printf("  programs: ls /bin; less/more [FILE...] page files or piped input (h for keys)\n");
+        printf("  manual:   man sh (all of the shell), man CMD, man -k WORD, man intro\n");
         printf("  trinix:   cat /usr/share/doc/welcome (what this is, why, what to try)\n");
         printf("  docs:     mdv /usr/share/doc/handbook/README.md; the reference in /usr/share/doc/reference\n");
         return 0;
@@ -519,8 +510,8 @@ int main(int argc, char **argv)
     if (interactive) opt_n = 0;
     if (interactive) {
         signal(SIGINT, SIG_IGN);
-        setpgid(0, 0);
-        tcsetpgrp(0, 0);
+        signal(SIGQUIT, SIG_IGN);       /* ^\ at the prompt: no core of the login shell */
+        jobs_init(1);
         if (argv[0][0] == '-') {         /* a login shell */
             char *src, path[300];
             if (read_file("/etc/profile", &src) == 0) { run_string(src); free(src); }
@@ -528,6 +519,8 @@ int main(int argc, char **argv)
             if (read_file(path, &src) == 0) { run_string(src); free(src); }
             if (read_file("/etc/motd", &src) == 0) { fputs(src, stdout); free(src); }
             else printf("\ntrinix. Type 'help'.\n");
+            /* a newer base, or one waiting for a reboot (sysupdate(8)) */
+            if (read_file("/var/db/sysupdate/notice", &src) == 0) { fputs(src, stdout); free(src); }
         }
         edit_init();
     }
@@ -536,6 +529,7 @@ int main(int argc, char **argv)
     for (;;) {
         if (interactive) {
             char ps[512];
+            if (n == 0) jobs_notify();
             fflush(stdout);
             make_prompt(n > 0, ps, sizeof ps);
             if (edit_line(ps, line, sizeof line) == 0) {

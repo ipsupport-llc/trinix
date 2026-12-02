@@ -255,3 +255,14 @@ int host_dns(uint32_t *ip)
 }
 
 int host_rename(const char *from, const char *to) { return rename(from, to); }
+
+/* macOS's fsync leaves the writes in the drive's own cache; F_FULLFSYNC
+ * flushes that too. A file system without it gets fsync */
+int host_fsync(FILE *f)
+{
+    if (fflush(f) != 0) return 0;
+#ifdef F_FULLFSYNC
+    if (fcntl(fileno(f), F_FULLFSYNC) == 0) return 1;
+#endif
+    return fsync(fileno(f)) == 0;
+}

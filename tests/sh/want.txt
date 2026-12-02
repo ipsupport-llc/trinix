@@ -55,3 +55,4 @@ fd3-closed
 readonly-prefix-status=2
 unset-bang-status=2
 bang-default=none
+wait-before-m=3

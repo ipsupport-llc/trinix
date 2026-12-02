@@ -1,6 +1,7 @@
 /* dev.c - console, disk, timer, IRQ and control registers (ISA v2).
  * Register map: docs/ISA.md "Device and control registers". */
 #include "vm.h"
+#include "../disk.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +42,12 @@ double clock_ms(void)
 /* ---------- console ---------- */
 
 static int con_eof;
+/* the console's IRQ and a guest that looks before it acknowledges, as on
+ * RV64 (emulator/src/rv64/dev.c, con_seq): an IACK after the guest read
+ * CON_STAT or CON_IN keeps the IRQ when stdin brought something after
+ * that read; an IACK without such a read clears it */
+static unsigned con_seq, con_seen;
+static int con_looked;
 static int cpq[512], cpq_h, cpq_t;          /* decoded codepoint queue */
 static int u8_need, u8_acc;
 
@@ -83,9 +90,10 @@ static int con_fill(void)
         int used = (cpq_t - cpq_h + 512) % 512;
         if (511 - used < (int)sizeof buf) return got;   /* no room: leave it in the host */
         long n = host_con_read(buf, sizeof buf);
-        if (n == 0) { con_eof = 1; got++; return got; }
+        if (n == 0) { con_eof = 1; got++; con_seq++; return got; }
         if (n < 0) return got;
         got += (int)n;
+        con_seq++;
         for (long i = 0; i < n; i++) {
             int b = buf[i];
             if (b == 0x1d && host_in_tty()) {          /* Ctrl-]: power off */
@@ -113,6 +121,8 @@ static int con_ready(void) { return cpq_h != cpq_t; }
 static int64_t con_in(void)
 {
     con_fill();
+    con_seen = con_seq;
+    con_looked = 1;
     if (cpq_h != cpq_t) { int c = cpq[cpq_h]; cpq_h = (cpq_h + 1) % 512; return c; }
     return con_eof ? -1 : 0;
 }
@@ -121,7 +131,7 @@ static int64_t con_in(void)
 
 int blk_attach(Mach *m, const char *path)
 {
-    m->blk = fopen(path, "r+b");
+    m->blk = disk_open(path);
     if (!m->blk) return 0;
     fseeko(m->blk, 0, SEEK_END);
     m->blk_size = (int64_t)ftello(m->blk) / (SECT_WORDS * 8);
@@ -134,7 +144,11 @@ static void blk_cmd(VM *vm, int64_t cmd)
     uint64_t buf[SECT_WORDS];
     int64_t s = m->blk_sect, a = m->blk_buf;
     m->blk_stat = -1;
-    if (!m->blk || cmd == 0 || s < 0 || s >= m->blk_size) return;
+    if (cmd == 0) {                          /* flush: the image onto the host's disk (../disk.c) */
+        m->blk_stat = disk_flush(m->blk, "guest");
+        return;
+    }
+    if (!m->blk || s < 0 || s >= m->blk_size) return;
     if (a < 0 || a % 3 || a + SECT_WORDS * 3 > vm->memsz) return;
     if (fseeko(m->blk, (off_t)(s * SECT_WORDS * 8), SEEK_SET)) return;
     if (cmd > 0) {
@@ -144,6 +158,7 @@ static void blk_cmd(VM *vm, int64_t cmd)
     } else {
         m->disk_wr++;
         for (int i = 0; i < SECT_WORDS; i++) buf[i] = val_to_bct(mem_rw(vm, a + i * 3));
+        disk_written();                      /* even a short write may have changed the file */
         if (fwrite(buf, 8, SECT_WORDS, m->blk) != SECT_WORDS) return;
         fflush(m->blk);
     }
@@ -247,7 +262,7 @@ int64_t dev_read(VM *vm, int64_t a)
     }
     pthread_mutex_lock(&m->dev);
     switch (a) {
-    case R_CON_STAT: con_fill(); v = con_ready() ? 1 : con_eof ? -1 : 0; break;
+    case R_CON_STAT: con_fill(); v = con_ready() ? 1 : con_eof ? -1 : 0; con_seen = con_seq; con_looked = 1; break;
     case R_CON_IN:   v = con_in(); break;
     case R_BLK_SECT: v = m->blk_sect; break;
     case R_BLK_BUF:  v = m->blk_buf; break;
@@ -277,7 +292,12 @@ void dev_write(VM *vm, int64_t a, int64_t v)
     Mach *m = vm->m;
     switch (a) {
     case R_IE:       vm->ie = v > 0; return;
-    case R_IACK:     if (v > 0 && v < IRQ_N) set_pend(vm, (int)v, 0); return;
+    case R_IACK:     /* the console's: see con_seq above */
+        if (v == IRQ_CON) {
+            set_pend(vm, IRQ_CON, con_looked && con_seq != con_seen);
+            con_looked = 0;
+        } else if (v > 0 && v < IRQ_N) set_pend(vm, (int)v, 0);
+        return;
     case R_TVEC:     vm->tvec = v; return;
     case R_EPC:      vm->epc = v; return;
     case R_ESTAT:    vm->estat = v; return;

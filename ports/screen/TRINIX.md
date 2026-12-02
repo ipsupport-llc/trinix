@@ -49,18 +49,25 @@ Upstream makes these at build time; here they are committed:
   comm.c shifts every command after the difference to its neighbour.
 - osdef.h: written by hand (trinix's headers declare everything).
 
+The generated and hand-written files above (comm.h, config.h, osdef.h,
+term.h, kmapdef.c, tty.c, Makefile.trinix) were added for trinix on
+2026-11-28 and changed on 2026-11-29.
+
 ## Changes to upstream files
 
-Marked with a `trinix:` comment or `__trinix__`:
+Marked with a `trinix:` comment or `__trinix__`, and each file with a
+dated `trinix: modified for trinix` line under its license header (the
+GPL's section 5(a)); the upstream files were taken unmodified on
+2026-11-28:
 
-- socket.c: no sendmsg/recvmsg. Upstream passes the attaching
+- socket.c (2026-11-28, 2026-11-29): no sendmsg/recvmsg. Upstream passes the attaching
   terminal's descriptor with SCM_RIGHTS; here the message goes plainly
   and the server opens the terminal by its name (m_tty).
-- socket.c: bind and connect take `SUN_LEN(&a) + 1` as the address
+- socket.c (2026-11-29): bind and connect take `SUN_LEN(&a) + 1` as the address
   length instead of `strlen(path) + 2`, which assumes a 2-byte
   sa_family_t (trinix's is an int: the last character of the socket's
   name was lost).
-- process.c: w_FontE exists only with ENCODINGS; one use outside that
+- process.c (2026-11-29): w_FontE exists only with ENCODINGS; one use outside that
   #ifdef is fenced (upstream never builds FONT without ENCODINGS).
 
 ## What the port brought to the system

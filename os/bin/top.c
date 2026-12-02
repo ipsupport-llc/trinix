@@ -27,7 +27,7 @@
 #define MAXCPU 8
 #define RESET "\033[0m"
 
-static char *states = "-RRSZ";               /* by procinfo state */
+static char *states = "-RRSZT";              /* by procinfo state (5: stopped) */
 static long last_pid[NPROC], last_ticks[NPROC];
 static long cpu_last[MAXCPU][3];              /* busy user, busy system, idle */
 static struct termios old;

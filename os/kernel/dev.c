@@ -120,15 +120,7 @@ static long ready(long fd, long events)
     if (!f) return POLLNVAL;
     struct tty *t = file_tty(f);
     if (f->type == FD_PIPE) {
-        struct pipe *p = f->pipe;
-        if (f->readable) {
-            if (p->nwrite > p->nread) r += POLLIN;
-            if (!p->writeopen) r += POLLHUP;
-        }
-        if (f->writable) {
-            if (!p->readopen) r += POLLERR;
-            else if (p->nwrite - p->nread < PIPESZ) r += POLLOUT;
-        }
+        r = pipe_poll(f);
     } else if (f->type == FD_SOCKET) {
         r = sock_poll(f, events);
     } else if (t) {
