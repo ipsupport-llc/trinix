@@ -17,6 +17,9 @@
         .global longjmp, modalloc, modload, modunload, _socketcall, _fcntl
         .global _setsid, getsid, setresuid, setresgid, _corelimit, _rlimit
         .global _thread_create, _thread_exit, _futex, gettid, _guard, __cas, __casi
+        .global _mmap, munmap, mprotect, _sigmask, _sigsuspend, _itimer, sched_yield
+        .global _waitpid, _sigaction2, jail, jail_attach, jail_get, jail_remove
+        .global chroot, _getpriority, _setpriority, mknod, flock, _fsync
         .extern __errno, __pthread_main
 
 _exit:   LI    a7, 1
@@ -181,6 +184,9 @@ _fchmod:  LI    a7, 54
 _waitopt:  LI    a7, 55
         ECALL
         J     sysret
+_waitpid:  LI    a7, 85
+        ECALL
+        J     sysret
 getpgid:  LI    a7, 56
         ECALL
         J     sysret
@@ -236,6 +242,60 @@ gettid:  LI    a7, 74
         ECALL
         J     sysret
 _guard:  LI    a7, 75
+        ECALL
+        J     sysret
+_mmap:  LI    a7, 90
+        ECALL
+        J     sysret
+munmap:  LI    a7, 91
+        ECALL
+        J     sysret
+mprotect:  LI    a7, 92
+        ECALL
+        J     sysret
+_sigmask:  LI    a7, 93
+        ECALL
+        J     sysret
+_sigsuspend:  LI    a7, 94
+        ECALL
+        J     sysret
+_sigaction2:  LI    a7, 97
+        ECALL
+        J     sysret
+jail:     LI    a7, 98
+        ECALL
+        J     sysret
+jail_attach:  LI    a7, 99
+        ECALL
+        J     sysret
+jail_get:  LI    a7, 100
+        ECALL
+        J     sysret
+jail_remove:  LI    a7, 101
+        ECALL
+        J     sysret
+_itimer:  LI    a7, 95
+        ECALL
+        J     sysret
+sched_yield:  LI    a7, 96
+        ECALL
+        J     sysret
+chroot:  LI    a7, 77
+        ECALL
+        J     sysret
+_getpriority:  LI    a7, 78
+        ECALL
+        J     sysret
+_setpriority:  LI    a7, 79
+        ECALL
+        J     sysret
+mknod:  LI    a7, 80
+        ECALL
+        J     sysret
+flock:  LI    a7, 81
+        ECALL
+        J     sysret
+_fsync:  LI    a7, 82
         ECALL
         J     sysret
 

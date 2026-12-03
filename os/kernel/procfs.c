@@ -50,10 +50,30 @@ static long syskinds[] = { K_CPUINFO, K_MEMINFO, K_LOADAVG, K_STAT, K_INTR, K_UP
 
 static int sys_dir(long k) { return k == K_SYS || (k >= K_SYSD && k < K_SCTL); }
 
+/* in a jail, /proc has the jail's processes and none of the machine's
+ * own (the kernel log, sysctl, the disk, devices, modules, the boot) */
+static int hidden(long kind)
+{
+    return jailed() && (kind == K_KMSG || kind == K_SYS || kind == K_PARTS || kind == K_DEVICES ||
+                        kind == K_MODULES || kind == K_BOOTINFO || kind == K_INTR);
+}
+
+static int seen(long pid)
+{
+    struct proc *p = find_pid((int)pid);
+    return p && jail_sees(p);
+}
+
 static long vino(long pid, long kind) { return PROC_INO + pid * VSTRIDE + kind; }
 static long v_pid(long ino) { return (ino - PROC_INO) / VSTRIDE; }
 static long v_kind(long ino) { return (ino - PROC_INO) % VSTRIDE; }
 static long sysdir_ino(long d) { return vino(0, d < 0 ? K_SYS : K_SYSD + d); }   /* -1: /proc/sys */
+
+struct inode *proc_root(void) { return proc_root_ino ? iget(proc_root_ino) : 0; }
+
+/* /proc or a file the kernel makes in it: nothing changes them (no
+ * mode, owner, time, name, link or size; nothing made in them) */
+int is_proc(struct inode *ip) { return ip && (ip->inum >= PROC_INO || (proc_root_ino && ip->inum == proc_root_ino)); }
 
 int is_proc_dir(struct inode *ip)
 {
@@ -122,11 +142,12 @@ void procfs_key(char *k) { put(k); pad(16 - kstrlen(k)); put(": "); }
 static long count_state(int a, int b)
 {
     long n = 0;
-    for (int i = 0; i < NPROC; i++) if (proc[i].state == a || proc[i].state == b) n++;
+    for (int i = 0; i < NPROC; i++)
+        if ((proc[i].state == a || proc[i].state == b) && (a != P_RUNNABLE || !proc_parked(&proc[i]))) n++;
     return n;
 }
 
-static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)" };
+static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)", "T (stopped)" };
 
 static void fd_target(struct proc *p, long fd)
 {
@@ -272,7 +293,7 @@ static int generate(long ino)
     if (!p) return 0;
     if (k == K_STATUS) {
         put("Name:\t"); put(p->name); put("\n");
-        put("State:\t"); put(states[p->state]); put("\n");
+        put("State:\t"); put(states[p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state]); put("\n");
         kv("Pid", p->pid);
         kv("PPid", p->ppid);
         kv("PGid", p->pgid);
@@ -342,13 +363,14 @@ struct inode *proc_lookup(struct inode *dp, char *name)
     long v;
     if (!kstrcmp(name, ".")) return idup(dp);
     if (dp->inum == proc_root_ino) {
-        if (!kstrcmp(name, "..")) return iget(ROOTINO);
+        if (!kstrcmp(name, "..")) return jail_root() ? idup(jail_root()) : iget(ROOTINO);   /* a jail's /proc is in its / */
         for (int i = 0; sysfiles[i]; i++)
-            if (!kstrcmp(name, sysfiles[i])) return iget(vino(0, syskinds[i]));
-        if (name_num(name, &v) && v > 0 && pid_proc(v)) return iget(vino(v, K_PIDDIR));
+            if (!kstrcmp(name, sysfiles[i]) && !hidden(syskinds[i])) return iget(vino(0, syskinds[i]));
+        if (name_num(name, &v) && v > 0 && seen(v)) return iget(vino(v, K_PIDDIR));
         return 0;
     }
     long pid = v_pid(dp->inum), k = v_kind(dp->inum);
+    if (pid == 0 && sys_dir(k) && jailed()) return 0;
     if (pid == 0 && sys_dir(k)) {                 /* /proc/sys and the dirs below it */
         long d = k == K_SYS ? -1 : k - K_SYSD;
         if (!kstrcmp(name, "..")) return iget(d < 0 ? proc_root_ino : sysdir_ino(sysdirs[d].parent));
@@ -358,7 +380,7 @@ struct inode *proc_lookup(struct inode *dp, char *name)
             if (sysctls[i].dir == d && !kstrcmp(name, sysctls[i].name)) return iget(vino(0, K_SCTL + i));
         return 0;
     }
-    if (!pid_proc(pid)) return 0;
+    if (!pid_proc(pid) || !seen(pid)) return 0;
     if (k == K_PIDDIR) {
         if (!kstrcmp(name, "..")) return iget(proc_root_ino);
         if (!kstrcmp(name, "status")) return iget(vino(pid, K_STATUS));
@@ -396,10 +418,10 @@ static void list_dir(struct inode *dp)
     tlen = 0;
     dirent_put(".", dp->inum);
     if (dp->inum == proc_root_ino) {
-        dirent_put("..", ROOTINO);
-        for (int i = 0; sysfiles[i]; i++) dirent_put(sysfiles[i], vino(0, syskinds[i]));
+        dirent_put("..", jail_root() ? jail_root()->inum : ROOTINO);
+        for (int i = 0; sysfiles[i]; i++) if (!hidden(syskinds[i])) dirent_put(sysfiles[i], vino(0, syskinds[i]));
         for (int i = 0; i < NPROC; i++) {
-            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid) continue;   /* threads: once */
+            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid || !jail_sees(&proc[i])) continue;   /* threads: once */
             long t = 0, v = proc[i].pid, n = 0;
             char rev[16];
             do { rev[n++] = '0' + v % 10; v /= 10; } while (v);
@@ -441,8 +463,19 @@ static void list_dir(struct inode *dp)
     }
 }
 
+/* a jailed process reads only what its /proc shows, also through a
+ * descriptor it opened before it entered the jail */
+static int jail_may_read(struct inode *ip)
+{
+    if (!jailed() || ip->inum < PROC_INO) return 1;
+    long pid = v_pid(ip->inum), k = v_kind(ip->inum);
+    if (pid) return seen(pid);
+    return !hidden(k) && !(k >= K_SYSD) && k != K_SYS;
+}
+
 long proc_read(struct inode *ip, int user, long dst, long off, long n)
 {
+    if (!jail_may_read(ip)) return -EACCES;
     if (ip->inum >= PROC_INO && v_pid(ip->inum) == 0 && v_kind(ip->inum) == K_KMSG) {
         long len = klog_len(), k = 0;
         char tmp[243];
@@ -477,7 +510,7 @@ long proc_write(struct inode *ip, int user, long src, long off, long n)
     long pid = v_pid(ip->inum), k = v_kind(ip->inum);
     char v[MAXPATH];
     if (pid != 0 || k < K_SCTL || k >= K_FD || !sysctls[k - K_SCTL].rw) return -EACCES;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;     /* the machine's settings: not a jail's */
     if (off != 0 || n >= MAXPATH) return -EINVAL;
     if (user) { if (copyin(cur, v, src, n) < 0) return -EFAULT; }
     else kmemcpy(v, (char *)src, n);

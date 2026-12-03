@@ -74,8 +74,8 @@ int lstat(char *path, struct stat *st)
 }
 
 int fchmod(int fd, long mode) { return _fchmod(fd, mode); }
-int mkfifo(char *path, long mode) { errno = ENOSYS; return -1; }
-int mknod(char *path, long mode, long dev) { errno = ENOSYS; return -1; }
+/* mknod is a system call (os/kernel/fifo.c): FIFOs, and devices for root */
+int mkfifo(char *path, long mode) { return mknod(path, S_IFIFO + mode % 4096, 0); }
 
 int utime(char *path, struct utimbuf *t) { return _utime(path, t ? t->modtime : -1); }
 
@@ -217,15 +217,26 @@ clock_t times(struct tms *t)
     return uptime() / 10;
 }
 
-int getpriority(int which, int who) { return 0; }
-int setpriority(int which, int who, int prio) { return 0; }
-int flock(int fd, int op) { return 0; }
+/* nice values (the kernel's sysproc.c): its getpriority answers
+ * 20 - nice, so that no value reads as an error */
+int _getpriority(int which, int who);
+int _setpriority(int which, int who, int prio);
+int getpriority(int which, int who)
+{
+    int r = _getpriority(which, who);
+    return r < 0 ? -1 : 20 - r;
+}
+int setpriority(int which, int who, int prio) { return _setpriority(which, who, prio); }
 long __nharts(void);
 
 long sysconf(int name)
 {
     switch (name) {
-    case 30: return 2187;               /* _SC_PAGESIZE */
+#ifdef __trivm__
+    case 30: return 2187;               /* _SC_PAGESIZE: the MMU's page (mmap) */
+#else
+    case 30: return 4096;
+#endif
     case 0: return 19683;               /* _SC_ARG_MAX */
     case 2: return 100;                 /* _SC_CLK_TCK */
     case 4: return getdtablesize();     /* _SC_OPEN_MAX: the soft RLIMIT_NOFILE */
@@ -355,18 +366,30 @@ int pclose(FILE *f)
     return st;
 }
 
+/* the trailing X's become letters from /dev/urandom (the pid and the
+ * clock when it cannot be read), and the file is made with O_EXCL: a
+ * name that exists, a symbolic link included, is never opened, only
+ * tried again with other letters */
 int mkstemp(char *tmpl)
 {
-    long n = (long)strlen(tmpl);
+    long n = (long)strlen(tmpl), x = 0;
     static long seq;
+    while (x < n && tmpl[n - 1 - x] == 'X') x++;
+    if (x < 6) { errno = EINVAL; return -1; }
     for (int tries = 0; tries < 100; tries++) {
+        unsigned char r[16];
+        int rfd = open("/dev/urandom", O_RDONLY), got = rfd >= 0 ? (int)read(rfd, r, sizeof r) : 0;
+        if (rfd >= 0) close(rfd);
         long v = getpid() * 7919 + uptime() + seq++ * 104729;
-        for (long i = n - 1; i >= 0 && tmpl[i] == 'X'; i--) { tmpl[i] = 'a' + v % 26; v /= 26; }
-        int fd = open(tmpl, O_RDWR | O_CREAT, 0600);
-        struct stat st;
-        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0) return fd;
-        if (fd >= 0) close(fd);
-        for (long i = n - 1; i >= 0 && tmpl[i] >= 'a' && tmpl[i] <= 'z' && n - i <= 6; i--) tmpl[i] = 'X';
+        for (long k = 0; k < x; k++) {
+            long c = k < got ? (r[k] & 255) + v % 26 : v % 26;
+            tmpl[n - 1 - k] = 'a' + c % 26;
+            v /= 26;
+            if (!v) v = getpid() * 31 + seq * 17 + k;
+        }
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
     }
     errno = EEXIST;
     return -1;
@@ -515,12 +538,37 @@ int fcntl(int fd, int cmd, ...)
     va_end(ap);
     return _fcntl(fd, cmd, arg);
 }
-int chroot(char *path) { errno = EPERM; return -1; }
-int nice(int inc) { return 0; }
+/* nice(inc): the new nice value; -1 is one too, so errno tells (POSIX) */
+int nice(int inc)
+{
+    int e = errno;
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, 0);
+    if (n == -1 && errno) return -1;
+    errno = e;
+    n += inc;
+    if (n < -20) n = -20;
+    if (n > 19) n = 19;
+    if (setpriority(PRIO_PROCESS, 0, n) < 0) {
+        if (errno == EACCES) errno = EPERM;
+        return -1;
+    }
+    return n;
+}
 int _setsid(void);
 int setsid(void) { return _setsid(); }
-void sync(void) { }                      /* the cache is write-through */
-int fsync(int fd) { return 0; }
+/* The kernel's buffer cache is write-through (os/kernel/bio.c): every
+ * block is with the disk when it is written. sync and fsync make the
+ * emulator put the disk image on the host's disk (system call 82, the
+ * whole disk for one file too) */
+int _fsync(int fd);
+void sync(void) { _fsync(-1); }
+int fsync(int fd)
+{
+    if (fd < 0) { errno = EBADF; return -1; }
+    return _fsync(fd);
+}
+int fdatasync(int fd) { return fsync(fd); }
 long pathconf(char *path, int name) { return name == _PC_NAME_MAX ? 23 : 256; }
 char *ctermid(char *s) { return "/dev/tty"; }
 
@@ -730,10 +778,6 @@ int daemon(int nochdir, int noclose)
     return 0;
 }
 
-int sigfillset(sigset_t *s) { *s = -1; return 0; }
-int sigdelset(sigset_t *s, int sig) { return 0; }
-int sigismember(sigset_t *s, int sig) { return 0; }
-int sigprocmask(int how, sigset_t *set, sigset_t *old) { if (old) *old = 0; return 0; }
 
 /* fmemopen for reading: the bytes go through a temporary file */
 FILE *fmemopen(void *buf, size_t size, char *mode)

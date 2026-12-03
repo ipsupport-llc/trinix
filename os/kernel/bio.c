@@ -1,5 +1,6 @@
 /* bio.c - block buffer cache. Write-through: bwrite() hits the disk at
- * once, so the file system is consistent whenever the kernel is idle. */
+ * once, so the file system is consistent whenever the kernel is idle;
+ * bflush() asks the host to put it on its own disk. */
 #include "kernel.h"
 
 static struct buf bufs[NBUF];
@@ -60,6 +61,22 @@ struct buf *bread(long blockno)
 }
 
 void bwrite(struct buf *b) { disk(DISK_WRITE, b); }
+
+/* sync and fsync (docs/OS.md "sync"): every write is with the emulator
+ * already, which hands it to the image file; the disk's flush makes the
+ * host write the image to its own disk. An emulator older than the
+ * command refuses it (status -1): fs_init asks once, and without it a
+ * flush is done at once. A flush the host could not make (-2) shows
+ * that the command is there: such a failure at boot disables nothing */
+static int can_flush;
+
+void bflush_init(void) { can_flush = arch_disk_flush() != -1; }
+
+long bflush(void)
+{
+    if (!can_flush) return 0;
+    return arch_disk_flush() == 0 ? 0 : -EIO;
+}
 
 void brelse(struct buf *b)
 {

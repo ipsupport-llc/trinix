@@ -245,14 +245,15 @@ registers, one word each. In U mode any negative address raises PRIV.
 | −4   | CON_ROWS | r      | terminal rows available to the guest        |
 | −5   | CON_COLS | r      | terminal columns                            |
 | −6   | CON_TTY  | r      | +1 when the console is an interactive terminal, 0 when its input is a pipe or a file |
-| −10  | BLK_CMD  | w      | +1 read sector to RAM, −1 write RAM to sector |
+| −7   | CON_MODE | w      | 1 (at power-on): a newline (10) reaches a terminal as CR LF; 0: as a bare line feed, which moves down without going to the line's start. Output to a pipe or a file is the newline alone either way |
+| −10  | BLK_CMD  | w      | +1 read sector to RAM, −1 write RAM to sector, 0 flush |
 | −11  | BLK_SECT | rw     | sector number                               |
 | −12  | BLK_BUF  | rw     | physical address (word aligned)             |
 | −13  | BLK_STAT | r      | 0 ok, −1 error                              |
 | −14  | BLK_SIZE | r      | sectors on the disk (0 = no disk)           |
 | −20  | IE       | rw     | +1 IRQs enabled                             |
 | −21  | IPEND    | r      | lowest pending IRQ number, 0 none           |
-| −22  | IACK     | w      | clear pending IRQ n                         |
+| −22  | IACK     | w      | clear pending IRQ n; the console's (2) stays when the guest read CON_STAT or CON_IN since its last IACK and input or its end came after that read |
 | −30  | MEMSZ    | r      | RAM size in trytes                          |
 | −40  | TVEC     | rw     | exception handler address                   |
 | −41  | EPC      | rw     |                                             |
@@ -348,6 +349,23 @@ NIC takes shorter frames from the guest too (an ARP request is 42 bytes).
 The disk transfers one sector (729 words) per command and is done by the
 time the command store retires. Sector contents are words. The host
 backing file holds 729 little-endian u64 BCT words per sector.
+
+Each write reaches the backing file when the command retires; the host
+may still hold it in its own cache. Command 0, **flush**, puts every
+write so far on the host's disk (fsync(2) of the file, F_FULLFSYNC on
+macOS, so the drive's own cache too; FlushFileBuffers on Windows)
+before it retires; BLK_SECT and BLK_BUF are not used, and BLK_STAT is
+0, −1 when there is no disk, or −2 when the host's flush failed. An
+emulator older than the command refuses it with −1, so a guest can
+tell. A flush with no write since the last one that worked asks
+nothing of the host and is 0 at once. The emulator also flushes the
+file when the guest powers off or reboots, and when it exits with a
+disk attached (Ctrl-], a fatal error); one of those that fails is
+reported on stderr. With `$TRIVM_FLUSH_LOG` naming a file (opened
+once, with the disk), each flush that worked appends a line to it:
+`guest` (command 0), `halt` (power-off or reboot) or `exit`, followed
+by ` clean` when there was nothing to write; the isa and posix suites
+read it.
 
 ## Boot
 
