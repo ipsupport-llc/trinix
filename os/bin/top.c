@@ -27,7 +27,7 @@
 #define MAXCPU 8
 #define RESET "\033[0m"
 
-static char *states = "-RRSZ";               /* by procinfo state */
+static char *states = "-RRSZT";              /* by procinfo state (5: stopped) */
 static long last_pid[NPROC], last_ticks[NPROC];
 static long cpu_last[MAXCPU][3];              /* busy user, busy system, idle */
 static struct termios old;
@@ -97,10 +97,16 @@ static void bar(char *label, long user_x10, long sys_x10, int width, char *text)
     printf("\033[2m%s\033[0m\033[1m]\033[0m", text);
 }
 
-static void human(long trytes, char *out, int n)
+#ifdef __trivm__
+#define U "T"                         /* trytes */
+#else
+#define U "B"                         /* bytes on a binary machine */
+#endif
+
+static void human(long size, char *out, int n)
 {
-    if (trytes >= 1000000) snprintf(out, n, "%ld.%ldMT", trytes / 1000000, trytes / 100000 % 10);
-    else snprintf(out, n, "%ldkT", trytes / 1000);
+    if (size >= 1000000) snprintf(out, n, "%ld.%ldM" U, size / 1000000, size / 100000 % 10);
+    else snprintf(out, n, "%ldk" U, size / 1000);
 }
 
 /* the hart bars, memory, disk, and the summary on the right */
@@ -160,7 +166,7 @@ static int header(long dt)
             bar(lab, cu[line], cs[line], half, txt);
         } else if (line == ncpu) {
             char a[16], b[16];
-            human(tot - fr, a, sizeof a);             /* meminfo is in trytes */
+            human(tot - fr, a, sizeof a);             /* meminfo is in trytes (bytes) */
             human(tot, b, sizeof b);
             snprintf(txt, sizeof txt, "%s/%s", a, b);
             bar("Mem", tot ? (tot - fr) * 1000 / tot : 0, 0, half, txt);
@@ -215,10 +221,11 @@ static void collect(long dt)
 
 static void draw(long dt, long memtotal)
 {
+    long pagesz = sysconf(_SC_PAGESIZE);
     printf("\033[H");
     int used = header(dt) + 1;
     printf("\033[K\n");
-    printf("\033[30;42m  PID USER      S  CPU%%  MEM%%  RES kT    TIME+  Command%*s\033[0m\033[K\n",
+    printf("\033[30;42m  PID USER      S  CPU%%  MEM%%  RES k" U "    TIME+  Command%*s\033[0m\033[K\n",
            cols - 58 > 0 ? cols - 58 : 0, "");
     used += 1;
     if (sel >= nrows) sel = nrows - 1;
@@ -226,7 +233,7 @@ static void draw(long dt, long memtotal)
     for (int k = 0; k < nrows && used < rows - 1; k++, used++) {
         struct row *r = &rows_[k];
         long cs = r->ticks * TICK_MS / 10;           /* hundredths */
-        long mem = memtotal ? r->pages * 2187 * 1000 / memtotal : 0;   /* tenths of a % */
+        long mem = memtotal ? r->pages * pagesz * 1000 / memtotal : 0;   /* tenths of a % */
         char cmd[200], path[64];
         snprintf(path, sizeof path, "/proc/%ld/cmdline", r->pid);
         read_file(path, cmd, sizeof cmd);
@@ -242,7 +249,7 @@ static void draw(long dt, long memtotal)
         printf("%c", states[r->state]);
         if (k != sel && run) printf(RESET);
         printf(" %3ld.%ld %3ld.%ld %8.1f %3ld:%02ld.%02ld  ",
-               r->pct / 10, r->pct % 10, mem / 10, mem % 10, r->pages * 2.187,
+               r->pct / 10, r->pct % 10, mem / 10, mem % 10, r->pages * pagesz / 1000.0,
                cs / 6000, cs / 100 % 60, cs % 100);
         if (k != sel) printf(r->uid == 0 ? "\033[1m" : "\033[0m");
         printf("%.*s", room, cmd);

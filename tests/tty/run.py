@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tests/tty/run.py - drive trinix through a real pty: status line, raw
-mode (top with VTIME refresh, q to quit), back to cooked mode."""
+mode (top with VTIME refresh, q to quit), back to cooked mode, the
+console's ONLCR."""
 import os, pty, re, select, subprocess, sys, time
 
 os.chdir(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -71,6 +72,10 @@ os.write(fd, b"\x1b[B"); pump(0.2)
 os.write(fd, b"\x1b[F"); pump(0.2)
 step(b"a!\x1b:wq\r", PROMPT)
 step(b"cat /tmp/v.txt; echo vi-rc=$?\r", "\nvi-rc=")
+# the console's ONLCR reaches the host terminal (CON_MODE): off, a newline
+# only moves down, as screen's cursor motion needs (with the host pty's
+# own CR it drew deco in screen garbled); on again, it is CR LF
+step(b"stty -onlcr; printf 'nl1\\nnl2\\n'; stty onlcr; printf 'nl3\\nnl4\\n'\r", "\nnl4")
 # line editing: Tab completes commands, paths and $variables, Tab Tab
 # lists, Up recalls history, ^C drops the line, Left moves the cursor
 os.write(fd, b"ech\t")
@@ -84,21 +89,56 @@ step(b"\x1b[A\x1b[A\r", PROMPT)
 step(b"echo dropped\x03", r"\^C")
 # the prompt after the output first: typed earlier, shutdown was lost once under load
 step(b"echo edit\x1b[D\x1b[DXY\r", r"\nedXYit\s+root@trinix[^\n]*# ")
+# screen erases with the current background, as xterm does (defbce on,
+# ports/screen/TRINIX.md): deco paints its panels by a clear in their
+# colour. With upstream's defbce off it cleared in the default colours.
+step(b"screen\r", "Return to end")
+step(b"\r", PROMPT)
+bce_mark = len(buf)
+step(b"printf '\\033[44m\\033[2J\\033[m'; echo bce-done\r", "\nbce-done")
+def bg_at_clear(out):                      # the background in force at screen's clear
+    bg = None
+    for m in re.finditer(rb"\x1b\[([0-9;]*)([mJ])", out):
+        if m.group(2) == b"J":
+            if m.group(1) == b"2":
+                return bg
+            continue
+        for p in (m.group(1) or b"0").split(b";"):
+            if p in (b"0", b"", b"49") or (len(p) == 2 and p[:1] == b"4"):
+                bg = None if p in (b"0", b"", b"49") else p
+    return bg
+bce = bg_at_clear(re.sub(rb"\x1b7.*?\x1b8", b"", buf[bce_mark:], flags=re.S)) == b"44"
+# deco in screen: screen's termcap says kb=^H, the terminal sends DEL;
+# Backspace on deco's command line takes the X off either way
+step(b"deco\r", "Modify time")
+typed(b"echo deco-abX")
+os.write(fd, b"\x7f"); pump(0.3)
+step(b"c\r", "\ndeco-abc\n", 120)
+step(b"\x1b[21~", "quit the Demos Commander", 120)    # F10, as xterm sends it
+step(b"\r", PROMPT, 120)
+step(b"exit\r", "screen is terminating")
 step(b"shutdown 0\r", "trinix: shutdown")
 pump(0.5)
 _, status = os.waitpid(pid, 0)
 txt = buf.decode("utf-8", "replace")
 plain = ESC.sub(b"", buf).decode("utf-8", "replace")
 fails = []
-for want in ["Load average:", "Tasks:", "Uptime:", "spin", "cooked-again", "bytes written", "kilo-rc=42", "trinix: shutdown",
+for want in ["deco-abc", "Load average:", "Tasks:", "Uptime:", "spin", "cooked-again", "bytes written", "kilo-rc=42", "trinix: shutdown",
              "\ntab-cmd-ok", "\ntrinix\n", "passwd    pkg.conf  profile", "\n/root\n", "^C", "\nedXYit", "\nпервая строка\nsecond line!\nvi-rc=0"]:
     if want not in plain:
         fails.append("missing " + want)
+nostatus = re.sub(rb"\x1b7.*?\x1b8", b"", buf, flags=re.S)
+if b"nl1\nnl2\n" not in nostatus:
+    fails.append("with -onlcr a newline was not a bare LF")
+if b"nl3\r\nnl4\r\n" not in nostatus:
+    fails.append("with onlcr a newline was not CR LF")
 if not re.search(r"cpu +\d+% u *\d+% +[\d.]+Mips \| mem \d+/\d+pg \| \d+ procs", txt):
     fails.append("no status line")
+if not bce:
+    fails.append("screen did not erase with the background colour (bce)")
 if os.WEXITSTATUS(status) != 0:
     fails.append("exit status %d" % os.WEXITSTATUS(status))
 if fails:
     print("FAIL tty:", "; ".join(fails))
     sys.exit(1)
-print("ok   tty (status line, raw mode top, back to cooked, kilo edit+save+compile, vi, sh Tab/history/editing)")
+print("ok   tty (status line, raw mode top, back to cooked, kilo edit+save+compile, vi, console ONLCR, sh Tab/history/editing, screen bce, deco's Backspace in screen)")

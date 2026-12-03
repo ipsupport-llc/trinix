@@ -24,7 +24,7 @@ void fs_setstate(int clean)
 /* a disk file whose change the read-only root forbids */
 int fs_ro_inode(struct inode *ip)
 {
-    return root_ro && ip->inum < PROC_INO && ip->type != T_DEV;
+    return root_ro && ip->inum < PROC_INO && ip->type != T_DEV && ip->type != T_FIFO;
 }
 
 /* the base tree under /usr (docs/OS.md "The base: trees A and B"):
@@ -35,6 +35,7 @@ static long tree_ino, tree_of;
 
 void fs_init(void)
 {
+    bflush_init();                     /* does the disk take the flush command (bio.c) */
     struct buf *b = bread(0);
     long *boot = b->data;
     if (boot[0] != BOOT_MAGIC) panic("no boot block");
@@ -184,6 +185,7 @@ struct inode *iget(long inum)
     struct inode *ip = empty;
     ip->inum = inum;
     ip->ref = 1;
+    ip->fifo = 0;
     if (inum >= PROC_INO) { proc_fill(ip); return ip; }
     struct buf *b = bread(sb.inodestart + inum / IPB);
     struct dinode *d = dino(b, inum);
@@ -445,9 +447,14 @@ struct inode *dirlookup(struct inode *dp, char *name, long *poff)
     char de[DIRENT];
     if (dp->type != T_DIR) return 0;
     if (is_proc_dir(dp)) return proc_lookup(dp, name);
+    if (!poff && dp == jail_root() && dp && !kstrcmp(name, "proc")) {   /* a jail's /proc (procfs.c filters it) */
+        struct inode *pr = proc_root();
+        if (pr) return pr;
+    }
     if (tree_ino && !poff) {                    /* /usr is the base tree; its .. the root */
+        struct inode *r = cur->tg ? cur->tg->root : 0;   /* under chroot: .. is /system's */
         if (dp->inum == ROOTINO && !kstrcmp(name, "usr")) return iget(tree_ino);
-        if (dp->inum == tree_ino && !kstrcmp(name, "..")) return iget(ROOTINO);
+        if (dp->inum == tree_ino && !kstrcmp(name, "..") && (!r || r->inum == ROOTINO)) return iget(ROOTINO);
     }
     for (long off = 0; off < dp->size; off += DIRENT) {
         if (readi(dp, 0, (long)de, off, DIRENT) != DIRENT) break;
@@ -528,10 +535,11 @@ static char *skipelem(char *path, char *name, int *toolong)
 static struct inode *namex_at(struct inode *base, char *path, int parent, char *name,
                               int follow, int depth)
 {
-    struct inode *ip, *next;
+    struct inode *ip, *next, *root = cur->tg ? cur->tg->root : 0;   /* chroot's, or 0 */
+    struct inode *jroot = jail_root();             /* above any chroot inside it (jail.c) */
     int toolong = 0, base_owned = 0;
     if (!base && cur->atbase) { base = cur->atbase; cur->atbase = 0; base_owned = 1; }
-    if (*path == '/') ip = iget(ROOTINO);
+    if (*path == '/') ip = root ? idup(root) : iget(ROOTINO);
     else ip = idup(base ? base : cur->tg->cwd);
     if (base_owned) iput(base);
     namei_err = ENOENT;
@@ -539,7 +547,8 @@ static struct inode *namex_at(struct inode *base, char *path, int parent, char *
         if (toolong || ip->type != T_DIR) { namei_err = toolong ? ENAMETOOLONG : ENOTDIR; iput(ip); return 0; }
         if (!permitted(ip, 1)) { namei_err = EACCES; iput(ip); return 0; }
         if (parent && *path == 0) return ip;
-        next = dirlookup(ip, name, 0);
+        if ((ip == root || ip == jroot) && !kstrcmp(name, "..")) next = idup(ip);   /* .. of the root is itself */
+        else next = dirlookup(ip, name, 0);
         if (!next) { iput(ip); return 0; }
         if (next->type == T_SYMLINK && (*path || follow)) {
             char buf[MAXPATH * 2];

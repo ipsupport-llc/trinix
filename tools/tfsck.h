@@ -146,7 +146,7 @@ static int cmd_fsck(int repair)
     for (i = 1; i < ninodes; i++) {
         iread(i, ino);
         if (ino[0] == 0) continue;
-        if (ino[0] != T_DIR && ino[0] != T_FILE && ino[0] != T_DEV && ino[0] != 5 && ino[0] != 6) {   /* 5 symlink, 6 socket */
+        if (ino[0] != T_DIR && ino[0] != T_FILE && ino[0] != T_DEV && (ino[0] < 4 || ino[0] > 6)) {   /* 4 fifo, 5 symlink, 6 socket */
             problem(1, "inode %ld: bad type %ld (cleared)", i, ino[0]);
             if (fix) { memset(ino, 0, sizeof ino); iwrite(i, ino); }
             continue;
