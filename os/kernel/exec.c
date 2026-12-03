@@ -141,6 +141,7 @@ static int load(struct xargs *x, char *path, int depth)
 
     /* 5. commit */
     uvm_free(cur);
+    mm_free(cur->tg);                             /* the old image's mappings */
     cur->tg->pt = tmg.pt;
     cur->tg->heap_lo = tmg.brk;
     cur->tg->brk = tmg.brk;

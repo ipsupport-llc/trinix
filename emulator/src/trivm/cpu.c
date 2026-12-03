@@ -2,6 +2,7 @@
  * The contract is docs/ISA.md; keep the two in step. */
 #include "vm.h"
 #include "fpu.h"
+#include "../disk.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,7 +41,7 @@ Mach *mach_new(int64_t mem_trytes, int nharts)
 
 void mach_free(Mach *m)
 {
-    if (m->blk) fclose(m->blk);
+    disk_close(m->blk);                /* flushed: the guest halted or reboots */
     for (int h = 0; h < m->nharts; h++) {
         host_pair_close(m->hart[h]->wake);
         free(m->hart[h]);

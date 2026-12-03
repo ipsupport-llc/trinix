@@ -122,11 +122,12 @@ void procfs_key(char *k) { put(k); pad(16 - kstrlen(k)); put(": "); }
 static long count_state(int a, int b)
 {
     long n = 0;
-    for (int i = 0; i < NPROC; i++) if (proc[i].state == a || proc[i].state == b) n++;
+    for (int i = 0; i < NPROC; i++)
+        if ((proc[i].state == a || proc[i].state == b) && (a != P_RUNNABLE || !proc_parked(&proc[i]))) n++;
     return n;
 }
 
-static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)" };
+static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)", "T (stopped)" };
 
 static void fd_target(struct proc *p, long fd)
 {
@@ -272,7 +273,7 @@ static int generate(long ino)
     if (!p) return 0;
     if (k == K_STATUS) {
         put("Name:\t"); put(p->name); put("\n");
-        put("State:\t"); put(states[p->state]); put("\n");
+        put("State:\t"); put(states[p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state]); put("\n");
         kv("Pid", p->pid);
         kv("PPid", p->ppid);
         kv("PGid", p->pgid);

@@ -104,8 +104,10 @@ has $O/4.log "fallback *: from slot B: it never reached a good start" "/proc/boo
 out/tfs fsck $D > $O/4.fsck || bad "fsck after the boots"
 
 # 5. a disk of the first format (one kernel; here the broken one) with
-#    files on it is upgraded in place, then gets the system and boots
-out/tfs mkfs $U 19683 2187 $O/halt.trx old > /dev/null || bad "mkfs old"
+#    files on it is upgraded in place, then gets the system and boots.
+#    26244 blocks: the system and the default packages take some 18800,
+#    and TriLM (20750, when `make trilm` made it) does not fit, as in CI
+out/tfs mkfs $U 26244 2187 $O/halt.trx old > /dev/null || bad "mkfs old"
 out/tfs putb $U out/kernel.trx /big
 out/tfs put $U os/etc/profile /profile
 out/tfs mkdir $U /boot

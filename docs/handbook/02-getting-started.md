@@ -6,8 +6,30 @@ either.
 
 ## From a release
 
-https://trinixos.com/download/ has the emulator for macOS, Linux and
-Windows. Unpack it and, in its folder:
+One command installs the newest release and fetches its disk. On macOS
+and Linux, in a terminal:
+
+    curl -fsSL https://trinixos.com/install.sh | sh
+    trinix                 # boots it: 4 harts, the network on
+
+On Windows, in PowerShell:
+
+    irm https://trinixos.com/install.ps1 | iex
+
+then `trinix` in a new terminal. The installer picks the build for the
+machine, checks it against the release's SHA256SUMS (and their
+signature, where minisign is installed), puts it in `~/.trinix`
+(`%LOCALAPPDATA%\trinix` on Windows) with `trinix` on the PATH
+(`~/.local/bin`), and runs `trinix init`.
+
+Later, `trinix update` installs a newer release of the emulator and
+the launcher the same way, beside the old one: it says when there is
+none, and refuses a download that does not check. Running the
+installer again does the same. The disk and your files on it stay;
+inside trinix, `sysupdate` updates the base system on the disk.
+
+Or by hand: https://trinixos.com/download/ has the emulator for macOS,
+Linux and Windows. Unpack it and, in its folder:
 
     ./trinix init          # fetches this release's disk and checks it
     ./trinix               # boots it: 4 harts, the network on
@@ -17,7 +39,9 @@ On Windows `trinix init` and `trinix` (trinix.cmd beside trivm.exe).
 same for the RISC-V machine (`-Machine riscv64` on Windows). The disk
 stays between runs (`trinix where` says where); `trinix init --force`
 starts over. `trinix help` lists the options: harts, port forwards
-(`-N 2222:22`), no network.
+(`-N 2222:22`), no network. `trinix update` in such a folder only says
+when there is a newer release (unpack its archive, or use the
+installer).
 
 Then go on at "Log in" below; skip what concerns building.
 
