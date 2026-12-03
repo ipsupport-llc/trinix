@@ -9,6 +9,11 @@
 # NAME..., upgrade, list, autoremove, gc, boot. The state is an SQLite
 # database in /pkg/db; packages live in /pkg/store; /pkg/bin and
 # /pkg/share point at the running release's profile.
+#
+# Run as sysupdate (/usr/bin/sysupdate is a link to pkg) it updates the
+# base from the signed base set of its release line (docs/PKG.md "The
+# base set", sysupdate(8)): `sysupdate check`, `sysupdate`, `sysupdate
+# status`. One file, because Tryton v1 cannot import a module of its own.
 import hashlib
 import os
 import shutil
@@ -128,14 +133,16 @@ def live_pkg(pid: str) -> bool:
     if not os.path.exists(st):
         return False
     t = read_text(st)
-    return "Name:\tpkg\n" in t or "Name:\tpython" in t     # python: pkg.ty on a host
+    return "Name:\tpkg\n" in t or "Name:\tsysupdate\n" in t or "Name:\tpython" in t   # python: pkg.ty on a host
 
 
 def lock() -> None:
+    lock_at(path("/pkg/db/lock"), "another pkg is running (/pkg/db/lock; if none is, remove it)")
+
+
+def lock_at(d: str, busy: str) -> None:
     global LOCK
-    os.makedirs(path("/pkg/db"), exist_ok=True)
-    d = path("/pkg/db/lock")
-    busy = "another pkg is running (/pkg/db/lock; if none is, remove it)"
+    os.makedirs(os.path.dirname(d), exist_ok=True)
     if os.path.isdir(d):
         pid = lock_owner(d)
         if live_pkg(pid):
@@ -215,8 +222,12 @@ def signed(data: bytes, sig: str) -> bool:
     return False
 
 
-def cmd_update() -> None:
-    rel = "releases/" + RELEASE + "/" + MACHINE + "/index"
+def best_index(name: str, what: str, magic: str, quiet: bool) -> tuple[str, str, int]:
+    """the newest good signed index releases/RELEASE/MACHINE/name of
+    the mirrors: its text, hash and serial (-1: none); magic is its
+    first line's word, so a package index never passes for a base index
+    or the other way round (one key signs both)"""
+    rel = "releases/" + RELEASE + "/" + MACHINE + "/" + name
     best = ""
     best_hash = ""
     best_serial = -1
@@ -225,21 +236,29 @@ def cmd_update() -> None:
             data = fetch_from(m, rel)
             sig = fetch_from(m, rel + ".sig").decode("ascii")
         except Exception as e:
-            say(m + ": " + str(e))
+            if not quiet:
+                say(m + ": " + str(e))
             continue
         if not signed(data, sig):
-            say(m + ": the index's signature does not check: skipped")
+            if not quiet:
+                say(m + ": the " + what + "'s signature does not check: skipped")
             continue
         text = data.decode("utf-8")
         head = parse_blocks(text, "package")[0]
-        if head.get("release", "") != RELEASE or head.get("machine", "") != MACHINE:
-            say(m + ": an index for another release or machine: skipped")
+        if head.get(magic, "") != "1" or head.get("release", "") != RELEASE or head.get("machine", "") != MACHINE:
+            if not quiet:
+                say(m + ": not the " + what + " of " + RELEASE + "/" + MACHINE + ": skipped")
             continue
         n = int(head.get("serial", "0"))
         if n > best_serial:
             best_serial = n
             best = text
             best_hash = b27sha(data)
+    return (best, best_hash, best_serial)
+
+
+def cmd_update() -> None:
+    best, best_hash, best_serial = best_index("index", "index", "trinix-index", False)
     if best_serial < 0:
         raise PkgError("no mirror gave a good index for " + RELEASE + "/" + MACHINE)
     con = db()
@@ -265,6 +284,15 @@ def cmd_update() -> None:
                     (RELEASE, MACHINE, best_serial, best_hash))
     say(RELEASE + "/" + MACHINE + ": " + str(len(blocks) - 1) + " packages (serial " + str(best_serial) + ")")
     con.close()
+    if ROOT == "":                     # and the base (sysupdate check): a line when there is a newer one
+        try:
+            got = su_check(True)
+            if su_newer(got.get("version", ""), running_version()):
+                say(available(got))
+        except PkgError:
+            pass
+        except OSError:
+            pass
 
 
 # ---- the index, as fetched ----
@@ -802,11 +830,387 @@ def cmd_gc() -> None:
     con.close()
 
 
+# ---- the base: sysupdate (docs/PKG.md "The base set") ----
+# The base of a release line X.Y is one signed set per machine,
+# releases/X.Y/MACHINE/base on the mirrors. sysupdate checks it as pkg
+# update checks the package index (the same keys; a serial never lower
+# than the last one seen, kept in /var/db/sysupdate/base) and writes a
+# newer set into the idle base tree, its kernel into the idle slot bound
+# to that tree, on trial (kinstall -t): one write of the boot block
+# switches both, and the firmware's fallback brings the old pair back.
+
+SU = "/var/db/sysupdate"
+BLOCKS: dict[str, int] = {"trivm": 2187, "riscv64": 4096}     # a disk block in units (trytes, bytes)
+
+
+def su_say(msg: str) -> None:
+    print("sysupdate: " + msg)
+    sys.stdout.flush()
+
+
+def version_key(v: str) -> list[int]:
+    """X.Y.Z-rc.N < X.Y.Z < X.Y.Z+1 within the line RELEASE (X.Y);
+    a development build X.Y-dev.N comes before them all; [] for a
+    version of another line or none"""
+    if v.startswith(RELEASE + "-dev."):
+        n = v[len(RELEASE) + 5:]
+        if n.isdigit():
+            return [-1, 0, int(n)]
+        return []
+    if not v.startswith(RELEASE + "."):
+        return []
+    rest = v[len(RELEASE) + 1:]
+    rc = -1
+    i = rest.find("-rc.")
+    if i >= 0:
+        if not rest[i + 4:].isdigit():
+            return []
+        rc = int(rest[i + 4:])
+        rest = rest[:i]
+    if not rest.isdigit():
+        return []
+    if rc >= 0:
+        return [int(rest), 0, rc]
+    return [int(rest), 1, 0]
+
+
+def su_newer(a: str, b: str) -> bool:
+    """is version a newer than version b?"""
+    ka = version_key(a)
+    kb = version_key(b)
+    if len(ka) == 0:
+        return False
+    if len(kb) == 0:
+        return True
+    for i in range(3):
+        if ka[i] != kb[i]:
+            return ka[i] > kb[i]
+    return False
+
+
+def running_version() -> str:
+    """the running base's version (a disk from before versions: dev.0)"""
+    return os_release().get("TRINIX_VERSION", RELEASE + "-dev.0")
+
+
+def named(f: dict[str, str]) -> str:
+    return "trinix " + f.get("version", "?") + " (" + f.get("codename", "?") + ")"
+
+
+def available(f: dict[str, str]) -> str:
+    return named(f) + " is available: sysupdate"
+
+
+def put_text(p: str, text: str) -> None:
+    """write p whole, through a temporary and a rename"""
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".new", "w") as f:
+        f.write(text)
+    os.rename(p + ".new", p)
+
+
+def known_base() -> dict[str, str]:
+    """the base index last taken (empty: none)"""
+    p = path(SU + "/base")
+    if not os.path.exists(p):
+        return {}
+    return parse_blocks(read_text(p), "package")[0]
+
+
+def su_check(quiet: bool) -> dict[str, str]:
+    """fetch and check the base index of this line and machine, keep it
+    (never one with a lower serial, nor the same serial with other
+    contents), and say at login whether it is newer"""
+    best, best_hash, best_serial = best_index("base", "base index", "trinix-base", quiet)
+    if best_serial < 0:
+        raise PkgError("no mirror gave a good base index for " + RELEASE + "/" + MACHINE)
+    f = parse_blocks(best, "package")[0]
+    w = f.get("file", "").split()
+    if len(version_key(f.get("version", ""))) == 0 or len(w) != 2 or not w[1].isdigit() or \
+            not good_name(f.get("codename", "-")) or not f.get("size", "").isdigit():
+        raise PkgError("a bad base index: version " + f.get("version", "?") + " of line " + RELEASE)
+    p = path(SU + "/base")
+    if os.path.exists(p):
+        old = read_text(p)
+        n = int(parse_blocks(old, "package")[0].get("serial", "0"))
+        if n > best_serial:
+            raise PkgError("the mirrors' base index (serial " + str(best_serial) + ") is older than the one known ("
+                           + str(n) + "): kept the known one")
+        if n == best_serial and b27sha(old.encode("utf-8")) != best_hash:
+            raise PkgError("the mirrors' base index has the known serial (" + str(best_serial)
+                           + ") but other contents: kept the known one")
+    put_text(p, best)
+    r = subprocess.run(["date", "+%Y-%m-%d %H:%M"], capture_output=True, text=True)
+    put_text(path(SU + "/checked"), r.stdout)
+    su_notice()
+    return f
+
+
+def su_notice() -> None:
+    """/var/db/sysupdate/notice, which the login shell prints after
+    /etc/motd: an update written and waiting for a reboot, or a newer
+    base on the mirrors; none when the base is up to date"""
+    n = path(SU + "/notice")
+    pend = path(SU + "/pending")
+    f = known_base()
+    if os.path.exists(pend):
+        put_text(n, read_text(pend).strip() + " is installed: reboot to start it\n")
+    elif len(f) > 0 and su_newer(f.get("version", ""), running_version()):
+        put_text(n, available(f) + "\n")
+    elif os.path.exists(n):
+        os.remove(n)
+
+
+def su_boot() -> None:
+    """at boot (pkg boot, no network): a reboot has started what was
+    waiting, or the firmware fell back; say what holds now"""
+    if os.path.exists(path(SU + "/pending")):
+        os.remove(path(SU + "/pending"))
+    su_notice()
+
+
+def proc_word(p: str) -> str:
+    if not os.path.exists(p):
+        return "-"
+    return read_text(p).strip()
+
+
+def slots() -> list[str]:
+    """kinstall -l: the boot block's lines ([] when it cannot be read)"""
+    r = subprocess.run(["kinstall", "-l"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    return r.stdout.strip().split("\n")
+
+
+def tree_units(d: str, block: int) -> int:
+    """the room the files below d take, in whole blocks"""
+    n = 0
+    for name in os.listdir(d):
+        p = d + "/" + name
+        if os.path.islink(p):
+            n += block
+        elif os.path.isdir(p):
+            n += block + tree_units(p, block)
+        else:
+            n += (os.lstat(p).st_size + block - 1) // block * block
+    return n
+
+
+SET_TRIES = 3
+
+
+def fetch_set_from(m: str, rel: str, dest: str, size: int, h: str) -> str:
+    """one download of the set from mirror m into dest: "" when it came
+    whole and its hash matches, else what went wrong"""
+    hs = hashlib.sha256()
+    n = 0
+    try:
+        with open(dest, "wb") as out:
+            if m.startswith("file:"):
+                with open(m[5:] + rel, "rb") as src:
+                    while True:
+                        b = src.read(65536)
+                        if len(b) == 0:
+                            break
+                        hs.update(b)
+                        out.write(b)
+                        n += len(b)
+            else:
+                resp = urllib.request.urlopen(m + rel, None, 120)
+                while True:
+                    b = resp.read(65536)
+                    if len(b) == 0:
+                        break
+                    hs.update(b)
+                    out.write(b)
+                    n += len(b)
+    except Exception as e:
+        return str(e) + " after " + str(n) + " of " + str(size)
+    if n != size:
+        return "the download ended after " + str(n) + " of " + str(size)
+    if tryton.b27encode(hs.digest()) != h:
+        return "the base set does not match its index"
+    return ""
+
+
+def fetch_set(f: dict[str, str]) -> str:
+    """the set into /var/cache/sysupdate, its size and hash checked as
+    it streams in (it is too big to hold in memory): its path. A
+    download that breaks off is tried again from the start (urlopen has
+    no Range), SET_TRIES times a mirror"""
+    w = f["file"].split()
+    h = w[0]
+    size = int(w[1])
+    rel = "files/" + h + ".tbase"
+    os.makedirs(path("/var/cache/sysupdate"), exist_ok=True)
+    dest = path("/var/cache/sysupdate/" + h[:16] + ".gz")   # TFS names: 23 characters at most
+    for m in MIRRORS:
+        for t in range(1, SET_TRIES + 1):
+            e = fetch_set_from(m, rel, dest, size, h)
+            if e == "":
+                return dest
+            if t < SET_TRIES:
+                su_say(m + ": " + e + "; trying again (" + str(t + 1) + " of " + str(SET_TRIES) + ")")
+            else:
+                su_say(m + ": " + e)
+    if os.path.exists(dest):
+        os.remove(dest)
+    raise PkgError("no mirror has the base set " + h)
+
+
+def manifest_head(p: str) -> dict[str, str]:
+    """the head of a set's manifest, the lines before its first dir,
+    file or link line: parse_blocks would join a thousand file lines
+    into ever longer strings, and the heap that leaves behind is copied
+    by every fork after it (64 MB on riscv64, where kinstall then failed
+    with ENOMEM)"""
+    d: dict[str, str] = {}
+    for line in read_text(p).split("\n"):
+        i = line.find(" ")
+        if i < 0:
+            continue
+        k = line[:i]
+        if k == "dir" or k == "file" or k == "link":
+            break
+        d[k] = line[i + 1:]
+    return d
+
+
+def su_install() -> None:
+    r = subprocess.run(["id"], capture_output=True, text=True)      # uid=0(root) ... [euid=N(name)]
+    if not ((r.stdout.startswith("uid=0(") and " euid=" not in r.stdout) or " euid=0(" in r.stdout):
+        raise PkgError("only root updates the base")
+    lock_at(path(SU + "/lock"), "another sysupdate is running (" + SU + "/lock; if none is, remove it)")
+    f = su_check(False)
+    now = running_version()
+    if not su_newer(f["version"], now):
+        su_say("trinix " + now + " is up to date (the mirror has " + f["version"] + ")")
+        return
+    if os.path.exists(path(SU + "/pending")):
+        raise PkgError(read_text(path(SU + "/pending")).strip() + " is installed already: reboot to start it")
+    run = proc_word("/proc/sys/kernel/bootslot")
+    tree = proc_word("/proc/sys/kernel/basetree")
+    head = slots()
+    if len(head) == 0 or not os.path.isdir("/system/A") or (run != "A" and run != "B") or (tree != "A" and tree != "B"):
+        raise PkgError("this disk has no base trees and kernel slots A and B (docs/OS.md); make a new one")
+    if not head[0].startswith("running " + run + ", active " + run + ","):
+        raise PkgError("slot " + run + " runs, but the boot block names another one (" + head[0]
+                       + "): an update waits for a reboot, or this boot was picked in the menu; reboot first")
+    idle = "A" if tree == "B" else "B"
+    top = "/system/" + idle
+    cache = path("/var/cache/sysupdate")
+    if os.path.isdir(cache):           # what an interrupted update left: not counted against the room
+        for name in os.listdir(cache):
+            remove_tree(cache + "/" + name)
+    block = BLOCKS.get(MACHINE, 4096)
+    size = int(f["file"].split()[1])
+    free = shutil.disk_usage("/")[2]
+    held = tree_units(top, block)
+    need = int(f["size"]) + size + 16 * block
+    if free < size + 16 * block or free + held < need:
+        raise PkgError(named(f) + " needs " + str(need // block) + " free blocks with tree " + idle + "'s "
+                       + str(held // block) + "; there are " + str(free // block) + ": make room first")
+    su_say("fetching " + named(f) + " (" + str(size) + " bytes)")
+    gz = fetch_set(f)
+    su_say("writing it into tree " + idle)
+    for name in sorted(os.listdir(top)):
+        remove_tree(top + "/" + name)
+    r = subprocess.run(["tar", "-x", "-z", "-f", gz, "-C", top], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise PkgError("tar: " + r.stderr.strip() + " (tree " + idle + " is left half written; the running base is not touched)")
+    os.remove(gz)
+    man = manifest_head(top + "/+base/MANIFEST")
+    if man.get("trinix-base", "") != "1" or man.get("release", "") != RELEASE or man.get("machine", "") != MACHINE \
+            or man.get("version", "") != f["version"]:
+        raise PkgError("the set's manifest is not for " + named(f) + " on " + MACHINE)
+    r = subprocess.run(["kinstall", "-t", idle, top + "/+base/kernel", top + "/+base/kernel.map"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise PkgError("kinstall: " + r.stderr.strip() + " (the running base and kernel stay)")
+    k = "/boot/kernel" if MACHINE == "trivm" else "/boot/kernel.elf"
+    os.rename(top + "/+base/kernel", k)              # the newest kernel and its symbols, as install.sh has them
+    os.rename(top + "/+base/kernel.map", "/boot/kernel.map")
+    remove_tree(top + "/+base")
+    put_text(path(SU + "/pending"), named(f) + "\n")
+    su_notice()
+    old = os_release()
+    su_say(named(f) + " is in tree " + idle + ", its kernel in slot " + ("A" if run == "B" else "B") + ", on trial")
+    su_say("reboot to start it; if it never starts well, the firmware brings back trinix "
+           + old.get("TRINIX_VERSION", now) + " (slot " + run + ", tree " + tree + ")")
+
+
+def tree_version(t: str) -> str:
+    p = "/system/" + t + "/lib/os-release"
+    if not os.path.exists(p):
+        return "nothing"
+    for line in read_text(p).split("\n"):
+        if line.startswith("VERSION="):
+            return "trinix " + line[8:].replace('"', "")
+    return "a base without a version"
+
+
+def su_status() -> None:
+    rel = os_release()
+    run = proc_word("/proc/sys/kernel/bootslot")
+    tree = proc_word("/proc/sys/kernel/basetree")
+    print("running:    trinix " + rel.get("VERSION", running_version()) + " on " + MACHINE
+          + ", kernel slot " + run + ", tree " + tree)
+    if tree == "A" or tree == "B":
+        idle = "A" if tree == "B" else "B"
+        print("tree " + idle + ":     " + tree_version(idle))
+    for line in slots():
+        print("boot block: " + line)
+    if os.path.exists(path(SU + "/pending")):
+        print("waiting:    " + read_text(path(SU + "/pending")).strip() + ": reboot to start it")
+    f = known_base()
+    if len(f) == 0:
+        print("last check: never (sysupdate check)")
+        return
+    when = read_text(path(SU + "/checked")).strip() if os.path.exists(path(SU + "/checked")) else "?"
+    what = available(f) if su_newer(f.get("version", ""), running_version()) else "up to date"
+    print("last check: " + when + ": " + what + " (the mirror has " + f.get("version", "?")
+          + ", serial " + f.get("serial", "?") + ")")
+
+
+def su_main(cmd: str) -> None:
+    if cmd == "check":
+        f = su_check(False)
+        if su_newer(f["version"], running_version()):
+            su_say(available(f))
+        else:
+            su_say("trinix " + running_version() + " is up to date")
+    elif cmd == "status":
+        su_status()
+    else:
+        su_install()
+
+
 def usage() -> None:
     print("usage: pkg [--root DIR] [--release R] [--machine M] [--mirror URL] COMMAND\n"
           "  update | search [WORD] | info NAME | install NAME... | remove NAME...\n"
           "  upgrade | list | autoremove | gc | boot", file=sys.stderr)
     sys.exit(2)
+
+
+def sysupdate(args: list[str]) -> None:
+    """pkg run as sysupdate: check, status, or (no command) install"""
+    if len(args) > 1 or (len(args) == 1 and args[0] != "check" and args[0] != "status"):
+        print("usage: sysupdate [check | status]", file=sys.stderr)
+        sys.exit(2)
+    rc = 0
+    try:
+        load_config()
+        su_main(args[0] if len(args) == 1 else "")
+    except PkgError as e:
+        print("sysupdate: " + str(e), file=sys.stderr)
+        rc = 1
+    except OSError as e:
+        print("sysupdate: " + str(e), file=sys.stderr)
+        rc = 1
+    unlock()
+    if rc != 0:
+        sys.exit(rc)
 
 
 def main() -> None:
@@ -822,6 +1226,9 @@ def main() -> None:
         else:
             MIRRORS.append(args[1] if args[1].endswith("/") else args[1] + "/")
         args = args[2:]
+    if os.path.basename(sys.argv[0]) == "sysupdate":
+        sysupdate(args)
+        return
     if len(args) == 0:
         usage()
     cmd = args[0]
@@ -858,6 +1265,8 @@ def main() -> None:
             cmd_gc()
         else:
             cmd_boot()
+            if ROOT == "":
+                su_boot()              # what a reboot did to a waiting base update
     except PkgError as e:
         print("pkg: " + str(e), file=sys.stderr)
         rc = 1

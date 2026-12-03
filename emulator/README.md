@@ -16,7 +16,9 @@ with no privileges). Each hart is a host thread.
 
 - `src/main.c` picks the machine; `src/trivm/` is the ternary machine
   (cpu.c, dev.c, fpu.c, mon.c the status line), `src/rv64/` the RISC-V
-  one, `src/slirp/` the network gateway both use.
+  one, `src/slirp/` the network gateway both use, `src/disk.c` the
+  disk image both open, flush (the disk's command 0, power-off, reboot,
+  exit) and close.
 - `src/host.h` is everything the emulator asks of the host OS (console,
   waiting, sockets, time, entropy): `src/host/posix.c` for macOS and
   Linux, `src/host/win32.c` for Windows, with `win32.manifest` (UTF-8 as

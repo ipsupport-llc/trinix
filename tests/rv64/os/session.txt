@@ -24,6 +24,8 @@ chmod 755 /tmp/s.sh
 /tmp/s.sh one two
 ls /boot
 df -h /
+# top: one frame (q from a pipe); sizes in bytes on a binary machine
+echo q | top | grep -q 'Dsk.*MB/.*MB' && echo top in bytes
 seq 0.5 0.25 2
 printf '%.3f %g %e\n' 2.5 0.1 1234.5
 echo 3.5 1.25 10 2e1 | tr ' ' '\n' | sort -n | tr '\n' ' '; echo

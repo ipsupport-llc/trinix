@@ -38,7 +38,7 @@ typedef long sigset_t;
 #define SIG_IGN ((sighandler_t)1)
 #define SIG_ERR ((sighandler_t)-1)
 #define SA_RESTART 0x10000000
-#define SA_NOCLDSTOP 1                  /* trinix stops no process */
+#define SA_NOCLDSTOP 1                  /* accepted, not honored: a stop or continue sends SIGCHLD too */
 struct sigaction { sighandler_t sa_handler; sigset_t sa_mask; int sa_flags; };
 sighandler_t signal(int sig, sighandler_t h);
 int sigaction(int sig, struct sigaction *act, struct sigaction *old);
@@ -53,6 +53,14 @@ int sigprocmask(int how, sigset_t *set, sigset_t *old);
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
+int pthread_sigmask(int how, sigset_t *set, sigset_t *old);
+int sigsuspend(sigset_t *mask);
+int sigpending(sigset_t *set);
+/* sigprocmask/pthread_sigmask: a mask per thread, inherited by new
+ * threads, fork and exec. A blocked signal stays pending (sigpending)
+ * until it is unblocked; SIGKILL and SIGSTOP are never blocked.
+ * sigsuspend(m) waits with mask m until a signal is taken; the handler
+ * runs with the old mask back, then sigsuspend returns -1, EINTR. */
 unsigned alarm(unsigned sec);
 int pause(void);
 int killpg(int pgrp, int sig);

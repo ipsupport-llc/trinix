@@ -62,6 +62,7 @@ Where things are
   /var/www      what httpd serves on port 80 (service httpd enable)
   /proc         processes, harts, memory, network
   help          the shell's syntax and builtins; ls /bin for programs
+  man           a page for every command: man ls, man -k WORD, man intro
 
 Leaving
 -------

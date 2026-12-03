@@ -238,13 +238,14 @@ the console moves bytes (UTF-8), not code points. Implemented:
 | 3 | 0x10000018 | CON_IN | r | next byte, 0 none, −1 end of input |
 | 4, 5 | 0x10000020, 28 | CON_ROWS, CON_COLS | r | terminal size (24 × 80 when unknown) |
 | 6 | 0x10000030 | CON_TTY | r | 1 when stdin is a terminal |
-| 10 | 0x10000050 | BLK_CMD | w | +1 read the sector into RAM, −1 write RAM to it |
+| 7 | 0x10000038 | CON_MODE | w | 1 (at power-on): a newline byte reaches a terminal as CR LF; 0: as a bare line feed (as on trivm) |
+| 10 | 0x10000050 | BLK_CMD | w | +1 read the sector into RAM, −1 write RAM to it, 0 flush (as on trivm) |
 | 11 | 0x10000058 | BLK_SECT | rw | sector number |
 | 12 | 0x10000060 | BLK_BUF | rw | physical address of 4096 bytes in RAM |
 | 13 | 0x10000068 | BLK_STAT | r | 0 ok, −1 error (no disk, sector or buffer out of range) |
 | 14 | 0x10000070 | BLK_SIZE | r | sectors on the disk (0: none) |
 | 21 | 0x100000A8 | IPEND | r | lowest pending device IRQ (2: console input, 4: Ethernet receive), 0 none |
-| 22 | 0x100000B0 | IACK | w | clear device IRQ n |
+| 22 | 0x100000B0 | IACK | w | clear device IRQ n; the console's (2) stays when the guest read CON_STAT or CON_IN since its last IACK and input or its end came after that read |
 | 30 | 0x100000F0 | MEMSZ | r | RAM in bytes |
 | 52, 53 | 0x100001A0, A8 | HARTID, NHARTS | r | the reading hart's id, the number of harts |
 | 61 | 0x100001E8 | CLOCK | r | ms since power-on |
@@ -274,7 +275,12 @@ a PLIC.
 
 **The disk** is a plain byte image in 4096-byte sectors. The binary
 TFS's block is one sector, 4096 bytes (decided 2026-11-27; docs/OS.md
-"Disk layout").
+"Disk layout"). Command 0 flushes the image onto the host's disk, and
+the emulator flushes it at power-off, reboot and exit, as on trivm
+(docs/ISA.md "Device and control registers": BLK_STAT −1 for no disk
+or an emulator without the command, −2 for a failed flush; a flush with
+nothing written since the last one asks nothing of the host;
+`$TRIVM_FLUSH_LOG`).
 
 **Ethernet.** `-n` attaches the NIC and `-N hostport:guestport` enables
 it with a TCP forward bound to host loopback. Both machines use the

@@ -86,7 +86,6 @@ int stat(char *path, struct stat *st)
  * (-(signal + 128) when a core was dumped). wait and waitpid give the
  * POSIX encoding: exit code << 8, or signal | 0200 for a core. */
 int _wait(int *status);
-int _waitopt(int *status, int options);
 
 static int posix_status(int raw)
 {
@@ -103,11 +102,15 @@ int wait(int *status)
     return p;
 }
 
-/* waitpid: only pid -1 / any child is supported by the kernel; for a
- * given pid we reap others into a small stash */
+/* waitpid: the kernel's call 85 gives POSIX's status itself. A kernel
+ * without it (ENOSYS: an older system running a newer program) has only
+ * wait for any child; then a given pid's is found by reaping the others
+ * into a small stash, and stops are never reported. */
+int _waitpid(int pid, int *status, int options);
+int _waitopt(int *status, int options);
 static int stash_pid[16], stash_st[16], nstash;
 
-int waitpid(int pid, int *status, int options)
+static int waitpid_old(int pid, int *status, int options)
 {
     for (int i = 0; i < nstash; i++)
         if (pid <= 0 || stash_pid[i] == pid) {
@@ -124,6 +127,17 @@ int waitpid(int pid, int *status, int options)
         if (pid <= 0 || p == pid) { if (status) *status = st; return p; }
         if (nstash < 16) { stash_pid[nstash] = p; stash_st[nstash] = st; nstash++; }
     }
+}
+
+int waitpid(int pid, int *status, int options)
+{
+    static int old;
+    if (!old) {
+        int r = _waitpid(pid, status, options);
+        if (r >= 0 || errno != ENOSYS) return r;
+        old = 1;
+    }
+    return waitpid_old(pid, status, options);
 }
 
 char **environ;
@@ -280,8 +294,15 @@ void cfmakeraw(struct termios *t)
     t->c_cc[VTIME] = 0;
 }
 
-/* the console has no line speed: report 38400 and accept any */
-speed_t cfgetispeed(struct termios *t) { return t->c_cflag % 16 ? t->c_cflag % 16 : B38400; }
+/* the console has no line speed: report 38400 and accept any. The
+ * speed is c_cflag's low four bits, 0..15 even for a negative c_cflag
+ * (one set from anything, as stty -g's operand) */
+speed_t cfgetispeed(struct termios *t)
+{
+    long s = t->c_cflag % 16;
+    if (s < 0) s += 16;
+    return s ? s : B38400;
+}
 speed_t cfgetospeed(struct termios *t) { return cfgetispeed(t); }
 int cfsetispeed(struct termios *t, speed_t s) { t->c_cflag = t->c_cflag - t->c_cflag % 16 + s % 16; return 0; }
 int cfsetospeed(struct termios *t, speed_t s) { return cfsetispeed(t, s); }

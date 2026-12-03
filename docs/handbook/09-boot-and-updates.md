@@ -19,22 +19,50 @@ with it. Nothing has to be repaired by hand.
 
 ## Updating
 
-Today updates are made on the host, with the emulator stopped:
+The base updates within its release line: a system on 0.1 gets 0.1.1,
+0.1.2 and so on (a release candidate 0.1.1-rc.1 comes before 0.1.1),
+never 0.2. The mirrors in /etc/pkg.conf (chapter 11) hold the newest
+base of each line, signed with the same key as the packages.
+
+    sysupdate check        # is there a newer base? (pkg update asks too)
+    sysupdate              # as root: write it into the spare pair
+    reboot                 # start it
+    sysupdate status       # what runs, what the spare tree holds, the last check
+
+`sysupdate check` says `trinix 0.1.1 (Setun) is available: sysupdate`
+when there is one, and from then on so does every login, until it is
+installed. Nothing is fetched at boot or behind your back: the base
+changes only when you run `sysupdate`.
+
+`sysupdate` fetches the new base, checks it against its signed index,
+writes it into the spare tree and its kernel into the spare slot, on
+trial, and tells you to reboot. If the new kernel never starts well,
+the firmware brings the old kernel and the old base back after three
+tries (above); `sysupdate status` then shows the failed slot. It needs
+room for the new base and its download (it says how much when there is
+not enough) and refuses to write a second update before you rebooted
+into the first.
+
+Your files are not part of an update: /etc (your settings), /home,
+/var and your packages in /pkg stay as they are, and the packages keep
+working, since the release line is the same.
+
+On the host, `trinix update` updates the emulator and its launcher; the
+base inside your disk is updated from inside, with `sysupdate`.
+
+From a source tree, with the emulator stopped, the host can also write
+the build into the spare pair:
 
     sh os/install.sh --update out/disk-trivm.img
     MACHINE=riscv64 sh os/install.sh --update out/disk-riscv64.img
 
-It clears the idle tree, writes the whole base into it, puts the kernel
-into the other slot bound to it, and the next `./trinix.sh` boots them.
-Binary updates from inside trinix (`sysupdate`, from signed mirrors)
-are planned.
+and inside a running development trinix, after `make mirror` and a
+commit, `sysupdate` takes the new build from the mirror `./trinix.sh`
+serves.
 
-Inside trinix you can rebuild and install a kernel alone (chapter 7):
-`make installkernel` in /usr/src puts it into the other slot, on trial,
-on the same base tree.
-
-Your files are not part of an update: /etc (your settings), /home and
-/var stay as they are.
+Inside trinix you can also rebuild and install a kernel alone (chapter
+7): `make installkernel` in /usr/src puts it into the other slot, on
+trial, on the same base tree.
 
 ## The boot menu
 

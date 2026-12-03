@@ -9,3 +9,7 @@ machines = trivm riscv64
 depends =
 file = bin/lua {build}/ports/lua/lua.{x}
 link = bin/lua
+file = share/man/man1/lua.md man/man1/lua.md
+link = share/man/man1/lua.md
+file = share/licenses/lua ports/lua/LICENSE
+link = share/licenses/lua

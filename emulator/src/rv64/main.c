@@ -5,6 +5,7 @@
  * firmware parks all but hart 0. One host thread per hart.
  * docs/ISA-RV64.md is the contract. */
 #include "rv64.h"
+#include "../disk.h"
 #include "../slirp/nic.h"
 #include <stdlib.h>
 #include <time.h>
@@ -179,7 +180,7 @@ int rv64_main(int argc, char **argv)
         }
         RV *rv = m->hart[0];
         if (disk) {
-            m->disk = fopen(disk, "r+b");
+            m->disk = disk_open(disk);
             if (!m->disk) { fprintf(stderr, "trivm: cannot open disk %s\n", disk); return 66; }
             fseeko(m->disk, 0, SEEK_END);
             m->disk_sects = (uint64_t)ftello(m->disk) / DISK_SECT;
@@ -230,7 +231,7 @@ int rv64_main(int argc, char **argv)
         rc = m->exitcode;
         int reboot = m->reboot;
         nic_close(m->net);
-        if (m->disk) fclose(m->disk);
+        disk_close(m->disk);                           /* flushed: the guest halted or reboots */
         for (int h = 0; h < nharts; h++) {
             host_pair_close(m->hart[h]->wake);
             free(m->hart[h]);
