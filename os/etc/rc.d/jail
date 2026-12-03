@@ -1,0 +1,31 @@
+# Jails (jail(8)) from /etc/jail.conf: those jail_list names, or every
+# one there when it is empty. Stopping runs their exec.stop and removes
+# them.
+. /etc/rc.subr
+
+name=jail
+start_cmd=jail_start
+stop_cmd=jail_stop
+status_cmd=jls
+
+jail_start()
+{
+    echo "Starting jails."
+    jail -c $jail_list
+}
+
+jail_stop()
+{
+    if [ "$1" = quiet ] && ! checkyesno jail_enable; then     # the shutdown: only when enabled
+        return 0
+    fi
+    echo "Stopping jails."
+    if [ -n "$jail_list" ]; then
+        jail -r $jail_list
+    else
+        jail -r '*'
+    fi
+}
+
+load_rc_config
+run_rc_command "$1"

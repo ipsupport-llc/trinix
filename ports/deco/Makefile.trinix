@@ -1,5 +1,6 @@
 # trinix build of deco (see TRINIX.md)
 deco_PROGS = deco
+deco_MAN = deco.1                       # its manual page, converted (man/troff2md.py)
 deco_LIBSRC = cap.c choice.c cmd.c com.c dir.c draw.c edit.c env.c ex.c help.c hexview.c key.c menu.c mh.c pw.c rec.c run.c scr.c tty.c ut.c view.c
 # deco.c includes main.c (upstream's main): rebuild it when main.c changes
 $(OSO)/ports/deco/deco.tas: ports/deco/main.c

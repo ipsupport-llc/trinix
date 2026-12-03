@@ -22,5 +22,6 @@ int nic_fd(Net *nic);            /* when wake is NULL, poll this fd for input */
 int nic_poll(Net *nic);          /* the guest CPU copies one frame into RAM */
 uint64_t nic_read(Net *nic, int reg);
 void nic_write(Net *nic, int reg, uint64_t value, int wake);
+void nic_dump_request(void);     /* kill -USR1: the gateway's state into a file, soon */
 
 #endif

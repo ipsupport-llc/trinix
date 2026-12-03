@@ -1,0 +1,647 @@
+"""agent - a small coding agent in Tryton: it talks to an OpenAI-compatible
+chat endpoint and works in the current directory with four tools: sh (a
+command line for /bin/sh), read (a file with line numbers, a page at a
+time), write (a whole file) and edit (one exact replacement in a file).
+
+    agent [-y] [-m MODEL] [-u URL] [-c TOKENS] [TASK ...]
+
+URL (default $OPENAI_BASE_URL, else https://api.openai.com/v1) is the
+base that /chat/completions is added to; http:// and https:// (TLS 1.3,
+the system's roots). $OPENAI_API_KEY goes as a bearer token when it is
+set. MODEL defaults to $OPENAI_MODEL, else gpt-4.1-mini. With TASK it
+does that and ends; without, it reads tasks a line at a time, keeping
+the conversation, until an empty line or the end of input. An AGENTS.md
+in the directory goes into the instructions.
+
+TOKENS (default $AGENT_CONTEXT, else 32768) is the model's context. The
+size of the conversation is known from the answers' usage (else guessed
+at 3 characters a token); past three quarters of TOKENS the output of
+older tool calls is dropped, then whole older tasks. An endpoint that
+says the context is exceeded gets the same, and the request again.
+
+Before each call of sh, write or edit it shows the call and asks (y, n,
+or a: yes to all that follow); -y does not ask. Run it with -y in a jail
+(mkjail -n), so that what it runs stays there.
+
+Tryton v1 has no floats and no JSON of mixed types, so the answers are
+scanned by hand into (path, value) pairs as nn/trilm/serve.ty does, and
+the requests are written by hand. A str holds code points up to 9841:
+characters above that arrive as '?'. The program is valid Python 3 and
+runs under CPython the same way."""
+import os
+import sys
+import socket
+import ssl
+import subprocess
+
+TIMEOUT = 600               # seconds a read of the answer may wait
+STEPS = 40                  # tool rounds for one task
+CLIP = 12000                # characters of a tool's output the model gets
+SHOW = 12                   # lines of it shown on the terminal
+READ = 200                  # lines read gives at a time
+LINE = 500                  # characters of a line read gives
+KEEP = 4                    # the last messages fit() leaves whole
+DROPPED = "[the output was dropped to save context]"
+HEX = "0123456789abcdef"
+
+TOOLS = ('[{"type":"function","function":{"name":"sh","description":'
+         '"Run a command line with /bin/sh in the working directory. Its standard input is empty; '
+         'its output (stdout and stderr together) and exit status come back.",'
+         '"parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},'
+         '{"type":"function","function":{"name":"write","description":'
+         '"Write a whole file, making its directory when it is missing.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},'
+         '"required":["path","content"]}}},'
+         '{"type":"function","function":{"name":"read","description":'
+         '"Read a text file with line numbers: limit lines (default 200) from line offset (default 1).",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},'
+         '"limit":{"type":"integer"}},"required":["path"]}}},'
+         '{"type":"function","function":{"name":"edit","description":'
+         '"Replace a text in a file. old must occur exactly once in the file.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},'
+         '"new":{"type":"string"}},"required":["path","old","new"]}}}]')
+
+
+class BadJSON(Exception): pass
+class Failed(Exception): pass               # the endpoint said no: the task ends
+
+
+# ---- JSON out ----
+
+def jstr(s: str) -> str:
+    out: list[str] = ['"']
+    for c in s:
+        n = ord(c)
+        if c == '"':
+            out.append('\\"')
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\t":
+            out.append("\\t")
+        elif n < 32:
+            out.append("\\u00" + HEX[n // 16] + HEX[n % 16])
+        else:
+            out.append(c)
+    out.append('"')
+    return "".join(out)
+
+
+# ---- JSON in: (path, value) pairs, as serve.ty ----
+
+def ws(b: bytes, i: int) -> int:
+    while i < len(b) and (b[i] == 32 or b[i] == 10 or b[i] == 13 or b[i] == 9):
+        i += 1
+    return i
+
+def expect(b: bytes, i: int, c: int, what: str) -> int:
+    i = ws(b, i)
+    if i >= len(b) or b[i] != c:
+        raise BadJSON(f"expected {what} at byte {i}")
+    return i + 1
+
+def putcp(out: list[int], cp: int) -> None:
+    """code point cp as UTF-8; '?' for what a Tryton str cannot hold"""
+    if cp <= 0 or cp > 9841:
+        out.append(63)
+    elif cp < 128:
+        out.append(cp)
+    elif cp < 2048:
+        out += [192 + cp // 64, 128 + cp % 64]
+    else:
+        out += [224 + cp // 4096, 128 + cp // 64 % 64, 128 + cp % 64]
+
+def utf8char(b: bytes, i: int, out: list[int]) -> int:
+    c = b[i]
+    k = 1 if 194 <= c < 224 else 2 if 224 <= c < 240 else 3 if 240 <= c < 245 else 0
+    if c < 128 or k == 0:
+        putcp(out, c if c < 128 else 63)
+        return i + 1
+    cp = c % (64 // 2 ** k)
+    for j in range(k):
+        i += 1
+        if i >= len(b) or b[i] < 128 or b[i] >= 192:
+            out.append(63)
+            return i
+        cp = cp * 64 + b[i] - 128
+    putcp(out, 0 if k == 2 and cp < 2048 else cp)
+    return i + 1
+
+def text(b: bytes) -> str:
+    out: list[int] = []
+    i = 0
+    while i < len(b):
+        i = utf8char(b, i, out)
+    return bytes(out).decode()
+
+def hex4(b: bytes, i: int) -> int:
+    v = 0
+    for j in range(4):
+        d = HEX.find(b[i + j:i + j + 1].decode().lower()) if i + j < len(b) else -1
+        if d < 0:
+            raise BadJSON("a bad \\u escape")
+        v = v * 16 + d
+    return v
+
+def jstring(b: bytes, i: int) -> tuple[str, int]:
+    i = expect(b, i, 34, "a string")
+    out: list[int] = []
+    while True:
+        if i >= len(b):
+            raise BadJSON("a string does not end")
+        c = b[i]
+        if c == 34:
+            return bytes(out).decode(), i + 1
+        if c != 92:
+            i = utf8char(b, i, out)
+            continue
+        e = b[i + 1:i + 2]
+        i += 2
+        if e == b"u":
+            cp = hex4(b, i)
+            i += 4
+            if 55296 <= cp < 56320 and b[i:i + 2] == b"\\u" and 56320 <= hex4(b, i + 2) < 57344:
+                i += 6
+                cp = 65536                      # a surrogate pair: beyond a str
+            putcp(out, cp)
+        elif e == b"n":
+            out.append(10)
+        elif e == b"t":
+            out.append(9)
+        elif e == b"r":
+            out.append(13)
+        elif e == b"b":
+            out.append(8)
+        elif e == b"f":
+            out.append(12)
+        elif e == b'"' or e == b"\\" or e == b"/":
+            out.append(e[0])
+        else:
+            raise BadJSON("a bad escape")
+
+def flat(b: bytes, i: int, path: str, depth: int, d: dict[str, str]) -> int:
+    """the value at b[i] into d: key "a.0.b", value kind + text (s a
+    string, n a number as written, w true, false or null); the next i"""
+    i = ws(b, i)
+    c = b[i] if i < len(b) else 0
+    if c == 123 or c == 91:                     # an object or an array
+        if depth > 30:
+            raise BadJSON("nested too deep")
+        i += 1
+        n = 0
+        while True:
+            i = ws(b, i)
+            if i < len(b) and b[i] == c + 2:    # } or ]
+                if path:
+                    d[path] = "o" + str(n)      # an object or array of n
+                return i + 1
+            if n > 0:
+                i = expect(b, i, 44, "','")
+            k = str(n)
+            if c == 123:
+                k, i = jstring(b, i)
+                i = expect(b, i, 58, "':'")
+            i = flat(b, i, path + "." + k if path else k, depth + 1, d)
+            n += 1
+    if c == 34:
+        s, i = jstring(b, i)
+        d[path] = "s" + s
+        return i
+    for w in ["true", "false", "null"]:
+        if b[i:i + len(w)] == w.encode():
+            d[path] = "w" + w
+            return i + len(w)
+    at = i
+    while i < len(b) and b[i:i + 1] in b"0123456789+-.eE":
+        i += 1
+    if i == at:
+        raise BadJSON(f"expected a value at byte {i}")
+    d[path] = "n" + b[at:i].decode()
+    return i
+
+def parse(b: bytes) -> dict[str, str]:
+    d: dict[str, str] = {}
+    i = ws(b, flat(b, 0, "", 0, d))
+    if i < len(b):
+        raise BadJSON(f"extra data at byte {i}")
+    return d
+
+def sval(d: dict[str, str], k: str) -> str:
+    """the string at k, or "" (absent, null, or not a string)"""
+    v = d.get(k, "")
+    return v[1:] if v.startswith("s") else ""
+
+
+def ival(d: dict[str, str], k: str, default: int) -> int:
+    """the whole number at k (written as a number or as a string), or default"""
+    v = d.get(k, "")
+    t = v[1:]
+    if (v.startswith("n") or v.startswith("s")) and t.isdigit():
+        return int(t)
+    return default
+
+
+# ---- HTTP ----
+
+def split_url(url: str) -> tuple[bool, str, int, str]:
+    """https?://host[:port][/prefix] as (tls, host, port, prefix)"""
+    tls = url.startswith("https://")
+    if not tls and not url.startswith("http://"):
+        raise Failed(f"{url}: not an http:// or https:// URL")
+    rest = url[8:] if tls else url[7:]
+    slash = rest.find("/")
+    hostport = rest if slash < 0 else rest[:slash]
+    prefix = "" if slash < 0 else rest[slash:]
+    while prefix.endswith("/"):
+        prefix = prefix[:len(prefix) - 1]
+    port = 443 if tls else 80
+    colon = hostport.find(":")
+    host = hostport
+    if colon >= 0:
+        host = hostport[:colon]
+        if not hostport[colon + 1:].isdigit():
+            raise Failed(f"{url}: a bad port")
+        port = int(hostport[colon + 1:])
+    return tls, host, port, prefix
+
+def hexnum(s: str) -> int:
+    v = 0
+    t = s.split(";")[0].strip().lower()
+    if t == "":
+        raise Failed("a bad chunk size in the answer")
+    for c in t:
+        n = HEX.find(c)
+        if n < 0:
+            raise Failed("a bad chunk size in the answer")
+        v = v * 16 + n
+    return v
+
+def dechunk(b: bytes) -> bytes:
+    parts: list[bytes] = []
+    while True:
+        j = b.find(b"\r\n")
+        if j < 0:
+            raise Failed("the answer ends inside a chunk")
+        n = hexnum(b[:j].decode())
+        if n == 0:
+            return b"".join(parts)
+        parts.append(b[j + 2:j + 2 + n])
+        b = b[j + 4 + n:]
+
+def post(url: str, key: str, body: bytes) -> tuple[int, bytes]:
+    tls, host, port, prefix = split_url(url)
+    sock = socket.create_connection((host, port), TIMEOUT)
+    if tls:
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    auth = f"Authorization: Bearer {key}\r\n" if key else ""
+    hosthdr = host if port == (443 if tls else 80) else f"{host}:{port}"
+    head = (f"POST {prefix}/chat/completions HTTP/1.1\r\nHost: {hosthdr}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+            f"Accept-Encoding: identity\r\nConnection: close\r\n{auth}\r\n")
+    sock.sendall(head.encode() + body)
+    parts: list[bytes] = []
+    while True:
+        part = sock.recv(65536)
+        if part == b"":
+            break
+        parts.append(part)
+    sock.close()
+    data = b"".join(parts)
+    end = data.find(b"\r\n\r\n")
+    if end < 0:
+        raise Failed("the endpoint closed without an answer")
+    lines = data[:end].decode("ascii").split("\r\n")
+    words = lines[0].split()
+    if len(words) < 2 or not words[1].isdigit():
+        raise Failed(f"not an HTTP answer: {lines[0]}")
+    payload = data[end + 4:]
+    for h in lines[1:]:
+        if h.lower().replace(" ", "") == "transfer-encoding:chunked":
+            payload = dechunk(payload)
+    return int(words[1]), payload
+
+
+# ---- the tools ----
+
+def clip(s: str) -> str:
+    if len(s) <= CLIP:
+        return s
+    return s[:CLIP // 2] + f"\n[... {len(s) - CLIP} characters left out ...]\n" + s[len(s) - CLIP // 2:]
+
+def show(s: str) -> None:
+    if s.endswith("\n"):
+        s = s[:len(s) - 1]
+    lines = s.split("\n")
+    for line in lines[:SHOW]:
+        print("  " + line[:200])
+    if len(lines) > SHOW:
+        print(f"  ... ({len(lines) - SHOW} more lines)")
+
+def run_sh(cmd: str) -> str:
+    sys.stdout.flush()
+    r = subprocess.run(["sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, input="")
+    out = r.stdout
+    if out and not out.endswith("\n"):
+        out += "\n"
+    return out + f"[exit status {r.returncode}]"
+
+def write_file(path: str, content: str) -> str:
+    folder = os.path.dirname(path)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+    return f"wrote {path}: {len(content.split(chr(10)))} lines"
+
+def read_file(path: str, offset: int, limit: int) -> str:
+    with open(path) as f:
+        s = f.read()
+    lines = s.split("\n")
+    if s.endswith("\n"):
+        lines.pop()
+    n = len(lines)
+    if n == 0:
+        return f"{path} is empty"
+    if offset < 1:
+        offset = 1
+    if limit < 1:
+        limit = READ
+    if offset > n:
+        return f"{path} has {n} lines"
+    end = min(n, offset - 1 + limit)
+    out: list[str] = []
+    for k in range(offset - 1, end):
+        line = lines[k]
+        if len(line) > LINE:
+            line = line[:LINE] + f" [... {len(line) - LINE} more characters]"
+        out.append(f"{k + 1}\t{line}")
+    if end < n:
+        out.append(f"[lines {offset}-{end} of {n}; the rest from offset {end + 1}]")
+    return clip("\n".join(out))
+
+def edit_file(path: str, old: str, new: str) -> str:
+    if old == "":
+        return "error: old is empty (use write for a new file)"
+    with open(path) as f:
+        s = f.read()
+    i = s.find(old)
+    if i < 0:
+        return f"error: old does not occur in {path}"
+    if s[i + 1:].find(old) >= 0:
+        return f"error: old occurs more than once in {path}; give more of the text around it"
+    with open(path, "w") as f:
+        f.write(s[:i] + new + s[i + len(old):])
+    return f"edited {path}"
+
+def call_tool(name: str, args: str) -> str:
+    """runs one call, asking first unless -y; what goes back to the model"""
+    global ask
+    try:
+        a = parse(args.encode())
+    except BadJSON as e:
+        return f"error: the arguments are not JSON ({e})"
+    if name == "sh":
+        print(f"$ {sval(a, 'command')}")
+    elif name == "write":
+        print(f"write {sval(a, 'path')} ({len(sval(a, 'content').split(chr(10)))} lines)")
+    elif name == "edit":
+        print(f"edit {sval(a, 'path')}")
+        show("- " + sval(a, "old").replace("\n", "\n- ") + "\n+ " + sval(a, "new").replace("\n", "\n+ "))
+    elif name == "read":
+        print(f"read {sval(a, 'path')} from line {ival(a, 'offset', 1)}")
+    else:
+        return f"error: no tool {name} (there are sh, read, write and edit)"
+    need = ["command"] if name == "sh" else ["path", "content"] if name == "write" else ["path", "old", "new"] if name == "edit" else ["path"]
+    for k in need:
+        if not a.get(k, "").startswith("s"):
+            return f"error: {name} needs {k}, a string"
+    if name == "sh" and sval(a, "command").strip() == "":
+        return "error: sh with an empty command"
+    if name != "sh" and sval(a, "path") == "":
+        return f"error: {name} with an empty path"
+    if ask and name != "read":
+        try:
+            yes = input("  run it? [y/n/a] ").strip().lower()
+        except EOFError:
+            yes = "n"
+        if yes == "a":
+            ask = False
+        elif yes != "y":
+            return "the user declined this call"
+    try:
+        if name == "sh":
+            out = run_sh(sval(a, "command"))
+            show(out)
+            return clip(out)
+        if name == "read":
+            out = read_file(sval(a, "path"), ival(a, "offset", 1), ival(a, "limit", READ))
+            print(f"  {len(out.split(chr(10)))} lines")
+            return out
+        if name == "write":
+            out = write_file(sval(a, "path"), sval(a, "content"))
+        else:
+            out = edit_file(sval(a, "path"), sval(a, "old"), sval(a, "new"))
+        print("  " + out)
+        return out
+    except OSError as e:
+        print(f"  {e}")
+        return f"error: {e}"
+    except ValueError as e:
+        print(f"  {e}")
+        return f"error: {e}"
+
+
+# ---- the conversation: msgs, with each one's kind and tool call id ----
+
+def add(kind: str, tid: str, js: str) -> None:
+    msgs.append(js)
+    kinds.append(kind)
+    tids.append(tid)
+
+def chars() -> int:
+    n = len(TOOLS)
+    for m in msgs:
+        n += len(m)
+    return n
+
+def estimate() -> int:
+    """the conversation's tokens: the last answer's usage and a third of
+    the characters added since, or a third of them all"""
+    if used > 0:
+        return max(0, used + (chars() - used_at) // 3)
+    return chars() // 3
+
+def users() -> int:
+    n = 0
+    for k in kinds:
+        if k == "user":
+            n += 1
+    return n
+
+def fit(force: bool) -> None:
+    """past three quarters of the context: drop the output of older tool
+    calls (all but the last KEEP messages; forced, all but the newest
+    output), then whole older tasks"""
+    global msgs, kinds, tids
+    room = context * 3 // 4
+    before = estimate()
+    if not force and before <= room:
+        return
+    last = 0
+    for k in range(len(kinds)):
+        if kinds[k] == "tool":
+            last = k
+    i = 1
+    while i < len(msgs) and (force or estimate() > room):
+        if kinds[i] == "tool" and (i < len(msgs) - KEEP or (force and i != last)):
+            msgs[i] = '{"role":"tool","tool_call_id":' + jstr(tids[i]) + ',"content":' + jstr(DROPPED) + "}"
+            kinds[i] = "dropped"
+        i += 1
+    while (force or estimate() > room) and users() > 1:
+        j = 2
+        while kinds[j] != "user":
+            j += 1
+        msgs = [msgs[0]] + msgs[j:]
+        kinds = [kinds[0]] + kinds[j:]
+        tids = [tids[0]] + tids[j:]
+    print(f"agent: the context was about {before} tokens of {context}: older output dropped, about {estimate()} now")
+
+def request() -> bytes:
+    return ("{" + '"model":' + jstr(model) + ',"messages":[' + ",".join(msgs) +
+            '],"tools":' + TOOLS + "}").encode()
+
+def too_long(code: int, msg: str) -> bool:
+    m = msg.lower()
+    return (code == 400 or code == 413) and ("context" in m or "too long" in m or "maximum" in m or "tokens" in m)
+
+def turn() -> bool:
+    """one exchange: the answer goes into msgs, tools run; True when the
+    model is done (it called no tool)"""
+    global used, used_at
+    fit(False)
+    for attempt in range(2):
+        code, body = post(url, key, request())
+        try:
+            d = parse(body)
+        except BadJSON as e:
+            raise Failed(f"HTTP {code}, an answer that is not JSON ({e}): {text(body[:300])}")
+        if code == 200 and "choices.0.message" in d:
+            break
+        msg = sval(d, "error.message")
+        if attempt == 0 and too_long(code, msg) and len(msgs) > 2:
+            fit(True)
+            continue
+        raise Failed(f"HTTP {code}: {msg if msg else text(body[:300])}")
+    m = "choices.0.message"
+    content = sval(d, m + ".content")
+    if content.strip():
+        print(content.strip())
+    calls: list[tuple[str, str, str]] = []
+    n = 0
+    while m + f".tool_calls.{n}.function.name" in d:
+        t = m + f".tool_calls.{n}"
+        cid = sval(d, t + ".id")
+        calls.append((cid if cid else f"call_{n}", sval(d, t + ".function.name"), sval(d, t + ".function.arguments")))
+        n += 1
+    out = '{"role":"assistant","content":' + (jstr(content) if content or not calls else "null")
+    if calls:
+        js: list[str] = []
+        for cid, name, args in calls:
+            js.append('{"id":' + jstr(cid) + ',"type":"function","function":{"name":' + jstr(name) +
+                      ',"arguments":' + jstr(args) + "}}")
+        out += ',"tool_calls":[' + ",".join(js) + "]"
+    add("assistant", "", out + "}")
+    used = ival(d, "usage.prompt_tokens", 0) + ival(d, "usage.completion_tokens", 0)
+    used_at = chars()
+    for cid, name, args in calls:
+        add("tool", cid, '{"role":"tool","tool_call_id":' + jstr(cid) + ',"content":' + jstr(call_tool(name, args)) + "}")
+    return not calls
+
+def task(what: str) -> None:
+    add("user", "", '{"role":"user","content":' + jstr(what) + "}")
+    try:
+        for step in range(STEPS):
+            if turn():
+                print(f"[context: about {estimate()} of {context} tokens]")
+                return
+        print(f"agent: stopped after {STEPS} rounds of tools")
+    except Failed as e:
+        print(f"agent: {e}")
+    except OSError as e:
+        print(f"agent: {url}: {e}")
+    except ValueError as e:
+        print(f"agent: {url}: {e}")
+
+def system_prompt() -> str:
+    s = ("You are a coding agent on trinix, a small Unix-like system (POSIX sh, cc for C, "
+         "ty for Tryton: a statically typed subset of Python 3 compiled to native code; "
+         "man pages with man). You work in " + os.getcwd() + " with tools: sh runs a command "
+         "line, read shows a file with line numbers, write writes a whole file, edit replaces "
+         "one exact text in a file. Look before you change things, keep changes small, run what "
+         "you build to check it, and end with a short answer saying what you did.")
+    if os.path.isfile("AGENTS.md"):
+        try:
+            with open("AGENTS.md") as f:
+                s += "\n\nThe project's AGENTS.md:\n\n" + clip(f.read())
+        except OSError as e:
+            print(f"agent: AGENTS.md: {e}")
+        except ValueError as e:
+            print(f"agent: AGENTS.md: {e}")
+    return s
+
+def usage() -> None:
+    print("usage: agent [-y] [-m MODEL] [-u URL] [-c TOKENS] [TASK ...]")
+    sys.exit(2)
+
+
+url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+key = os.environ.get("OPENAI_API_KEY", "")
+model = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+ctx = os.environ.get("AGENT_CONTEXT", "32768")
+ask = True
+used = 0                    # tokens of the conversation at the last answer
+used_at = 0                 # chars() then
+words: list[str] = []
+i = 1
+while i < len(sys.argv):
+    w = sys.argv[i]
+    if w == "-y":
+        ask = False
+    elif (w == "-m" or w == "-u" or w == "-c") and i + 1 < len(sys.argv):
+        i += 1
+        if w == "-m":
+            model = sys.argv[i]
+        elif w == "-c":
+            ctx = sys.argv[i]
+        else:
+            url = sys.argv[i]
+    elif w.startswith("-") and not words:
+        usage()
+    else:
+        words.append(w)
+    i += 1
+if not ctx.isdigit() or int(ctx) < 1000:
+    print(f"agent: {ctx}: the context is a number of tokens, 1000 or more")
+    sys.exit(2)
+context = int(ctx)
+try:
+    split_url(url)
+except Failed as e:
+    print(f"agent: {e}")
+    sys.exit(2)
+msgs: list[str] = []
+kinds: list[str] = []
+tids: list[str] = []
+add("system", "", '{"role":"system","content":' + jstr(system_prompt()) + "}")
+if words:
+    task(" ".join(words))
+else:
+    while True:
+        try:
+            line = input("> ").strip()
+        except EOFError:
+            break
+        if not line:
+            break
+        task(line)
