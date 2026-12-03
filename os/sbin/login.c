@@ -1,5 +1,7 @@
 /* login - ask for a user name and password, then start the user's
- * shell. /etc/autologin (a user name) skips the questions. */
+ * shell. /etc/autologin (a user name) skips the questions. The session
+ * gets a login record (<utmpx.h>) that who shows; init marks it dead
+ * when the shell exits. */
 #include <stdio.h>
 #include <syslog.h>
 #include <stdlib.h>
@@ -8,6 +10,8 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <pwd.h>
+#include <sys/time.h>
+#include <utmpx.h>
 
 static int readline(char *buf, int n, int echo)
 {
@@ -22,9 +26,30 @@ static int readline(char *buf, int n, int echo)
     return 0;
 }
 
+/* the USER_PROCESS record of this terminal: this process becomes the shell */
+static void record(struct passwd *p)
+{
+    struct utmpx u;
+    char *t = ttyname(0);
+    size_t n;
+    if (!t) return;
+    if (!strncmp(t, "/dev/", 5)) t += 5;
+    memset(&u, 0, sizeof u);
+    strncpy(u.ut_line, t, sizeof u.ut_line - 1);
+    n = strlen(u.ut_line);                 /* ut_id: the line's last 4, as dropbear's */
+    strncpy(u.ut_id, u.ut_line + (n > sizeof u.ut_id ? n - sizeof u.ut_id : 0), sizeof u.ut_id);
+    strncpy(u.ut_user, p->pw_name, sizeof u.ut_user - 1);
+    u.ut_type = USER_PROCESS;
+    u.ut_pid = getpid();
+    gettimeofday(&u.ut_tv, 0);
+    pututxline(&u);
+    endutxent();
+}
+
 static void start(struct passwd *p)
 {
     char shell[128], arg0[130];
+    record(p);
     openlog("login", LOG_PID, LOG_AUTH);
     syslog(LOG_NOTICE, "%s logged in (uid %d)", p->pw_name, (int)p->pw_uid);
     if (setgid(p->pw_gid) < 0 || setuid(p->pw_uid) < 0) { perror("login: setuid"); exit(1); }

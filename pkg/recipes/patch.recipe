@@ -1,0 +1,15 @@
+# patch: OpenBSD's patch, ports/patch (ports/patch/TRINIX.md)
+name = patch
+version = 20261201
+revision = 2
+summary = apply a diff to files: patch -p1 < CHANGES
+license = BSD-1-Clause AND ISC AND BSD-3-Clause AND LicenseRef-backupfile
+homepage = https://www.openbsd.org
+machines = trivm riscv64
+depends =
+file = bin/patch {build}/ports/patch/patch.{x}
+link = bin/patch
+file = share/man/man1/patch.md man/man1/patch.md
+link = share/man/man1/patch.md
+file = share/licenses/patch licenses/patch.txt
+link = share/licenses/patch

@@ -25,6 +25,11 @@
  * kernel.bootok = 1. A kernel installed by kinstall is on trial until
  * then; the BIOS falls back to the previous one after a few boots that
  * never got this far (docs/OS.md "Boot").
+ *
+ * Login records (<utmpx.h>, docs/OS.md "Login records"): at boot init
+ * empties /var/run/utmpx, leaving one BOOT_TIME record; login writes
+ * the console's USER_PROCESS record, and when that session ends init
+ * marks it DEAD_PROCESS.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +40,8 @@
 #include <sys/wait.h>
 #include <syslog.h>
 #include <sys/mount.h>
+#include <sys/time.h>
+#include <utmpx.h>
 
 static volatile int want;               /* the runlevel asked for */
 static int level, rc_done, session, booted;
@@ -92,10 +99,12 @@ static void on_signal(int sig)
     if (session > 0) kill(session, SIGKILL);  /* end the current session */
 }
 
-/* SIGTERM to everyone, a grace period, then SIGKILL */
+/* SIGTERM to everyone (SIGCONT: a stopped process takes it too), a
+ * grace period, then SIGKILL */
 static void kill_all(void)
 {
     kill(-1, SIGTERM);
+    kill(-1, SIGCONT);
     for (int i = 0; i < 30 && kill(-1, 0) == 0; i++) {
         int st;
         while (waitpid(-1, &st, WNOHANG) > 0) ;
@@ -125,6 +134,33 @@ static void shutdown_now(int lvl)
     for (;;) pause();
 }
 
+/* login records: a new file at boot, a session's record dead after it */
+static void utx_boot(void)
+{
+    struct utmpx u;
+    unlink(_PATH_UTMPX);
+    memset(&u, 0, sizeof u);
+    u.ut_type = BOOT_TIME;
+    gettimeofday(&u.ut_tv, 0);
+    pututxline(&u);
+    endutxent();
+}
+
+static void utx_dead(int pid)
+{
+    struct utmpx *r, u;
+    setutxent();
+    while ((r = getutxent()))
+        if (r->ut_type == USER_PROCESS && r->ut_pid == pid) {
+            u = *r;
+            u.ut_type = DEAD_PROCESS;
+            gettimeofday(&u.ut_tv, 0);
+            pututxline(&u);
+            break;
+        }
+    endutxent();
+}
+
 static void boot(void)
 {
     char v[16], args[128];
@@ -147,6 +183,7 @@ static void boot(void)
         }
     }
     if (remount("/", 0) < 0) say("init: cannot remount / read-write\n");
+    utx_boot();
 }
 
 int main(int argc, char **argv)
@@ -237,6 +274,7 @@ int main(int argc, char **argv)
             if (w == pid || w < 0) break;
         }
         session = 0;
+        utx_dead(pid);
         if (want == level && uptime() - t0 < 1000) msleep(1000);   /* don't spin on a broken sh */
     }
 }

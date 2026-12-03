@@ -47,7 +47,7 @@ $T put $D $O/hostfile /etc/hostfile
 boot() { timeout 120 out/trivm -m rv64 --no-host-calls -B single -d $D $K; }
 printf 'cat /etc/hostfile\necho written by trinix > /root/note\nls /bin\nshutdown 0\n' | boot > $O/disk.log 2>&1
 rc=$?
-expect $O/disk.log 'root fs: 32768 blocks, 4104 inodes, clean'
+expect $O/disk.log 'root fs: 49152 blocks, 4104 inodes, clean'
 expect $O/disk.log '^from the host'
 expect $O/disk.log '^shutdown$'
 expect $O/disk.log 'trinix: shutdown'
@@ -74,7 +74,7 @@ for want in '^hello riscv64$' '^one two$' '^three$' '^2 3 14 /tmp/f.txt$' '^shut
     '^f.txt$' '^2$' '^i=3$' '^x=42$' '^big=1099511000000$' '^14$' '  PID  PPID  UID STATE' \
     ' -sh$' '^isa *: rv64imafd' '^script args: one two$' '^kernel.elf$' '^sh: nosuchcmd: command not found$' '^status=127$' \
     'vmcheck: free frames poisoned' 'trinix: shutdown' \
-    '^/dev/disk  *[0-9.]*MB  *[0-9.]*MB  *[0-9.]*MB  *[0-9]*% /$' '^0.50$' '^1.75$' '^2.00$' \
+    '^/dev/disk  *[0-9.]*MB  *[0-9.]*MB  *[0-9.]*MB  *[0-9]*% /$' '^top in bytes$' '^0.50$' '^1.75$' '^2.00$' \
     '^2.500 0.1 1.234500e+03$' '^1.25 3.5 10 2e1 $' '^fptest ok$' '^scantest ok$' \
     '^signals handled: yes$' '^fpswitch ok$' 'inet 127.0.0.1  netmask 255.0.0.0' '^no-ethernet$' \
     '^screen ok stuffed$' 'hello: loaded; ' '^hello  *4096 ' 'hello: goodbye'; do
@@ -128,7 +128,7 @@ else
     echo "FAIL the reports differ"; diff $O/host.rep $O/guest.rep; fail=1
 fi
 for want in 'NOT CLEAN (needs fsck)' '^init: the file system was repaired; rebooting' '\[trivm: reboot\]' \
-    'root fs: 32768 blocks, 4104 inodes, clean, mounted read-only' '^from the host$' 'trinix: shutdown'; do
+    'root fs: 49152 blocks, 4104 inodes, clean, mounted read-only' '^from the host$' 'trinix: shutdown'; do
     expect $O/repair.log "$want"
 done
 [ $rc -eq 0 ] || { echo "FAIL repair boot: exit $rc"; fail=1; }

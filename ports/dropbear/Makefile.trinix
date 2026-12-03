@@ -3,6 +3,7 @@
 # libport.a and the crypto port's (libtomcrypt, libtommath,
 # curve25519.c), whose option headers (ports/crypto/dropbear) both use.
 dropbear_PROGS = dropbear dbclient dropbearkey scp
+dropbear_MAN = manpages/dbclient.1 manpages/dropbear.8 manpages/dropbearkey.1   # converted (man/troff2md.py)
 DROPBEAR_MAIN_dropbear = svr-main
 DROPBEAR_MAIN_dbclient = cli-main
 DROPBEAR_MAIN_dropbearkey = dropbearkey

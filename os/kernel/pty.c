@@ -38,12 +38,14 @@ long pty_open(struct file *f, long flags)
         if (t->used || t->slaves) return -EBUSY;   /* still in use from the last session */
         tty_setup(t);
         t->used = 1;
+        t->jid = cur->jid;                         /* only its jail opens the slave */
         t->slaves = 0;
         t->slave_seen = 0;
         f->ptm = 1;
         return 0;
     }
     if (!t->used) return -EIO;
+    if (cur->jid && t->jid != cur->jid) return -EPERM;   /* a terminal of the host or of another jail */
     t->slaves++;
     t->slave_seen = 1;
     return tty_open_ctty(t, flags);
