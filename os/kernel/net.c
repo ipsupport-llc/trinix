@@ -196,6 +196,7 @@ struct socket *sock_new(int family, int type, int proto)
             s->used = 1;
             s->family = family;
             s->type = type;
+            s->jid = cur->jid;
             s->proto = proto;
             s->ops = ops;
             return s;
@@ -366,7 +367,7 @@ long sock_ioctl(struct file *f, long req, long va)
         if (req == SIOCGIFINDEX) ifr.v[0] = d->index;
         else if (req == SIOCGIFFLAGS) ifr.v[0] = (d->up ? IFF_UP | IFF_RUNNING : 0) | d->flags;
         else if (req == SIOCSIFFLAGS) {
-            if (cur->uid != 0) return -EPERM;
+            if (cur->uid != 0 || jailed()) return -EPERM;
             d->up = (ifr.v[0] & IFF_UP) != 0;
             return 0;
         } else if (req == SIOCGIFMTU) ifr.v[0] = d->mtu;

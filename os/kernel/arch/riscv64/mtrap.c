@@ -168,18 +168,25 @@ void arch_thread_frame(struct proc *p, long pc, long sp)
     fp_forget(p);
 }
 
-/* enter handler h for sig: the whole frame, f registers included, goes
- * on the user stack (16-aligned), a0 = sig, and the handler returns into
- * the process's trampoline (libc's __sigtramp), which calls sigreturn
- * with sp back at the frame. The handler starts with fresh f registers.
- * -1: the stack cannot take it. */
-int arch_sig_push(struct proc *p, int sig, long h)
+/* enter handler h for sig: the whole frame, f registers included, at
+ * sp (16-aligned), above it the signal mask to restore (a word), the
+ * call to make again (rs: its number, 0 none) and the siginfo; a0 = sig, a1 = &siginfo, a2 = a context of 0. The handler
+ * returns into the process's trampoline (libc's __sigtramp), which calls
+ * sigreturn with sp back at the frame. It starts with fresh f
+ * registers. -1: the stack cannot take it. */
+#define SIW ((long)((sizeof(struct ksiginfo) + WORD - 1) / WORD))
+int arch_sig_push(struct proc *p, int sig, long h, long mask, long rs, struct ksiginfo *si)
 {
-    long sp = (p->tf[TF_SP] - TF_WORDS * WORD) / 16 * 16;
+    long sp = (p->tf[TF_SP] - (TF_WORDS + 2 + SIW) * WORD) / 16 * 16;
+    long sv = sp + (TF_WORDS + 2) * WORD, extra[2] = { mask, rs };
     p->tf[0] = 0;                     /* x0, not the hart's struct, on the user's stack */
-    if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0) return -1;
+    if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0 ||
+        copyout(p, sp + TF_WORDS * WORD, (char *)extra, sizeof extra) < 0 ||
+        copyout(p, sv, (char *)si, sizeof *si) < 0) return -1;
     p->tf[TF_SP] = sp;
     p->tf[TF_A0] = sig;
+    p->tf[TF_A0 + 1] = sv;
+    p->tf[TF_A0 + 2] = 0;
     p->tf[TF_RA] = p->tg->sigtramp;
     p->tf[TF_PC] = h;
     p->tf[TF_ST] = SSTATUS_SPIE + SSTATUS_FS_INITIAL;
@@ -187,12 +194,14 @@ int arch_sig_push(struct proc *p, int sig, long h)
     return 0;
 }
 
-/* sigreturn: the frame is at sp. sstatus never comes from user memory;
- * the f registers and fcsr do */
-int arch_sig_pop(struct proc *p)
+/* sigreturn: the frame is at sp, the mask and rs above it. sstatus
+ * never comes from user memory; the f registers and fcsr do */
+int arch_sig_pop(struct proc *p, long *mask, long *rs)
 {
-    long saved[TF_WORDS];
-    if (copyin(p, (char *)saved, p->tf[TF_SP], TF_WORDS * WORD) < 0) return -1;
+    long saved[TF_WORDS + 2];
+    if (copyin(p, (char *)saved, p->tf[TF_SP], (TF_WORDS + 2) * WORD) < 0) return -1;
+    *mask = saved[TF_WORDS];
+    *rs = saved[TF_WORDS + 1];
     for (int i = 1; i <= TF_PC; i++) p->tf[i] = saved[i];
     for (int i = TF_FCSR; i < TF_WORDS; i++) p->tf[i] = saved[i];
     p->tf[TF_ST] = SSTATUS_SPIE + SSTATUS_FS_CLEAN;

@@ -5,6 +5,7 @@
    Each one's expected stdout is NAME.out next to it; a first line
    `# exit: N` gives its exit status (0 by default), a line `# disk`
    attaches a scratch disk, `# stdin: TEXT` feeds TEXT and a newline,
+   `# stdin-eof-after: MS` closes stdin only MS milliseconds later,
    `# args: ...` adds options for trivm.
 2. riscv-tests (BSD-3-Clause, the Regents of the University of
    California) at the pinned revision below, fetched into out/ on the
@@ -56,8 +57,22 @@ def cpp(path, extra=()):
     return r.stdout
 
 
-def run_elf(elf, stdin=b"", disk=None, extra=()):
+def run_elf(elf, stdin=b"", disk=None, extra=(), eof_after=0):
     args = [TRIVM, "-m", "rv64", "-v", *extra] + (["-d", disk] if disk else []) + [elf]
+    if eof_after:                       # the input now, its end later
+        import time
+        p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdin.write(stdin)
+        p.stdin.flush()
+        time.sleep(eof_after / 1000)
+        p.stdin.close()
+        try:
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            return None, b"", "timeout"
+        return p.returncode, out, err.decode(errors="replace")
     try:
         r = subprocess.run(args, input=stdin, capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
@@ -89,8 +104,9 @@ def prog(path):
         return f"FAIL {name} (build: {e})"
     m = re.search(r"^# stdin: (.*)$", open(path).read(), re.M)
     stdin = (m.group(1) + "\n").encode() if m else b""
+    e = re.search(r"^# stdin-eof-after: (\d+)$", open(path).read(), re.M)
     m = re.search(r"^# args: (.*)$", open(path).read(), re.M)
-    rc, out, err = run_elf(elf, stdin, disk, m.group(1).split() if m else ())
+    rc, out, err = run_elf(elf, stdin, disk, m.group(1).split() if m else (), int(e.group(1)) if e else 0)
     if rc != want_rc or out != want:
         return f"FAIL {name} (rc={rc}, want {want_rc})\n  got:  {out!r}\n  want: {want!r}\n  {err.strip()}"
     return f"ok   {name}"

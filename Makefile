@@ -22,6 +22,8 @@ help:
 	@echo "                    (system files only - your files in the image stay)"
 	@echo "  make fsck         check the disk image (make fsck FIX=-y repairs it)"
 	@echo "  make fresh        throw the image away and make a new one"
+	@echo "  make mirror       out/mirror: the packages (make pkgmirror) and the base set"
+	@echo "                    sysupdate installs (make baseset), docs/PKG.md"
 	@echo "  make buildkernel buildworld TARGET=riscv64"
 	@echo "                    the same for trivm -m rv64 (out/riscv64, docs/ARCH-PORT.md);"
 	@echo "                    the disk images: out/disk-trivm.img, out/disk-riscv64.img"
@@ -41,8 +43,9 @@ $(OUT):
 	@mkdir -p $(OUT)
 
 # ---------------- host toolchain ----------------
-EMU      = emulator/src/main.c emulator/src/host/posix.c $(wildcard emulator/src/trivm/*.c emulator/src/rv64/*.c emulator/src/slirp/*.c)
-EMUH     = emulator/src/host.h $(wildcard emulator/src/*/*.h) os/include/sys/boot.h
+EMU      = emulator/src/main.c emulator/src/disk.c emulator/src/tfsmode.c emulator/src/tfs8mode.c emulator/src/host/posix.c $(wildcard emulator/src/trivm/*.c emulator/src/rv64/*.c emulator/src/slirp/*.c)
+TFS_HDR  = tools/tfscore.h tools/tfsck.h tools/tfsgrow.h tools/tfsboot.h tools/tfsexport.h os/include/sys/boot.h tools/wio.h
+EMUH     = emulator/src/host.h emulator/src/disk.h $(wildcard emulator/src/*/*.h) os/include/sys/boot.h $(TFS_HDR) tools/tfs.c tools/tfs8.c
 TRC_SRC  = $(wildcard tools/trc/*.c tools/trc/trivm/*.c tools/trc/rv64/*.c)
 TRC_HDR  = $(wildcard tools/trc/*.h tools/trc/*/*.h)
 TAS_SRC  = tools/tas/tas.c tools/tas/trivm.c tools/tas/rv64.c tools/tas/rv64d.c tools/tas/rv64f.c tools/trc/cval.c
@@ -61,8 +64,19 @@ $(EMU_FPO): $(EMU_FP) $(EMUH) | $(OUT)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -ffp-contract=off -frounding-math -c -o $@ $(EMU_FP)
 
-$(OUT)/trivm: $(EMU) $(EMUH) $(EMU_FPO) | $(OUT)
-	$(CC) $(CFLAGS) -Iemulator/src/trivm -iquote os/include/sys -o $@ $(filter-out $(EMU_FP),$(EMU)) $(EMU_FPO) -lpthread -lm
+# one object per source, linked in a fixed (sorted) order: zig cc, given
+# all the sources at once, compiles them in parallel and its Mach-O
+# linker took the objects as they finished, so two release builds of the
+# macOS emulator could lay out code and strings differently
+EMU_C    = $(sort $(filter-out $(EMU_FP),$(EMU)))
+EMU_O    = $(patsubst %.c,$(OUT)/emu/%.o,$(EMU_C))
+
+$(OUT)/emu/%.o: %.c $(EMUH) | $(OUT)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Iemulator/src/trivm -iquote os/include/sys -c -o $@ $<
+
+$(OUT)/trivm: $(EMU_O) $(EMU_FPO) | $(OUT)
+	$(CC) $(CFLAGS) -o $@ $(EMU_O) $(EMU_FPO) -lpthread -lm
 
 # the emulator for Windows 10 and later, x64 and arm64: cross-compiled
 # with an LLVM MinGW toolchain (LLVM_MINGW = its directory), the host
@@ -89,7 +103,6 @@ $(OUT)/tas: $(TAS_SRC) $(TAS_HDR) | $(OUT)
 $(OUT)/tld: $(TLD_SRC) $(TLD_HDR) | $(OUT)
 	$(CC) $(CFLAGS) -o $@ $(TLD_SRC)
 
-TFS_HDR  = tools/tfscore.h tools/tfsck.h tools/tfsgrow.h tools/tfsboot.h os/include/sys/boot.h tools/wio.h
 $(OUT)/tfs: tools/tfs.c tools/tfs8.c $(TFS_HDR) | $(OUT)
 	$(CC) $(CFLAGS) -o $@ tools/tfs.c tools/tfs8.c
 
@@ -139,10 +152,10 @@ OSHDRS   = $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os
 # libc's C files (the machine's from os/lib/arch/MACHINE when it has
 # them); LIBC_ASM, LIBC_SKIP (names that are another machine's) and
 # LIBC_MORE (names only this machine has) come from its Makefile.inc
-LIBC_ALL = string ctype stdlib stdio printf pthread unix unix2 crypt time signal pwd posix syslog libgen locale strings glob regex rt rt64 fp math termcap tfconv fpconv tbytes tnn tlm tlmtok tlmpar socket tyrt tylist tylib tylm tyexc tybytes tynet tyio tyhttp tygc tydict tyfile tyos typroc tyjson scanf
+LIBC_ALL = string ctype wctype stdlib stdio printf pthread unix unix2 crypt time signal mman sem spawn ftw wordexp pwd posix syslog libgen locale strings glob regex rt rt64 fp math termcap tfconv fpconv tbytes tnn tlm tlmtok tlmpar socket tyrt tylist tylib tylm tyexc tybytes tynet tyio tyhttp tygc tydict tyfile tyos typroc tyjson scanf utmpx
 LIBC_C   = $(filter-out $(LIBC_SKIP),$(LIBC_ALL)) $(LIBC_MORE)
 LIBC_OBJ = $(patsubst %,$(OSO)/lib/%.o,$(LIBC_ASM) $(LIBC_C))
-KERN_C   = main bootinfo mem pmap proc thread trap mtrap exec binfmt bio fs file fd ktab tty pty sysfile sysproc flock signal dev random procfs mdev sysctl core smp module net usock $(KERN_BUILTIN)
+KERN_C   = main bootinfo mem pmap mmap proc thread trap mtrap exec binfmt bio fs file fd ktab tty pty sysfile sysproc flock fifo signal sigctl jail dev random procfs mdev sysctl core smp module net usock $(KERN_BUILTIN)
 KERN_OBJ = $(OSO)/kernel/entry.o $(patsubst %,$(OSO)/kernel/%.o,$(KERN_C)) $(KERN_MORE)
 # the same links as source paths, in link order, for os/gensrcmk.sh (the
 # build inside trinix): a name's source is NAME.tas or NAME.c in the
@@ -157,7 +170,7 @@ endif
 BINS     = $(patsubst os/bin/%.c,%,$(wildcard os/bin/*.c)) \
            $(sort $(patsubst os/bin/%/,%,$(dir $(wildcard os/bin/*/*.c))))
 TESTS    = $(patsubst os/tests/%.c,%,$(wildcard os/tests/*.c))
-SBINS    = init kinstall login mount insmod rmmod nologin syslogd
+SBINS    = init kinstall login mount insmod rmmod nologin syslogd jail jls jexec mkjail
 # modules: generic ones in os/modules, the machine's drivers in
 # os/modules/arch/trivm; the objects all go to $(OSO)/modules
 MODS     = $(patsubst os/modules/%.c,%,$(wildcard os/modules/*.c))
@@ -184,8 +197,19 @@ SELF     = $(patsubst tools/%.c,$(OSO)/usr/%.$(X),$(SELF_C)) $(OSO)/usr/tas.$(X)
 # a program links crt0, its objects and libc (the machine's base address)
 PLINK    = $(TLD) $(PROG_LDFLAGS) -o $@ $(OSO)/lib/crt0.o
 
+# the manual (man(7)): man/manN/*.md are ours; the ports' own troff
+# pages (NAME_MAN in their Makefile.trinix) become pages of the same
+# shape in $(OUT)/man, for every machine, with PAGE.trinix.md beside each
+PORTMAN  = $(foreach p,$(PORTS),$(addprefix ports/$(p)/,$($(p)_MAN)))
+MANSTAMP = $(OUT)/man/.stamp
+
 buildkernel: $(KERNEL) $(BOOT)
-buildworld: $(OSO)/lib/libc.a $(OSO)/lib/crt0.o $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGPROGS) $(PKGBIN) $(OSO)/src.mk
+buildworld: $(OSO)/lib/libc.a $(OSO)/lib/crt0.o $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGPROGS) $(PKGBIN) $(OSO)/src.mk $(MANSTAMP)
+
+$(MANSTAMP): man/troff2md.py $(PORTMAN) $(addsuffix .trinix.md,$(PORTMAN))
+	@mkdir -p $(OUT)/man
+	python3 man/troff2md.py $(OUT)/man $(PORTMAN)
+	@touch $@
 
 # kernel modules: compiled against the kernel's headers, linked by insmod
 MODHDRS  = os/kernel/kernel.h os/kernel/klimits.h os/kernel/net.h $(wildcard os/kernel/arch/*/*.h) $(wildcard os/modules/*.h os/modules/*/*.h)
@@ -280,7 +304,7 @@ endef
 $(foreach p,$(PORTS),$(eval $(call PORT_RULES,$(p))))
 
 define PKG_RULES
-$(OSO)/pkg/$(1)/%.tas: pkg/src/$(1)/%.c $(OSHDRS) $(OUT)/trc
+$(OSO)/pkg/$(1)/%.tas: pkg/src/$(1)/%.c $(wildcard pkg/src/$(1)/*.h) $(OSHDRS) $(OUT)/trc
 	@mkdir -p $$(dir $$@)
 	$(TRC) -o $$@ $$<
 $(OSO)/pkg/$(1)/$(1).$(X): $(patsubst pkg/src/$(1)/%.c,$(OSO)/pkg/$(1)/%.o,$(wildcard pkg/src/$(1)/*.c)) $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
@@ -302,13 +326,22 @@ $(PKGBIN): $(OSO)/pkg/pkg.o $(OSO)/ports/sqlite/libsqlite3.a $(OSO)/ports/tls/li
 	$(PLINK) $< $(OSO)/ports/sqlite/libsqlite3.a $(OSO)/ports/tls/libtls.a $(OSO)/lib/libc.a
 
 # the package mirror for this machine: out/mirror (docs/PKG.md), which
-# install.sh takes the default packages from and trinix.sh serves
+# install.sh takes the default packages from and trinix.sh serves:
+# pkgmirror the packages, baseset the base set (sysupdate's: pkg/mkbase.py
+# takes it from a new image), mirror both
 MIRROR_STAMP = $(OSO)/.mirror
-mirror: $(MIRROR_STAMP)
-$(MIRROR_STAMP): $(PKGPROGS) $(PORTPROGS) $(OUT)/tfs pkg/mkmirror.py pkg/ed25519.py os/release $(wildcard pkg/recipes/*.recipe pkg/src/*/*)
+BASE_STAMP = $(OSO)/.baseset
+pkgmirror: $(MIRROR_STAMP)
+baseset: $(BASE_STAMP)
+mirror: $(MIRROR_STAMP) $(BASE_STAMP)
+$(MIRROR_STAMP): $(PKGPROGS) $(PORTPROGS) $(MANSTAMP) $(wildcard man/*/*.md) $(OUT)/tfs pkg/mkmirror.py pkg/ed25519.py os/release $(wildcard pkg/recipes/*.recipe pkg/src/*/*)
 	python3 pkg/mkmirror.py --machine $(MACHINE)
 	@touch $@
-.PHONY: mirror
+$(BASE_STAMP): $(MIRROR_STAMP) $(KERNEL) $(BOOT) $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGBIN) $(OSO)/lib/libc.a $(OSO)/lib/crt0.o \
+                   $(OUT)/tfs os/mkdisk.sh os/install.sh pkg/mkbase.py os/codename $(MANSTAMP) $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os/etc/* os/etc/*/* os/share/*/* os/share/*/*/* docs/*.md docs/handbook/*.md man/*/*.md ports/*/install.trinix nn/*.tnn nn/*.txt nn/trilm/*.ty licenses/*)
+	python3 pkg/mkbase.py --machine $(MACHINE)
+	@touch $@
+.PHONY: mirror pkgmirror baseset
 
 $(OSO)/sbin/%.$(X): $(OSO)/sbin/%.o $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
 	$(PLINK) $< $(OSO)/lib/libc.a
@@ -373,7 +406,7 @@ $(KERNEL): $(KERN_OBJ) $(OUT)/tld
 image: $(INSTALLED)
 
 $(INSTALLED): $(KERNEL) $(BOOT) $(PROGS) $(SELF) $(PORTPROGS) $(MODOBJS) $(PKGBIN) $(MIRROR_STAMP) $(OSO)/lib/libc.a $(OSO)/lib/crt0.o \
-                   $(OUT)/tfs os/mkdisk.sh os/install.sh $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os/etc/* os/share/*/* os/share/*/*/* docs/*.md docs/handbook/*.md ports/*/install.trinix nn/*.tnn nn/*.txt)
+                   $(OUT)/tfs os/mkdisk.sh os/install.sh $(MANSTAMP) $(wildcard os/include/*.h os/include/sys/*.h os/include/arch/*/*.h os/etc/* os/share/*/* os/share/*/*/* docs/*.md docs/handbook/*.md man/*/*.md ports/*/install.trinix nn/*.tnn nn/*.txt)
 	@if pgrep -f "[t]rivm .*-d $(DISK)( |$$)" >/dev/null; then \
 	   echo "$(DISK) is in use by a running trivm: not installing into it (quit it first, Ctrl-])"; exit 1; fi
 	@if [ ! -f $(DISK) ]; then echo "creating $(DISK)"; MACHINE=$(MACHINE) sh os/mkdisk.sh $(DISK); \
@@ -430,8 +463,8 @@ archcheck: os/kernel/version.h
 
 # all suites run in parallel (tests/run-all.sh). Tests build their own
 # disk images and never touch $(DISK), which may be in use.
-test: toolchain buildkernel buildworld mirror $(OUT)/test_tri $(OUT)/test_rv64csr $(OUT)/sqlite3-host
-	@$(MAKE) --no-print-directory -s buildkernel buildworld mirror TARGET=riscv64
+test: toolchain buildkernel buildworld pkgmirror $(OUT)/test_tri $(OUT)/test_rv64csr $(OUT)/sqlite3-host
+	@$(MAKE) --no-print-directory -s buildkernel buildworld pkgmirror TARGET=riscv64
 	@sh tests/run-all.sh
 
 # TriLM 99M for trinix (nn/trilm): download the checkpoint (about 200 MB)

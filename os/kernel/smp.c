@@ -167,7 +167,7 @@ static void kick_idle(void)
     if (!idle) return;
     int runnable = 0;
     for (int i = 0; i < NPROC; i++)
-        if (proc[i].state == P_RUNNABLE) { runnable = 1; break; }
+        if (proc[i].state == P_RUNNABLE && !proc_parked(&proc[i])) { runnable = 1; break; }
     if (!runnable) return;
     for (int h = 0; h < ncpu; h++)
         if (h != this_cpu && cpus[h].online && cpus[h].idle) arch_ipi(h);
