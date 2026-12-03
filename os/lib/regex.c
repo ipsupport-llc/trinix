@@ -3,7 +3,9 @@
  * Basic and extended syntax: literals . [] [^] [:class:] ^ $ * + ?
  * {m,n} groups, alternation, back-references \1..\9; REG_ICASE,
  * REG_NEWLINE, REG_NOSUB, REG_NOTBOL, REG_NOTEOL. BRE also accepts the
- * common GNU extensions \+ \? \|.
+ * common GNU extensions \+ \? \|, and both syntaxes the word
+ * boundaries \< and \> (a word character is a letter, a digit or _;
+ * isalpha() counts every character from 128 up as a letter).
  *
  * The pattern is parsed into a tree and matched by backtracking with
  * explicit continuations (frames live on the C stack). Matching is
@@ -15,7 +17,7 @@
 #include <string.h>
 #include <ctype.h>
 
-enum { R_CHAR = 1, R_ANY, R_SET, R_BOL, R_EOL, R_SEQ, R_ALT, R_REP, R_GROUP, R_BREF, R_EMPTY };
+enum { R_CHAR = 1, R_ANY, R_SET, R_BOL, R_EOL, R_SEQ, R_ALT, R_REP, R_GROUP, R_BREF, R_EMPTY, R_BOW, R_EOW };
 
 struct rnode {
     int type, c, neg, group, min, max;
@@ -181,6 +183,7 @@ static struct rnode *atom(int depth, int at_start)
             if (n->group > pgroups) perr = REG_ESUBREG;
             return n;
         }
+        if (d == '<' || d == '>') return node(d == '<' ? R_BOW : R_EOW);   /* word boundaries */
         n = node(R_CHAR);
         n->c = d == 'n' ? '\n' : d == 't' ? '\t' : d;
         return n;
@@ -220,7 +223,7 @@ static struct rnode *repeat(struct rnode *a)
             P += ere ? 1 : 2;
             if (max >= 0 && max < min) { perr = REG_BADBR; return a; }
         } else return a;
-        if (a->type == R_BOL || a->type == R_EOL) continue;
+        if (a->type == R_BOL || a->type == R_EOL || a->type == R_BOW || a->type == R_EOW) continue;
         struct rnode *r = node(R_REP);
         r->min = min;
         r->max = max;
@@ -309,6 +312,7 @@ static int M_flags, M_eflags;
 static char *gs[10], *ge[10];
 
 static int lower(int c) { return (M_flags & REG_ICASE) ? tolower(c) : c; }
+static int wordc(int c) { return c == '_' || isalnum(c); }
 
 static int set_has(struct rnode *n, int c)
 {
@@ -387,6 +391,12 @@ static int match(struct rnode *n, char *s, struct frame *k)
         return 0;
     case R_EMPTY:
         return cont(k, s);
+    case R_BOW:                                  /* \<: a word starts at s */
+        if (wordc(c) && (s == M_bol || !wordc(s[-1]))) return cont(k, s);
+        return 0;
+    case R_EOW:                                  /* \>: a word ends at s */
+        if (s > M_bol && wordc(s[-1]) && !wordc(c)) return cont(k, s);
+        return 0;
     case R_SEQ: {
         if (!n->nkids) return cont(k, s);
         struct frame f;

@@ -271,8 +271,4 @@ ssize_t writev(int fd, const struct iovec *iov, int n)
     return done;
 }
 
-int usleep(long us)
-{
-    msleep((us + 999) / 1000);
-    return 0;
-}
+int usleep(long us) { return msleep((us + 999) / 1000) == 0 ? 0 : -1; }   /* -1, EINTR: a caught signal */
