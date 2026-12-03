@@ -5,6 +5,7 @@
  * The map is docs/ISA-RV64.md "Devices". The shared devices are used
  * under m->dev; device IRQs go to hart 0, as trivm's do. */
 #include "rv64.h"
+#include "../disk.h"
 #include "../slirp/nic.h"
 #include <stdlib.h>
 
@@ -27,6 +28,15 @@ uint64_t rv_mtime(void) { return (uint64_t)(now_ms() * (MTIME_HZ / 1000)); }
 
 static unsigned char cq[512];
 static int cq_h, cq_t, con_eof, con_raw;
+/* the console's IRQ and a guest that looks before it acknowledges: con_seq
+ * counts what stdin brought (input or its end), con_seen is its value when
+ * the guest last read CON_STAT or CON_IN, con_looked says it did since its
+ * last IACK. An IACK after a look keeps the IRQ when something came after
+ * that look (else what came between a handler's CON_STAT and its IACK
+ * left no IRQ, and a WFI then nothing to wake it); an IACK without a look
+ * (a guest that does not read the console) clears it, as always. */
+static unsigned con_seq, con_seen;
+static int con_looked;
 static double con_last;
 
 void rv_con_init(int raw) { con_raw = raw; host_con_init(); }
@@ -40,7 +50,7 @@ static int con_fill(void)
         int room = (cq_h - cq_t - 1 + 512) % 512;
         long n = host_con_read(b, room < 64 ? room : 64);
         if (n < 0) break;                       /* nothing now */
-        if (n == 0) { con_eof = 1; got++; break; }
+        if (n == 0) { con_eof = 1; got++; con_seq++; break; }
         for (long i = 0; i < n; i++) {
             if (b[i] == 0x1d && con_raw) {          /* Ctrl-]: power off */
                 fprintf(stderr, "\r\n[trivm: quit]\r\n");
@@ -50,6 +60,7 @@ static int con_fill(void)
             cq_t = (cq_t + 1) % 512;
         }
         got += (int)n;
+        con_seq++;
     }
     return got;
 }
@@ -57,12 +68,17 @@ static int con_fill(void)
 static int64_t con_in(void)
 {
     con_fill();
+    con_seen = con_seq;
+    con_looked = 1;
     if (cq_h != cq_t) { int c = cq[cq_h]; cq_h = (cq_h + 1) % 512; return c; }
     return con_eof ? -1 : 0;
 }
 
-static void con_out(uint64_t v)
+/* a newline goes out as CR LF to a terminal, unless the guest set
+ * CON_MODE to 0 (as on trivm, ../trivm/dev.c) */
+static void con_out(Machine *m, uint64_t v)
 {
+    if ((v & 255) == '\n' && !m->con_lf && host_out_cr()) putchar('\r');
     putchar((int)(v & 255));
     fflush(stdout);
 }
@@ -79,10 +95,15 @@ static int con_size(int cols)
 static void blk_cmd(RV *rv, int64_t cmd)
 {
     Machine *m = rv->m;
+    if (cmd == 0) {                             /* flush: the image onto the host's disk (../disk.c) */
+        rv->blk_stat = disk_flush(m->disk, "guest");
+        return;
+    }
     uint8_t *p = rv_ram(rv, rv->blk_buf, DISK_SECT);
     rv->blk_stat = -1;
-    if (!m->disk || !cmd || !p || rv->blk_sect >= m->disk_sects) return;
+    if (!m->disk || !p || rv->blk_sect >= m->disk_sects) return;
     if (fseeko(m->disk, (off_t)(rv->blk_sect * DISK_SECT), SEEK_SET)) return;
+    if (cmd < 0) disk_written();
     if (cmd > 0 ? fread(p, DISK_SECT, 1, m->disk) != 1
                 : fwrite(p, DISK_SECT, 1, m->disk) != 1 || fflush(m->disk)) return;
     rv->blk_stat = 0;
@@ -122,7 +143,10 @@ int rv_mmio_read(RV *rv, uint64_t pa, int size, uint64_t *v)
     Machine *m = rv->m;
     pthread_mutex_lock(&m->dev);
     switch ((pa - DEV_BASE) / 8) {
-    case 2:  con_fill(); r = cq_h != cq_t ? 1 : con_eof ? -1 : 0; break;     /* CON_STAT */
+    case 2:  con_fill(); r = cq_h != cq_t ? 1 : con_eof ? -1 : 0;           /* CON_STAT */
+             con_seen = con_seq;
+             con_looked = 1;
+             break;
     case 3:  r = con_in(); break;                                          /* CON_IN */
     case 4:  r = con_size(0); break;                                       /* CON_ROWS */
     case 5:  r = con_size(1); break;                                       /* CON_COLS */
@@ -185,12 +209,16 @@ int rv_mmio_write(RV *rv, uint64_t pa, int size, uint64_t v)
     int poll_after = 0;
     pthread_mutex_lock(&m->dev);
     switch ((pa - DEV_BASE) / 8) {
-    case 1:  con_out(v); break;                                            /* CON_OUT */
+    case 1:  con_out(m, v); break;                                         /* CON_OUT */
+    case 7:  m->con_lf = v == 0; break;                                    /* CON_MODE */
     case 10: blk_cmd(rv, (int64_t)v); break;                               /* BLK_CMD */
     case 11: rv->blk_sect = v; break;
     case 12: rv->blk_buf = v; break;
     case 22:                                                             /* IACK */
-        if (v == 2) m->irq_con = 0;
+        if (v == 2) {                   /* see con_seq above */
+            m->irq_con = con_looked && con_seq != con_seen;
+            con_looked = 0;
+        }
         if (v == 4) m->irq_net = 0;
         poll_after = 1;
         break;
@@ -287,7 +315,16 @@ void rv_hostcall(RV *rv)
         if (!p || len > 0x7fffffff) r = -14;               /* EFAULT */
         else if (n == 64 && (a0 == 1 || a0 == 2)) {
             FILE *f = a0 == 1 ? stdout : stderr;
-            r = (int64_t)fwrite(p, 1, len, f);
+            if (host_out_cr()) {                           /* the terminal's own LF -> CR LF is off (host.h) */
+                uint64_t i = 0, k;
+                while (i < len) {
+                    for (k = i; k < len && p[k] != '\n'; k++) ;
+                    fwrite(p + i, 1, k - i, f);
+                    if (k < len) fputs("\r\n", f);
+                    i = k + 1;
+                }
+                r = (int64_t)len;
+            } else r = (int64_t)fwrite(p, 1, len, f);
             fflush(f);
         } else if (n == 63 && a0 == 0) {
             r = 0;

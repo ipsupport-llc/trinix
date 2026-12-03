@@ -8,6 +8,7 @@
 static VM *cur_vm;
 static void dump_harts(void)
 {
+    nic_dump_request();                 /* the gateway writes its state too (nic.c) */
     if (!cur_vm) return;
     Mach *m = cur_vm->m;
     for (int h = 0; h < m->nharts; h++) {

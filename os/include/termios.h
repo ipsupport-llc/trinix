@@ -1,5 +1,5 @@
 /* termios.h - terminal settings, with Linux's names and values. The
- * console honours ISIG (c_cc VINTR, VQUIT), ICANON (VERASE, VKILL, VEOF,
+ * console honours ISIG (c_cc VINTR, VQUIT, VSUSP), TOSTOP, ICANON (VERASE, VKILL, VEOF,
  * VWERASE), ECHO, ICRNL and VMIN/VTIME; the other flags are stored and
  * reported but have no effect. A c_cc entry of 0 is disabled. */
 #ifndef _TERMIOS_H

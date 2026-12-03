@@ -112,6 +112,7 @@ struct socket {
     struct sockops *ops;
     void *pcb;
     long rcvtimeo, sndtimeo;                           /* ms, 0 = for ever */
+    int jid;                                           /* the jail that made it, 0 the host (netstat) */
 };
 
 /* drivers */

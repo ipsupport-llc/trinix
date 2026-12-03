@@ -6,6 +6,7 @@
 #ifndef SLIRP_H
 #define SLIRP_H
 
+#include <stdio.h>
 #include "../host.h"            /* sockets and poll, on every host */
 #include <stdint.h>
 
@@ -80,5 +81,6 @@ int  tcp_fds(Slirp *s, struct pollfd *pfd, int max, int n, double *next);
 void tcp_event(Slirp *s, void *obj, int kind, int revents);
 void tcp_timers(Slirp *s, double now);
 void tcp_free_all(Slirp *s);
+void tcp_dump(Slirp *s, FILE *f);    /* each connection's state, a line */
 
 #endif

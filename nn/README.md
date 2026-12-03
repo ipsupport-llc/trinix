@@ -50,7 +50,9 @@ out/trilm/trilm99m.tlm, and the next install puts it into
 terminal offers to download the converted model (139 MB, the byte view
 of its trytes, made by nn/trilm/tbview.py) from Hugging Face,
 roman220220/trilm-99m-trinix, when the disk has room: `wget --tbytes`
-turns it back into trytes. Then, inside trinix:
+turns it back into trytes, and its LICENSE and NOTICE are copied
+beside it from /usr/share/licenses (trilm, trilm.NOTICE), where every
+trivm disk has them (licenses/components). Then, inside trinix:
 
 ```
 $ ty /usr/share/nn/trilm.ty                      # no prompt: "Once upon a time", drawn
