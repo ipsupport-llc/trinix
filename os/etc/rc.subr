@@ -5,7 +5,9 @@
 #     load_rc_config
 #     run_rc_command "$1"
 # ${name}_enable in rc.conf decides whether "start" starts it (onestart
-# starts it anyway); ${name}_flags are added to command_args. The
+# starts it anyway); ${name}_flags are added to command_args. A
+# service that is not one program (jail) sets start_cmd, stop_cmd and
+# status_cmd instead, as on FreeBSD. The
 # program runs in the foreground of a background job: its pid goes to
 # /var/run/NAME.pid, its output to /var/log/NAME.log.
 
@@ -43,6 +45,10 @@ rc_pid()
 
 rc_start()
 {
+    if [ -n "$start_cmd" ]; then
+        $start_cmd
+        return
+    fi
     if _p=$(rc_pid); then
         echo "$name is already running as pid $_p."
         return 1
@@ -68,6 +74,10 @@ rc_start()
 # running and $1 is "quiet" (the shutdown)
 rc_stop()
 {
+    if [ -n "$stop_cmd" ]; then
+        $stop_cmd "$@"
+        return
+    fi
     if ! _p=$(rc_pid); then
         rm -f "$pidfile"
         if [ "$1" != quiet ]; then
@@ -111,7 +121,9 @@ run_rc_command()
         rc_stop quiet
         rc_start ;;
     status)
-        if _p=$(rc_pid); then
+        if [ -n "$status_cmd" ]; then
+            $status_cmd
+        elif _p=$(rc_pid); then
             echo "$name is running as pid $_p."
         else
             echo "$name is not running."

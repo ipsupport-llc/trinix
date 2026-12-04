@@ -50,7 +50,9 @@ out/trilm/trilm99m.tlm, and the next install puts it into
 terminal offers to download the converted model (139 MB, the byte view
 of its trytes, made by nn/trilm/tbview.py) from Hugging Face,
 roman220220/trilm-99m-trinix, when the disk has room: `wget --tbytes`
-turns it back into trytes. Then, inside trinix:
+turns it back into trytes, and its LICENSE and NOTICE are copied
+beside it from /usr/share/licenses (trilm, trilm.NOTICE), where every
+trivm disk has them (licenses/components). Then, inside trinix:
 
 ```
 $ ty /usr/share/nn/trilm.ty                      # no prompt: "Once upon a time", drawn
@@ -96,6 +98,21 @@ tokenizer 0.31M. A process holds about 10.3M words (31M of its 43M
 trytes): the ternary layers 1.81M, the head 3.82M, the KV cache for 256
 positions 4.19M, tokenizer and tables 0.5M. RAM and the address space
 stay as they were.
+
+The one host file serves both machines: its words are 8 bytes of BCT
+each, which `tfs put` turns into 3 trytes a word for a trivm disk and
+stores as they are for a riscv64 one; the loader reads either form
+(<tnn.h>: tlm_rdw, TLM_WBYTES), and install.sh puts the model into a
+riscv64 image with room, as into a trivm one (TRINIX_NO_TRILM=1
+leaves it out on both). On riscv64 the loader unpacks the matrices
+and the head from the BCT bytes to one signed char a weight and the
+dense sums are plain multiply-adds -- the same exact integers as the
+TDOT planes and as tlm.py, at a binary machine's pace (the packed
+kernels through <tern.h> remain the definition). The suites
+rv64trilm and rv64tlz check the tokens, logits and CDFs against
+CPython's there. The download trilm.ty offers inside trinix is the
+tryte form, for trivm; a riscv64 disk gets the model from
+`make trilm` on the host through install.sh.
 
 ### Integer inference
 
@@ -213,6 +230,25 @@ What limits it, from `trivm -P` and `-K` profiles:
 
 Next: parts taken from a shared counter instead of fixed ones, and the
 per-product serial steps split too.
+
+### On riscv64
+
+The same model, programs and integer results on the binary machine
+(docs/ARCH-PORT.md "Model files"), the control group: no TDOT, the
+sums over weights unpacked to a signed char each at load. Measured
+by suite rv64trilm (`trilm -b -n 2`, the same emulator and host as
+the trilm suite's numbers beside them):
+
+| machine | harts/threads | tokens/s |
+|---|---|---|
+| trivm | 1 | 2.47 |
+| trivm | 4 | 6.25 |
+| riscv64 | 1 | 0.16 |
+| riscv64 | 4 | 0.28 |
+
+About 15-22 times slower per token, and loading takes tens of
+seconds (the unpack). tlz runs there at that pace, a token at a
+time; suite rv64tlz.
 
 ### An OpenAI-compatible API (serve.ty)
 
@@ -341,7 +377,9 @@ for ch in c.completions.create(model="trilm-99m", prompt="Once upon a time", max
   os/bin/trilm.c (the C driver).
 - tests/trilm/run.sh: the suite `trilm`, tests/openai/run.sh (with
   openai.py and openai_conc.py) the suite `openai`; both are skipped
-  without the model.
+  without the model. tests/rv64/trilm/run.sh is suite `rv64trilm`
+  (the same tokens and logits on riscv64, and its tokens per second),
+  tests/rv64/tlz/run.sh suite `rv64tlz` (tlz across the machines).
 
 Next: bigger TriLMs (190M..3.9B: more memory, the same code), then
 BitNet b1.58 2B4T (ternary weights,

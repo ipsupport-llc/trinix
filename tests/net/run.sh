@@ -33,7 +33,7 @@ run() {
     python3 -I tests/net/hosts.py $O > $O/ports &
     hosts=$!
     i=0
-    while [ ! -s $O/ports ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    while [ ! -s $O/ports ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
     read udp tcp closed < $O/ports
     # -N 0:7777: the emulator picks the host port and writes it to $O/fwd
     TRIVM_FORWARDS=$O/fwd TRIVM_DNS=127.0.0.1:$udp timeout 60 out/trivm "$@" -q -n -N 0:7777 -B "$udp $tcp $closed" \

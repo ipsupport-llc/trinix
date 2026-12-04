@@ -7,6 +7,7 @@
  * program that left it raw. History lives in memory and in
  * ~/.sh_history.
  */
+#include <limits.h>
 #include "sh.h"
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -45,6 +46,12 @@ static void hist_add(char *s, int save)
         FILE *f = fopen(histfile, "a");
         if (f) { fprintf(f, "%s\n", c); fclose(f); }
     }
+}
+
+/* the shell's own terminal modes again (after a job stopped or was killed) */
+void edit_tmodes(void)
+{
+    if (have_sane) tcsetattr(0, TCSADRAIN, &sane);
 }
 
 void edit_init(void)
@@ -96,7 +103,7 @@ static void ps1_expand(char *ps, char *out, long cap)
             cat(out, cap, t);
             break;
         case 'w': case 'W': {
-            char cwd[256], *home = get_var("HOME");
+            char cwd[PATH_MAX], *home = get_var("HOME");
             if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "?");
             long hl = home ? (long)strlen(home) : 0;
             if (hl > 1 && !strncmp(cwd, home, hl) && (cwd[hl] == 0 || cwd[hl] == '/')) {
@@ -319,7 +326,7 @@ static void gather(struct cands *c, char *word, int first)
         static char *kw[] = { "if", "then", "else", "elif", "fi", "for", "while", "until",
             "do", "done", "case", "esac", "history", 0 };
         char *path = get_var("PATH") ? get_var("PATH") : "/bin";
-        char dir[256];
+        char dir[PATH_MAX];
         for (int i = 0; kw[i]; i++) if (!strncmp(kw[i], word, wl)) cand_add(c, kw[i], 0);
         static char *bi[] = { ":", "true", "false", "cd", "pwd", "exit", "export", "unset", "set",
             "shift", "read", "readonly", "test", "echo", "printf", "source", "eval", "exec", "wait", "type", "alias", "unalias",
@@ -436,6 +443,7 @@ static int rdc(void)
 {
     char ch;
     long n = read(0, &ch, 1);
+    for (int i = 0; n < 0 && i < 3 && jobs_retake(); i++) n = read(0, &ch, 1);   /* a job took the terminal */
     if (n <= 0) return -1;
     return (unsigned char)ch;
 }

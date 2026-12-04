@@ -46,7 +46,7 @@ enum { EXC_SYSCALL = 1, EXC_IRQ, EXC_PFLT_R, EXC_PFLT_W, EXC_ILLEGAL,
 /* device / control registers (negative addresses) */
 enum {
     R_CON_OUT = -1, R_CON_STAT = -2, R_CON_IN = -3, R_CON_ROWS = -4, R_CON_COLS = -5,
-    R_CON_TTY = -6,
+    R_CON_TTY = -6, R_CON_MODE = -7,
     R_BLK_CMD = -10, R_BLK_SECT = -11, R_BLK_BUF = -12, R_BLK_STAT = -13,
     R_BLK_SIZE = -14,
     R_IE = -20, R_IPEND = -21, R_IACK = -22,

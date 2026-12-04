@@ -13,6 +13,7 @@ typedef struct Net Net;
 
 int nic_add_forward(int hostport, int guestport);   /* hostport 0: any free one */
 int nic_forward_arg(const char *arg);               /* -N H:G; 0 when bad */
+int nic_tap_arg(const char *name);                  /* --tap NAME (Linux): frames to a TAP device, no slirp; 0 when not here */
 Net *nic_open(void *machine,
               int (*tx)(void *, uint64_t, uint8_t *, int),
               int (*rx)(void *, uint64_t, const uint8_t *, int),
@@ -22,5 +23,6 @@ int nic_fd(Net *nic);            /* when wake is NULL, poll this fd for input */
 int nic_poll(Net *nic);          /* the guest CPU copies one frame into RAM */
 uint64_t nic_read(Net *nic, int reg);
 void nic_write(Net *nic, int reg, uint64_t value, int wake);
+void nic_dump_request(void);     /* kill -USR1: the gateway's state into a file, soon */
 
 #endif

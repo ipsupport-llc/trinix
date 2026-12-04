@@ -27,6 +27,7 @@ tryton = load("tryton")
 for name in tryton.TERNARY:
     setattr(builtins, name, getattr(tryton, name))
 load("tnn")
+load("term")
 
 NN = "/var/db/nn/"
 real_open = builtins.open

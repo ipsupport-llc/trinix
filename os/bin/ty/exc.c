@@ -85,6 +85,7 @@ static char *modtab[] = {
     "InternalError", "DatabaseError",
     "ProgrammingError", "DatabaseError",
     "NotSupportedError", "DatabaseError",
+    "error", "Exception",                   /* zlib's */
     0
 };
 
@@ -146,6 +147,8 @@ void exc_classes(Node *prog, Buf *init)
         if (!base || (!bfind(base) && !ufind(base) && !mfind(base)))
             err(s->line, "class '%s': Tryton v1 has only exception classes, class E(Exception): pass", s->s);
         if (bfind(s->s) || ufind(s->s)) err(s->line, "class '%s' is defined twice or shadows a builtin class", s->s);
+        if (uses_zlib && !strcmp(s->s, "error"))
+            err(s->line, "class '%s' would be zlib's class of that name in Tryton v1 (class names are global)", s->s);
         if (uses_sqlite && mfind(s->s))
             for (int i = 3; sqlite3_names[i]; i++)
                 if (!strcmp(sqlite3_names[i], s->s)) err(s->line, "class '%s' would be sqlite3's class of that name in Tryton v1 (class names are global)", s->s);

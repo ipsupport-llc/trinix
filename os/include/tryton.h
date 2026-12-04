@@ -381,6 +381,16 @@ long ty_qlastrowid(TyQCur *k);
 TyList *ty_qfetchone(TyQCur *k, char *tc);
 TyList *ty_qfetch(TyQCur *k, long n, char *tc);  /* fetchall (n < 0), fetchmany(n) */
 
+/* zlib (ports/gzip/tyzlib.c, in /usr/lib/libz.a: ty links it when a
+ * program imports zlib) */
+typedef struct TyZobj TyZobj;
+TyBytes *ty_zcomp(TyBytes *data, long level);
+TyBytes *ty_zdecomp(TyBytes *data);
+TyZobj *ty_znew(void);
+TyBytes *ty_zdo(TyZobj *z, TyBytes *data);    /* .decompress(data) */
+TyBytes *ty_zunused(TyZobj *z);
+long ty_zeof(TyZobj *z);
+
 /* the tryton module: base 27 (tybytes.c) */
 char *ty_b27enc(TyBytes *b);
 TyBytes *ty_b27dec(char *s);
@@ -438,6 +448,10 @@ long ty_lhead(TyModel *m);
 long ty_llogit(TyModel *m, long i);
 long ty_lsetlogit(TyModel *m, long i, long v);
 long ty_lsample(TyModel *m, long temp, long r);
+TyList *ty_lcdf(TyModel *m, long tok);
+TyList *ty_lfindcdf(TyModel *m, long cum);
+long ty_ltotalfreq(TyModel *m);
+long ty_lmodelid(TyModel *m);
 long ty_lslots(TyModel *m, long n, long ctx);
 long ty_luseslot(TyModel *m, long i);
 long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
@@ -452,4 +466,23 @@ long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
 #define ty_tmax(a, b) t_max(a, b)
 #define ty_tshl(x, n) t_shl(x, n)
 
+/* term: one terminal session and one history editor per process. All output
+ * helpers return strings; frame submits the composed screen in one write. */
+long ty_term_start(void);
+void ty_term_stop(void);
+TyList *ty_term_size(void);                 /* [rows, columns] */
+char *ty_term_key(long milliseconds);       /* empty on timeout, EOF on hangup */
+char *ty_term_decode(char *sequence);
+void ty_term_frame(char *s);
+char *ty_term_move(long row, long col);     /* zero based */
+char *ty_term_style(long fg, long bg, long bold); /* -1 default, else 0..7 */
+long ty_term_columns(char *s);
+char *ty_term_cut(char *s, long start, long count);
+char *ty_term_view(char *text, long width, long height, long offset);
+char *ty_term_paint(TyList *lines, TyList *styles, long width, long height, long offset);
+char *ty_term_status(char *text, long width);
+char *ty_term_line(char *key);              /* submit, eof, cancel, or empty */
+char *ty_term_text(void);
+char *ty_term_editor(long width);
+char *ty_term_answer(char *key);            /* y, n, a, or empty */
 #endif

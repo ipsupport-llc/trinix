@@ -38,12 +38,23 @@ def iw(n, k):                       # (block, word) of inode n's word k
 def ino(n, k): return rd(*iw(n, k))
 def setino(n, k, v): wr(*iw(n, k), v)
 
+ENT = 264                           # a directory entry: the inode number, 256 of name
+
+def dirbytes(d, off, n):            # n bytes of directory d from off, over its blocks
+    out = b""
+    while n > 0:
+        b, o = ino(d, 8 + off // BS), off % BS
+        k = min(n, BS - o)
+        f.seek(b * BS + o)
+        out += f.read(k)
+        off, n = off + k, n - k
+    return out
+
 def entries(d):                     # (block, byte offset, inum, name) of directory d
     size, out = ino(d, 2), []
-    for off in range(0, size, 32):
-        b = ino(d, 8 + off // BS)
-        f.seek(b * BS + off % BS)
-        e = f.read(32)
+    for off in range(0, size, ENT):
+        b = ino(d, 8 + off // BS)   # the inode number (8 bytes) never runs over a block
+        e = dirbytes(d, off, ENT)
         n = struct.unpack("<q", e[:8])[0]
         out.append((b, off % BS, n, e[8:].split(b"\0")[0].decode()))
     return out
