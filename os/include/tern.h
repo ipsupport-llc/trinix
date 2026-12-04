@@ -43,19 +43,35 @@ static inline long t__bmod(long v, long m)   /* v mod m in -(m-1)/2..(m-1)/2 */
 }
 
 /* the word x is: its low 27 balanced trits */
-static inline long t__word(long x) { return t__bmod(x, t__p3(T_TRITS)); }
+static inline long t__word(long x)
+{
+    long r = x % 7625597484987L;       /* 3^27 */
+    if (r > 3812798742493L) r -= 7625597484987L;
+    else if (r < -3812798742493L) r += 7625597484987L;
+    return r;
+}
+
+/* one balanced digit: *d is x's low trit, the result is (x - *d) / 3
+ * (one division: the remainder of truncating division, adjusted).
+ * Stepping 27 times gives the low 27 trits of any x, wrapped or not. */
+static inline long t__step(long x, long *d)
+{
+    long q = x / 3, r = x - 3 * q;
+    if (r == 2) { r = -1; q++; }
+    else if (r == -2) { r = 1; q--; }
+    *d = r;
+    return q;
+}
 
 /* op 0: product, 1: minimum, 2: maximum, of each trit pair */
 static inline long t__wise(long a, long b, int op)
 {
     long r = 0, p = 1;
-    a = t__word(a);
-    b = t__word(b);
     for (int i = 0; i < T_TRITS; i++, p *= 3) {
-        long x = t__bmod(a, 3), y = t__bmod(b, 3);
+        long x, y;
+        a = t__step(a, &x);
+        b = t__step(b, &y);
         r += (op == 0 ? x * y : op == 1 ? (x < y ? x : y) : (x > y ? x : y)) * p;
-        a = (a - x) / 3;
-        b = (b - y) / 3;
     }
     return r;
 }
@@ -67,33 +83,46 @@ static inline long t_max(long a, long b) { return t__wise(a, b, 2); }
 static inline long t_dot(long a, long b)
 {
     long s = 0;
-    a = t__word(a);
-    b = t__word(b);
     for (int i = 0; i < T_TRITS; i++) {
-        long x = t__bmod(a, 3), y = t__bmod(b, 3);
+        long x, y;
+        a = t__step(a, &x);
+        b = t__step(b, &y);
         s += x * y;
-        a = (a - x) / 3;
-        b = (b - y) / 3;
     }
     return s;
 }
 
-static inline long t_sum(long x) { return t_dot(x, (t__p3(T_TRITS) - 1) / 2); }
+static inline long t_sum(long x)
+{
+    long s = 0;
+    for (int i = 0; i < T_TRITS; i++) {
+        long d;
+        x = t__step(x, &d);
+        s += d;
+    }
+    return s;
+}
 
 static inline long t_shl(long x, long n)
 {
-    x = t__word(x);
     if (n >= T_TRITS || n <= -T_TRITS) return 0;
-    if (n > 0) return t__bmod(x, t__p3(T_TRITS - (int)n)) * t__p3((int)n);
-    if (n < 0) return (x - t__bmod(x, t__p3((int)-n))) / t__p3((int)-n);
-    return x;
+    if (n > 0) {
+        long hi = t__p3(T_TRITS - (int)n);   /* the trits that stay */
+        return t__bmod(x, hi) * (7625597484987L / hi);
+    }
+    if (n < 0) {                             /* drop -n balanced trits */
+        long d;
+        for (long i = 0; i < -n; i++) x = t__step(x, &d);
+        return t__bmod(x, t__p3(T_TRITS - (int)-n));
+    }
+    return t__word(x);
 }
 
 static inline long t_ext(long x, int pos, int len)
 {
-    x = t__word(x);
-    if (pos) x = (x - t__bmod(x, t__p3(pos))) / t__p3(pos);
-    return len >= T_TRITS ? x : t__bmod(x, t__p3(len));
+    long d;
+    for (int i = 0; i < pos; i++) x = t__step(x, &d);
+    return len >= T_TRITS ? t__word(x) : t__bmod(x, t__p3(len));
 }
 
 static inline long t_ins(long x, long v, int pos, int len)

@@ -16,11 +16,19 @@
 #define DISABLE_PAM 1
 #define DISABLE_LASTLOG 1
 #define DISABLE_UTMP 1
-#define DISABLE_UTMPX 1
 #define DISABLE_WTMP 1
 #define DISABLE_WTMPX 1
 #define DISABLE_PUTUTLINE 1
-#define DISABLE_PUTUTXLINE 1
+
+/* login records: libc's utmpx (<utmpx.h>, docs/OS.md "Login records"),
+ * written by loginrec.c when a pty session starts and ends, read by who */
+#define HAVE_UTMPX_H 1
+#define HAVE_SETUTXENT 1
+#define HAVE_PUTUTXLINE 1
+#define HAVE_ENDUTXENT 1
+#define HAVE_STRUCT_UTMPX_UT_ID 1
+#define HAVE_STRUCT_UTMPX_UT_TV 1
+#define HAVE_STRUCT_UTMPX_UT_HOST 1
 
 /* headers trinix has */
 #define HAVE_STDINT_H 1

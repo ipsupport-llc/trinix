@@ -103,9 +103,11 @@ void frame_unref(long f)
     }
 }
 
-/* n contiguous zeroed frames: the kernel's address of them, 0 if none */
+/* n contiguous zeroed frames: the kernel's address of them, 0 if none
+ * (also for n 0 or less) */
 char *frames_alloc(int n)
 {
+    if (n <= 0) return 0;
     for (long f = first_frame; f + n <= nframes; f++) {
         int ok = 1;
         for (int k = 0; k < n; k++) if (fref[f + k]) { ok = 0; f += k; break; }
@@ -134,14 +136,16 @@ int uvm_map_zero(struct proc *p, long va_lo, long va_hi)
 }
 
 /* The mapped pages of p in order, from uvm_next(p, -1) on, -1 after
- * the last. Pages lie below the break (text, data, heap) or in the
- * stack; the hole between is not looked at. A process without those set
- * up yet (stack_lo 0) is looked at whole. The machine finds the mapped
- * pages of a range (pmap_next). */
+ * the last. Pages lie below the break (text, data, heap), in the
+ * memory mappings (mmap.c, from mmap_lo up) or in the stack; the hole
+ * between the break and the lowest of those is not looked at. A
+ * process without those set up yet (stack_lo 0) is looked at whole.
+ * The machine finds the mapped pages of a range (pmap_next). */
 long uvm_next(struct proc *p, long pg)
 {
     long pt = p->tg->pt, top = USTACK_TOP / PAGE;
-    long lo = (p->tg->brk + PAGE - 1) / PAGE, hi = p->tg->stack_lo / PAGE;   /* the hole */
+    long lo = (p->tg->brk + PAGE - 1) / PAGE;                      /* the hole */
+    long hi = (p->tg->mmap_lo ? p->tg->mmap_lo : p->tg->stack_lo) / PAGE;
     pg++;
     if (lo < hi && pg < lo) {
         pg = pmap_next(pt, pg, lo);
@@ -181,11 +185,14 @@ void uvm_free(struct proc *p)
     p->tg->pt = 0;
 }
 
-/* duplicate an address space: read-only (text) pages are shared */
+/* duplicate an address space: read-only (text) pages are shared. The
+ * pages of memory mappings are mm_fork's: the child maps them again
+ * from its own mappings when it touches them. */
 int uvm_copy(struct proc *dst, struct proc *src)
 {
     for (long pg = uvm_next(src, -1); pg >= 0; pg = uvm_next(src, pg)) {
         int prot;
+        if (src->tg->nvma && mm_in(src->tg, pg * PAGE)) continue;
         long sf = pmap_lookup(src->tg->pt, pg, &prot);
         if (prot == PROT_R) {
             frame_ref(sf);
@@ -218,8 +225,8 @@ long va2pa(struct proc *p, long va, int write)
     if (va < 0 || va >= USTACK_TOP) return -1;
     int prot;
     long f = pmap_lookup(p->tg->pt, va / PAGE, &prot);
-    if (!f) {
-        if (grow_stack(p, va) < 0) return -1;
+    if (!f) {                          /* a mapping's page not touched yet, or the stack's */
+        if (mm_fault(p, va, write) < 0 && grow_stack(p, va) < 0) return -1;
         f = pmap_lookup(p->tg->pt, va / PAGE, &prot);
     }
     if (prot != PROT_RW && write) return -1;

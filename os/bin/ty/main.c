@@ -103,6 +103,7 @@ int main(int argc, char **argv)
     cc[0] = "cc"; cc[1] = "-o"; cc[2] = mode == 'c' ? out : exe; cc[3] = cfile;
     if (uses_tls || uses_crypto) cc[nc++] = "/usr/lib/libtls.a";     /* ssl, https, hashlib: ports/tls */
     if (uses_sqlite) cc[nc++] = "/usr/lib/libsqlite3.a";              /* sqlite3: ports/sqlite */
+    if (uses_zlib) cc[nc++] = "/usr/lib/libz.a";                      /* zlib: ports/gzip */
     cc[nc] = 0;
     int r = run(cc[0], cc);
     unlink(cfile);

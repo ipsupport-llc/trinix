@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <tnn.h>
 #include <tryton.h>
@@ -103,11 +104,11 @@ static struct tnn_layer *layer(TyModel *m, long i)
 
 TyModel *ty_nload(char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f) ty_raise(ty_oserror(errno, path));
-    char w[3];
-    long magic = fread(w, 1, 3, f) == 3 ? w[0] + w[1] * 19683L + w[2] * 19683L * 19683L : 0;
-    fclose(f);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) ty_raise(ty_oserror(errno, path));
+    long magic = 0;                    /* the file's first word, in this machine's form (<tnn.h>) */
+    if (tlm_rdw(fd, &magic, 1) < 0) magic = 0;
+    close(fd);
     TyModel *m = malloc(sizeof(struct tnn_model));   /* never collected (nor scanned) */
     if (!m) ty_fatal("MemoryError", "out of memory");
     if (magic == TLM_MAGIC) {

@@ -176,7 +176,9 @@ static int simple(struct node *n, int forked)
     }
     struct func *fn = find_func(f.v[0]);
     int special = is_special_builtin(f.v[0]);
-    if (special || fn || is_builtin(f.v[0])) {
+    /* kill is the shell's only with a %job; else /bin/kill runs, as before job control */
+    int builtin = is_builtin(f.v[0]) && (strcmp(f.v[0], "kill") || kill_has_job(f.n, f.v));
+    if (special || fn || builtin) {
         struct redir_scope rs;
         struct var_save *vs = 0;
         int st = 1, keep = 0;
@@ -195,17 +197,19 @@ static int simple(struct node *n, int forked)
         return st;
     }
     fflush(stdout);
+    struct job *j = 0;
+    if (!forked && jobctl && !in_child && !(j = job_new(0, f.v, f.n))) { fields_free(&f); return 1; }
     int pid = forked ? 0 : fork();
-    if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); fields_free(&f); return 1; }
+    if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); if (j) job_free(j); fields_free(&f); return 1; }
     if (pid == 0) {
-        if (!forked && interactive && !in_child) { setpgid(0, 0); signal(SIGINT, SIG_DFL); }
+        if (j) job_child(j, 1);
         if (redir_child(n->redir) < 0 || apply_assignments(n->words, first, 1, 0))
             child_exit(1);
         exec_external(f.v);
     }
-    if (interactive && !in_child) { setpgid(pid, pid); tcsetpgrp(0, pid); }
-    int st = wait_pid(pid);
-    if (interactive && !in_child) tcsetpgrp(0, 0);
+    int st;
+    if (j) { job_parent(j, pid); st = job_wait(j); }
+    else st = wait_pid(pid);
     fields_free(&f);
     return st;
 }
@@ -225,7 +229,9 @@ static void flatten(struct node *n, struct node **v, int *k)
 
 static int pipeline(struct node *n)
 {
-    int count = stages(n), k = 0, fdin = -1, pgid = 0, started = 0, st = 0;
+    int count = stages(n), k = 0, fdin = -1, started = 0, st = 0;
+    struct job *j = 0;
+    if (jobctl && !in_child && !(j = job_new(n, 0, 0))) return 1;
     struct node **cmds = xmalloc(count * sizeof *cmds);
     int *pids = xmalloc(count * sizeof *pids);
     flatten(n, cmds, &k);
@@ -244,7 +250,7 @@ static int pipeline(struct node *n)
             break;
         }
         if (!pid) {
-            if (interactive && !in_child) { setpgid(0, pgid ? pgid : getpid()); signal(SIGINT, SIG_DFL); }
+            if (j) job_child(j, 1);
             in_child = 1;
             if (more) close(pfd[0]);
             if (fdin >= 0 && fdin != 0) { dup2(fdin, 0); close(fdin); }
@@ -252,19 +258,18 @@ static int pipeline(struct node *n)
             if (cmds[i]->kind == N_SIMPLE) child_exit(simple(cmds[i], 1));
             child_exit(exec_node(cmds[i]));
         }
-        if (!pgid) pgid = pid;
-        if (interactive && !in_child) setpgid(pid, pgid);
+        if (j) job_parent(j, pid);
         pids[started++] = pid;
         if (fdin >= 0) close(fdin);
         fdin = more ? pfd[0] : -1;
         if (more) close(pfd[1]);
     }
     if (fdin >= 0) close(fdin);
-    if (started != k) {
+    if (started != k)
         for (int i = 0; i < started; i++) kill(pids[i], SIGTERM);
-    } else if (interactive && !in_child) tcsetpgrp(0, pgid);
-    for (int i = 0; i < started; i++) st = wait_pid(pids[i]);
-    if (interactive && !in_child && started == k) tcsetpgrp(0, 0);
+    if (j && started) st = job_wait(j);
+    else if (j) job_free(j);
+    else for (int i = 0; i < started; i++) st = wait_pid(pids[i]);
     free(pids);
     free(cmds);
     return started == k ? st : 1;
@@ -340,10 +345,18 @@ static int compound(struct node *n)
         return exec_node(n->a);
     case N_SUB: {
         fflush(stdout);
+        struct job *j = 0;
+        if (jobctl && !in_child && !(j = job_new(n, 0, 0))) return 1;
         int pid = fork();
-        if (pid == 0) { in_child = 1; child_exit(exec_node(n->a)); }
-        if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); return 1; }
-        return wait_pid(pid);
+        if (pid == 0) {
+            if (j) job_child(j, 1);
+            in_child = 1;
+            child_exit(exec_node(n->a));
+        }
+        if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); if (j) job_free(j); return 1; }
+        if (!j) return wait_pid(pid);
+        job_parent(j, pid);
+        return job_wait(j);
     }
     }
     return 0;
@@ -374,20 +387,27 @@ int exec_node(struct node *n)
     case N_SEQ: exec_node(n->a); st = exec_node(n->b); break;
     case N_BG: {
         fflush(stdout);
+        struct job *j = 0;
+        if (jobctl && !in_child && !(j = job_new(n->a, 0, 0))) { st = 1; check_e = 1; break; }
         int pid = fork();
         if (pid == 0) {
+            int fd = -1;
+            if (j) job_child(j, 0);        /* job control: the terminal stays its input (SIGTTIN) */
+            else {
+                if (interactive) setpgid(0, 0);
+                fd = open("/dev/null", O_RDONLY);
+            }
             in_child = 1;
-            if (interactive) setpgid(0, 0);
-            int fd = open("/dev/null", O_RDONLY);
             if (fd >= 0 && fd != 0) { dup2(fd, 0); close(fd); }
             /* a simple command runs in this child itself, so $! is its pid
              * (a service's pid file names the program, not a shell) */
             if (n->a->kind == N_SIMPLE) child_exit(simple(n->a, 1));
             child_exit(exec_node(n->a));
         }
-        if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); st = 1; check_e = 1; break; }
+        if (pid < 0) { sh_error("fork: %s", strerror(errno), 0); if (j) job_free(j); st = 1; check_e = 1; break; }
         last_bg = pid;
-        if (interactive) fprintf(stderr, "[%d]\n", pid);
+        if (j) { job_parent(j, pid); job_background(j); }
+        else if (interactive) fprintf(stderr, "[%d]\n", pid);
         st = 0;
         break;
     }

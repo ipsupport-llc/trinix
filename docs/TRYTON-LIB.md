@@ -1,10 +1,10 @@
-# Tryton's library: files, os, subprocess, hashlib, json, sqlite3
+# Tryton's library: files, os, subprocess, hashlib, json, sqlite3, zlib
 
 Part of the Tryton contract (docs/TRYTON.md), split out by topic: the
 modules a program like pkg (docs/PKG.md) needs. As everywhere in
 Tryton, a program prints what CPython prints; what cannot be held to
 that is a compile-time error or stops the program. The tests are
-tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty and sqlites.ty (run by tests/ty/run.sh against the
+tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty, sqlites.ty and zlib.ty (run by tests/ty/run.sh against the
 host's python3).
 
 ## Files: open()
@@ -348,3 +348,26 @@ SQLite; ty links it when a program imports sqlite3.
 - Not in v1: named parameters (`:name` with a dict), `Row` and
   `row_factory`, `description`, `isolation_level` and `autocommit`,
   `create_function`, `iterdump`, `backup`, `sqlite3.Warning`.
+
+## zlib
+
+`zlib.compress(data, level)` and `zlib.decompress(data)`: the zlib
+stream (RFC 1950) of bytes, and back. `zlib.decompressobj()` is the
+streaming inflater for data in pieces and for a stream that ends inside
+a longer buffer (a packfile's entries, one after another):
+`d.decompress(data)` gives the output this input produces, `d.eof` is
+true when the stream's end was reached, `d.unused_data` what followed
+it in the input. After eof, `decompress(data)` returns `b''` and appends
+its input to `unused_data`. Errors are catchable `zlib.error` with zlib's
+messages (`Error -3 while decompressing data: ...`); a level outside
+-1..9 raises `zlib.error` ("Bad compression level"). A program importing
+zlib cannot define an exception class named `error`: v1's exception
+class names are global, as with sqlite3's classes.
+
+The output is CPython's zlib's for the same input and level, the same
+zlib 1.3.1 the gzip port builds (ports/gzip). It is in /usr/lib/libz.a,
+which ty links into a program that imports zlib. A decompress object
+has no name for annotations in v1 (like hashlib's). Not in v1:
+compressobj(), crc32(), adler32(), compress(data, level, wbits) beyond
+the zlib format (no raw deflate or gzip headers), decompress(data,
+wbits, bufsize).

@@ -7,13 +7,16 @@
 #include "ty.h"
 
 Type t_hash = { TY_HASH, 0 };
+Type t_zobj = { TY_ZOBJ, 0 };
 int uses_crypto;
+int uses_zlib;
 Type *call_want;
 
 char *hashlib_names[] = { "sha256", "sha512", "sha1", 0 };
 char *json_names[] = { "loads", "dumps", "load", "dump", "JSONDecodeError", 0 };
 char *tryton_names[] = { "tsum", "tdot", "tmul", "tmin", "tmax", "tshl", "b27encode", "b27decode", "tbytes_read",
     "tbytes_write", "ed25519_verify", 0 };
+char *zlib_names[] = { "compress", "decompress", "decompressobj", "error", 0 };
 
 static int args(Node *n, Op *ops, int lo, int hi, char *f)
 {
@@ -63,6 +66,50 @@ Type *hash_attr(Node *n, Op *ops, Buf *o)
     if (!strcmp(n->s, "digest_size")) { callf(o, "ty_hsize(%0)", ops, 1); return T_INT; }
     if (!strcmp(n->s, "block_size")) { callf(o, "ty_hblock(%0)", ops, 1); return T_INT; }
     err(n->line, "a hash has name, digest_size and block_size in Tryton v1, not '%s'", n->s);
+    return 0;
+}
+
+/* zlib.compress(data, level), zlib.decompress(data), zlib.decompressobj():
+ * the gzip port's zlib (ports/gzip/tyzlib.c, in libz.a) */
+Type *z_call(char *f, Node *n, Buf *o)
+{
+    Op ops[2];
+    if (!strcmp(f, "compress")) {
+        int na = args(n, ops, 1, 2, f);
+        need(n, ops[0].t, T_BYTES, f);
+        if (na == 2) need(n, ops[1].t, T_INT, f);
+        callf(o, na == 2 ? "ty_zcomp(%0, %1)" : "ty_zcomp(%0, -1)", ops, na);
+        return T_BYTES;
+    }
+    if (!strcmp(f, "decompress")) {
+        args(n, ops, 1, 1, f);
+        need(n, ops[0].t, T_BYTES, f);
+        callf(o, "ty_zdecomp(%0)", ops, 1);
+        return T_BYTES;
+    }
+    args(n, ops, 0, 0, f);
+    bput(o, "ty_znew()");
+    return T_ZOBJ;
+}
+
+Type *z_method(Node *n, Op *ops, Buf *o)
+{
+    char *m = n->a->s;
+    if (!strcmp(m, "decompress")) {
+        args(n, ops + 1, 1, 1, m);
+        need(n, ops[1].t, T_BYTES, m);
+        callf(o, "ty_zdo(%0, %1)", ops, 2);
+        return T_BYTES;
+    }
+    err(n->line, "a zlib decompressor has decompress() in Tryton v1, not %s()", m);
+    return 0;
+}
+
+Type *z_attr(Node *n, Op *ops, Buf *o)
+{
+    if (!strcmp(n->s, "unused_data")) { callf(o, "ty_zunused(%0)", ops, 1); return T_BYTES; }
+    if (!strcmp(n->s, "eof")) { callf(o, "ty_zeof(%0)", ops, 1); return T_BOOL; }
+    err(n->line, "a zlib decompressor has unused_data and eof in Tryton v1, not '%s'", n->s);
     return 0;
 }
 

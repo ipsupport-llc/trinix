@@ -1,0 +1,66 @@
+import os
+import subprocess
+import sys
+
+
+def git(args: list[str]) -> int:
+    r = subprocess.run(["git"] + args, capture_output=True, text=True)
+    return r.returncode
+
+
+def put(path: str, text: str) -> None:
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def get(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def check(label: str, ok: bool) -> None:
+    print(("ok" if ok else "FAIL") + " review: " + label)
+
+
+os.mkdir("/checks")
+os.chdir("/checks")
+check("init", git(["init"]) == 0)
+git(["config", "user.name", "Test"])
+git(["config", "user.email", "t@host"])
+put("f", "one\n")
+git(["add", "f"])
+git(["commit", "-m", "first"])
+git(["branch", "side"])
+os.mkdir("dir")
+put("dir/sub", "nested\n")
+os.chmod("dir/sub", 0o755)
+os.symlink("sub", "dir/link")
+put("new", "tracked\n")
+git(["add", "-A"])
+git(["commit", "-m", "second"])
+check("nested checkout", git(["checkout", "side"]) == 0)
+put("new", "precious\n")
+check("untracked checkout", git(["checkout", "main"]) != 0 and get("new") == "precious\n")
+os.remove("new")
+put("f", "staged\n")
+git(["add", "f"])
+index = get(".git/HEAD")
+check("staged checkout", git(["checkout", "main"]) != 0 and get(".git/HEAD") == index)
+check("checkout -b staged", git(["checkout", "-b", "kept"]) == 0)
+r = subprocess.run(["git", "status"], capture_output=True, text=True)
+check("staging kept", "M  f" in r.stdout)
+check("rm unknown", git(["rm", "--unknown", "f"]) != 0 and os.path.exists("f"))
+check("rm modified", git(["rm", "f"]) != 0 and os.path.exists("f"))
+check("rm cached", git(["rm", "-f", "--cached", "f"]) == 0 and os.path.exists("f"))
+for path in ["./f", "../f", ".git/config"]:
+    check("path " + path, git(["add", path]) != 0)
+for args in [["push", "--delete", "B"], ["clone", "-b", "B", sys.argv[1]],
+             ["commit", "--amend", "-m", "x"], ["log", "BRANCH"], ["status", "-s"]]:
+    check("options " + args[0], git(args) != 0)
+os.mkdir("/outside")
+put("/outside/f", "precious\n")
+for case in ["badref", "badsha", "badname", "badpack", "badsize", "selfdelta", "symlink"]:
+    check("hostile " + case, git(["clone", sys.argv[1] + "/" + case, "/" + case]) != 0)
+check("no escaped file", not os.path.exists("/escaped"))
+check("symlink target intact", get("/outside/f") == "precious\n")
+print("REVIEW-DONE")
