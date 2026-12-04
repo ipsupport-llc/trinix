@@ -16,7 +16,9 @@ with no privileges). Each hart is a host thread.
 
 - `src/main.c` picks the machine; `src/trivm/` is the ternary machine
   (cpu.c, dev.c, fpu.c, mon.c the status line), `src/rv64/` the RISC-V
-  one, `src/slirp/` the network gateway both use.
+  one, `src/slirp/` the network gateway both use, `src/disk.c` the
+  disk image both open, flush (the disk's command 0, power-off, reboot,
+  exit) and close.
 - `src/host.h` is everything the emulator asks of the host OS (console,
   waiting, sockets, time, entropy): `src/host/posix.c` for macOS and
   Linux, `src/host/win32.c` for Windows, with `win32.manifest` (UTF-8 as
@@ -45,7 +47,10 @@ From the top of the repository:
 `out/trivm` alone lists the options: harts (`-c`), a disk (`-d`), the
 network card (`-n`), port forwards (`-N host:guest`), tracing and
 profiling. Ctrl-] leaves the emulator; `kill -USR1` prints where every
-hart is. trinix.sh at the top builds the OS and boots it.
+hart is and, with `-n`, writes the network gateway's state to
+`$TMPDIR/trivm-PID-net.txt` (each TCP connection: what the host sent
+that the guest has not acknowledged, the guest's window, the
+retransmission count), for a download that stalls. trinix.sh at the top builds the OS and boots it.
 
 From a release archive (trivm, firmware/, the launcher and VERSION side
 by side): `./trinix init` once, which fetches that release's disk from

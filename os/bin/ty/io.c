@@ -175,6 +175,7 @@ Type *io_method(Node *n, Op *ops, Buf *o)
     if (k == TY_PROC) return proc_method(n, ops, o);
     if (k == TY_HASH) return hash_method(n, ops, o);
     if (k == TY_QCON || k == TY_QCUR) return sql_method(n, ops, o);
+    if (k == TY_ZOBJ) return z_method(n, ops, o);
     err(n->line, "%s has no methods in Tryton v1", tname(ops[0].t));
     return 0;
 }

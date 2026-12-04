@@ -230,7 +230,11 @@ cannot hold NUL). Methods: `decode`, `hex`, `find`, `index`, `count`,
 tryte, and UTF-8 (or `"ascii"`). Decoding checks the bytes as CPython
 does and raises UnicodeDecodeError with its message. A decoded
 character above 9841 (or NUL) cannot be held by a str: that stops the
-program (ValueError) where Python would succeed. `print(b)`, `str(b)`
+program (ValueError) where Python would succeed. On riscv64, a byte
+machine, a str is UTF-8 text, as its literals, files and input are
+there: decoding checks the bytes as above and keeps them, encoding
+copies them, and `len` and indexing count bytes (CPython counts code
+points). `print(b)`, `str(b)`
 and f-strings show `b'...'` as Python does.
 
 ### Tuples

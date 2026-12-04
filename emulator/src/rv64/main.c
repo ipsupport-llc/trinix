@@ -5,6 +5,7 @@
  * firmware parks all but hart 0. One host thread per hart.
  * docs/ISA-RV64.md is the contract. */
 #include "rv64.h"
+#include "../disk.h"
 #include "../slirp/nic.h"
 #include <stdlib.h>
 #include <time.h>
@@ -83,6 +84,7 @@ static Machine *cur_m;
 
 static void dump_harts(void)
 {
+    nic_dump_request();                 /* the gateway writes its state too (nic.c) */
     Machine *m = cur_m;
     if (!m) return;
     for (int h = 0; h < m->nharts; h++) {
@@ -134,6 +136,13 @@ int rv64_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-d") && i + 1 < argc) disk = argv[++i];
         else if (!strcmp(argv[i], "-B") && i + 1 < argc) boot_args = argv[++i];
         else if (!strcmp(argv[i], "-n")) net = 1;
+        else if (!strcmp(argv[i], "--tap") && i + 1 < argc) {
+            if (!nic_tap_arg(argv[++i])) {
+                fprintf(stderr, "trivm: --tap is for Linux hosts\n");
+                return 64;
+            }
+            net = 1;
+        }
         else if (!strcmp(argv[i], "-N") && i + 1 < argc) {
             if (!nic_forward_arg(argv[++i])) {
                 fprintf(stderr, "trivm: bad -N %s (hostport:guestport)\n", argv[i]);
@@ -179,7 +188,7 @@ int rv64_main(int argc, char **argv)
         }
         RV *rv = m->hart[0];
         if (disk) {
-            m->disk = fopen(disk, "r+b");
+            m->disk = disk_open(disk);
             if (!m->disk) { fprintf(stderr, "trivm: cannot open disk %s\n", disk); return 66; }
             fseeko(m->disk, 0, SEEK_END);
             m->disk_sects = (uint64_t)ftello(m->disk) / DISK_SECT;
@@ -230,7 +239,7 @@ int rv64_main(int argc, char **argv)
         rc = m->exitcode;
         int reboot = m->reboot;
         nic_close(m->net);
-        if (m->disk) fclose(m->disk);
+        disk_close(m->disk);                           /* flushed: the guest halted or reboots */
         for (int h = 0; h < nharts; h++) {
             host_pair_close(m->hart[h]->wake);
             free(m->hart[h]);

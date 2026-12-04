@@ -139,7 +139,13 @@ long ping(long dst, long seq, long badip)
     p16(m + 2, fold(csum(0, m, len)));
     if (badip) tx[24] = (tx[24] + 1) % 256;
     send(14 + 20 + len);
-    while ((n = recv(500)) != 0) {
+    /* a reply that should come gets 3 s: the host's ICMP socket answers
+     * late on a loaded machine (a release run with every suite at once),
+     * and one that came after the wait would also take a place in the
+     * NIC's queue from the next check; a prompt reply returns at once.
+     * One that should not come (a bad checksum) is waited for 500 ms:
+     * the host side's forward check runs against a clock meanwhile */
+    while ((n = recv(badip ? 500 : 3000)) != 0) {
         long pl = ipok(n, 1);
         unsigned char *r = rx + 34;
         if (!pl || g32(rx + 26) != dst || r[0] != 0) continue;

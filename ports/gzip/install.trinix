@@ -1,3 +1,5 @@
-# sourced by os/install.sh: gunzip and zcat are gzip under other names
+# sourced by os/install.sh: gunzip and zcat are gzip under other names;
+# the library that ty links for Tryton's zlib module
 put $O/ports/gzip/gzip.$X /bin/gunzip
 put $O/ports/gzip/gzip.$X /bin/zcat
+put $O/ports/gzip/libz.a /usr/lib/libz.a

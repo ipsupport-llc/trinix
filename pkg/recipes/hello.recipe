@@ -8,3 +8,5 @@ machines = trivm riscv64
 depends =
 file = bin/hello {build}/pkg/hello/hello.{x}
 link = bin/hello
+file = share/licenses/hello LICENSE
+link = share/licenses/hello
