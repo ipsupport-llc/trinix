@@ -3,9 +3,13 @@
 Third-party C programs, compiled by trc unchanged wherever possible.
 Each port keeps its upstream license. `Makefile.trinix` sets
 `NAME_PROGS` (each built from `PROG.c`) and `NAME_LIBSRC` (shared
-sources, linked from the archive `libport.a`). The results are
+sources, linked from the archive `libport.a`) and, when upstream ships
+troff manual pages, `NAME_MAN` (the pages, converted to trinix's form
+at build time by man/troff2md.py, with trinix's part of each in
+PAGE.trinix.md beside it: CONTRIBUTING.md "Layout rules"). The results are
 installed in /bin, except the ports that are packages (pkg/recipes:
-kilo, screen, lua; docs/PKG.md), which pkg installs into /pkg. sbase provides the standard Unix userland; trinix's
+kilo, screen, lua, awk, patch; docs/PKG.md), which pkg installs
+into /pkg. sbase provides the standard Unix userland; trinix's
 own programs remain only where they are system-specific (sh, ps, top,
 su, passwd, adduser, id, cc, uptime, shutdown, login, init).
 
@@ -22,4 +26,6 @@ su, passwd, adduser, id, cc, uptime, shutdown, login, init).
 | crypto | https://matt.ucc.asn.au/dropbear (libtomcrypt, libtommath) | dropbear 2026.94: libtomcrypt 1.18.2, libtommath 1.2.0 | libtomcrypt public domain or WTFPL, libtommath Unlicense, dropbear files MIT-style (see ports/crypto/TRINIX.md) |
 | screen | https://ftp.gnu.org/gnu/screen  | 4.9.1 | GPL-3.0-or-later (see ports/screen/TRINIX.md) |
 | lua | https://www.lua.org | 5.4.7 | MIT (see ports/lua/TRINIX.md; a package) |
+| awk | https://github.com/onetrueawk/awk | 20261106 (72e9b56) | MIT-style, Lucent (see ports/awk/TRINIX.md; a package) |
+| patch | https://github.com/openbsd/src (usr.bin/patch) | 206955f (2026-12-01) | BSD 1- and 3-clause, ISC (see ports/patch/TRINIX.md; a package) |
 | tls | trinix's own TLS 1.3 client on the crypto port; CA bundle from https://curl.se/ca/cacert.pem (Mozilla's roots) | bundle of 2026-11-05 | own code; the bundle MPL-2.0 (see ports/tls/TRINIX.md) |

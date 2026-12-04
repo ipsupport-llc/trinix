@@ -11,6 +11,10 @@ void exit(int code);
 void abort(void);
 int atoi(char *s);
 long atol(char *s);
+/* strtol, strtoll: a value out of range sets errno to ERANGE and gives
+ * the nearest limit (LONG_MIN/LONG_MAX, LLONG_MIN/LLONG_MAX); with no
+ * digits *end is s. strtoul and strtoull keep the digits modulo their
+ * size and never set ERANGE */
 long strtol(char *s, char **end, int base);
 double strtod(char *s, char **end);
 float strtof(char *s, char **end);

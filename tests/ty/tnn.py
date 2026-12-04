@@ -288,6 +288,32 @@ def set_logit(m: Model, i: int, v: int) -> None:
     m.logits[i] = v
 
 
+def cdf(m: Model, tok: int) -> list[int]:
+    """[cum, freq, total] of tok under the last head(): the integer
+    softmax of the logits for arithmetic coding (tlz)."""
+    _range(tok, _lm(m, "cdf").vocab, "token out of range")
+    return m.cdf(tok)
+
+
+def findcdf(m: Model, cum: int) -> list[int]:
+    """[tok, cum, freq, total]: the token whose interval holds cum
+    (0 to totalfreq(m) - 1) under the last head()."""
+    _lm(m, "findcdf")
+    if not 0 <= cum < m.totalfreq():
+        raise IndexError("cumulative frequency out of range")
+    return m.findcdf(cum)
+
+
+def totalfreq(m: Model) -> int:
+    """The total of the frequencies cdf() gives under the last head()."""
+    return _lm(m, "totalfreq").totalfreq()
+
+
+def modelid(m: Model) -> int:
+    """A fingerprint of the loaded model, the same on both sides."""
+    return _lm(m, "modelid").modelid()
+
+
 def sample(m: Model, temp: int, r: int) -> int:
     """A token drawn from the last logits at temperature temp/1000 with
     the random number r >= 0; temp <= 0: the largest."""

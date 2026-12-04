@@ -1,9 +1,11 @@
 """convert.py OUTDIR - TriLM 99M (SpectraSuite, Apache 2.0) -> a TLM1 model for trinix.
 
 Downloads the Hugging Face checkpoint (a pinned revision) into OUTDIR/hf
-unless it is there, then writes OUTDIR/trilm99m.tlm (27-trit words, the
-host's BCT form: `tfs put` turns them into trytes) next to the license
-and a NOTICE. Needs numpy only.
+unless it is there, then writes OUTDIR/trilm99m.tlm (27-trit words in
+BCT form, 8 bytes a word: `tfs put` turns them into trytes for a trivm
+disk and stores the bytes as they are for a riscv64 one, and the
+loader reads either form, <tnn.h>) next to the license and a NOTICE.
+Needs numpy only.
 
 What is converted (nn/README.md):
 - the 112 linear layers are ternary in the checkpoint: {-1, 0, +1} times

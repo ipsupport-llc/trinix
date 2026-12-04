@@ -14,8 +14,33 @@
 #       when there is one, must give it the same SHA-256; and when
 #       minisign is installed and release.pub is beside this script,
 #       SHA256SUMS.minisig must be its good signature.
+#   trinix grow [--machine M] [--inodes N] [--blocks N]
+#       makes the disk bigger, its files kept: more inodes (by default as
+#       many as a new disk has, 19683 on trivm, 16384 on riscv64; older
+#       disks have 2187 or 4096) and, with --blocks, more blocks. With
+#       trinix shut down; the disk is grown in a copy that then takes its
+#       place, so an interrupted grow leaves it as it was.
 #   trinix where [--machine M]
 #       the emulator, the firmware and the disk this would use.
+#   trinix clean [-y] [--old-disks]
+#       what can go, and the room it takes: earlier releases the installer
+#       or `trinix update` put beside this one (PREFIX/VERSION, all but
+#       this one and PREFIX/current), half-unpacked ones (VERSION.new) and
+#       copies an interrupted grow left (disk.img.grow); with --old-disks
+#       also the disks set aside as disk.img.old (a file system an older
+#       trinix wrote: your files may be on them). It only lists; -y
+#       removes. This release and the disks in use are never touched.
+#   trinix update [--version V]
+#       the newest release of the emulator and this launcher
+#       ($TRINIX_MIRROR/dist/latest, https://mirror.trinixos.com; or V),
+#       when it is newer than this one (X.Y.Z-rc.N < X.Y.Z < X.Y.Z+1):
+#       fetched through $TRINIX_DOWNLOADS, checked as the installer
+#       checks it (SHA256SUMS, and their signature by release.pub when
+#       minisign is installed) and put beside this one, which stays, as
+#       the installer does (PREFIX/VERSION, then PREFIX/current points at
+#       it). A launcher the installer did not put there (an unpacked
+#       archive) only says what is new. The disks stay; inside trinix,
+#       `sysupdate` updates the base.
 #
 # The emulator (trivm) and the firmware (bios.trx for trivm, bios.elf
 # for riscv64; beside this script or in firmware/) come with the
@@ -25,7 +50,76 @@
 # ${XDG_DATA_HOME:-~/.local/share}/trinix elsewhere.
 set -e
 
-fail() { echo "trinix: $*" >&2; exit 1; }
+#--- shared: the same text in install.sh and trinix (tests/launcher checks) ---
+SITE=${TRINIX_DOWNLOADS:-https://trinixos.com/get}
+MIRROR=${TRINIX_MIRROR:-https://mirror.trinixos.com}
+
+say() { printf 'trinix: %s\n' "$*" >&2; }
+fail() { say "$*"; exit 1; }
+
+fetch_https() {   # fetch_https URL FILE
+    curl -fsSL --proto '=https' --tlsv1.2 -A trinix-install -o "$2" "$1" || fail "cannot fetch $1"
+}
+
+file_sha256() {
+    if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum > /dev/null; then shasum -a 256 "$1" | cut -d' ' -f1
+    else fail "no sha256sum or shasum here to check the download"; fi
+}
+
+host() {   # os and arch: the build for this machine
+    case $(uname -s) in
+    Darwin) os=macos ;;
+    Linux) os=linux ;;
+    *) fail "no trinix build for $(uname -s): on Windows, irm https://trinixos.com/install.ps1 | iex" ;;
+    esac
+    case $(uname -m) in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64|amd64) arch=x86_64 ;;
+    *) fail "no trinix build for $(uname -m) on $os" ;;
+    esac
+}
+
+pick_version() {   # pick_version TMP: $ver, the newest release when empty
+    if [ -z "$ver" ]; then
+        fetch_https "$MIRROR/dist/latest" "$1/latest"
+        ver=$(tr -d ' \r\n' < "$1/latest")
+    fi
+    echo "$ver" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' || fail "not a version: $ver"
+}
+
+get_release() {   # get_release TMP: release $ver for $os-$arch into TMP/$name.tar.gz, checked
+    name=trinix-$ver-$os-$arch
+    fetch_https "$MIRROR/dist/$ver/SHA256SUMS" "$1/SHA256SUMS"
+    if ! command -v minisign > /dev/null; then
+        say "the release's signature NOT checked (no minisign here): the archive is checked against SHA256SUMS from the same server"
+    elif ! echo "$RELEASE_PUB" | grep -Eqx 'RW[A-Za-z0-9+/=]{54}'; then
+        say "the release's signature NOT checked (no release key here): the archive is checked against SHA256SUMS from the same server"
+    else
+        fetch_https "$MIRROR/dist/$ver/SHA256SUMS.minisig" "$1/SHA256SUMS.minisig"
+        minisign -Vqm "$1/SHA256SUMS" -P "$RELEASE_PUB" > /dev/null ||
+            fail "SHA256SUMS is not signed by the release key: not installing"
+        say "SHA256SUMS signed by the release key"
+    fi
+    want=$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$1/SHA256SUMS")
+    [ -n "$want" ] || fail "$name.tar.gz is not in the release's SHA256SUMS"
+    fetch_https "$SITE/$ver/$name.tar.gz" "$1/$name.tar.gz"
+    [ "$(file_sha256 "$1/$name.tar.gz")" = "$want" ] || fail "$name.tar.gz does not match SHA256SUMS: not installing"
+    say "SHA-256 checked against SHA256SUMS"
+}
+
+put_release() {   # put_release TMP PREFIX: unpack it into PREFIX/$ver, point PREFIX/current at it
+    mkdir -p "$2"
+    rm -rf "$2/$ver.new"
+    mkdir "$2/$ver.new"
+    tar -xzf "$1/$name.tar.gz" -C "$2/$ver.new"
+    [ -x "$2/$ver.new/$name/trinix" ] || fail "the archive has no launcher"
+    rm -rf "$2/$ver"
+    mv "$2/$ver.new/$name" "$2/$ver"
+    rmdir "$2/$ver.new"
+    ln -sfn "$ver" "$2/current"
+}
+#--- end of the shared part ---
 
 # the directory this script is in, through symlinks (Homebrew links it)
 self=$0
@@ -41,8 +135,8 @@ if [ -z "$TRINIX_HOME" ]; then
 fi
 
 cmd=run
-case $1 in run|init|where|help) cmd=$1; shift ;; esac
-machine=trivm cpus=4 net=1 disk= from= force= fwd=
+case $1 in run|init|where|update|grow|clean|help) cmd=$1; shift ;; esac
+machine=trivm cpus=4 net=1 disk= from= force= fwd= version= inodes= blocks= yes= olddisks=
 while [ $# -gt 0 ]; do
     case $1 in
     --machine|-m) [ $# -ge 2 ] || fail "$1 needs a value"; machine=$2; shift ;;
@@ -56,6 +150,11 @@ while [ $# -gt 0 ]; do
     --disk) [ $# -ge 2 ] || fail "$1 needs a value"; disk=$2; shift ;;
     --from) [ $# -ge 2 ] || fail "$1 needs a value"; from=$2; shift ;;
     --force) force=1 ;;
+    --version) [ $# -ge 2 ] || fail "$1 needs a value"; version=$2; shift ;;
+    --inodes) [ $# -ge 2 ] || fail "$1 needs a value"; inodes=$2; shift ;;
+    --blocks) [ $# -ge 2 ] || fail "$1 needs a value"; blocks=$2; shift ;;
+    -y|--yes) yes=1 ;;
+    --old-disks) olddisks=1 ;;
     -h|--help) cmd=help ;;
     *) fail "what is $1? (trinix help)" ;;
     esac
@@ -76,11 +175,6 @@ firmware() {
         [ -f "$d/$n" ] && { echo "$d/$n"; return; }
     done
     fail "no firmware $n beside $self or in its firmware folder"
-}
-
-sha256() {
-    if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1
-    else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
 fetch() {   # fetch URL FILE: 0, or 1 when the server has no such file
@@ -116,7 +210,7 @@ do_init() {
         done
         if [ -z "$from" ] && [ -f "$HERE/VERSION" ]; then    # this release's image on the mirror
             v=$(cat "$HERE/VERSION")
-            from="${TRINIX_DOWNLOADS:-https://trinixos.com/get}/$v/trinix-$v-$machine.img.gz"
+            from="$SITE/$v/trinix-$v-$machine.img.gz"
         fi
         [ -n "$from" ] || fail "no image to start from: give --from FILE or URL (releases: https://trinixos.com)"
     fi
@@ -140,7 +234,7 @@ do_init() {
             fi
             want=$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f) } f == n { print tolower($1) }' "$tmp/SHA256SUMS")
             [ -n "$want" ] || fail "SHA256SUMS at $base does not name $name"
-            got=$(sha256 "$tmp/$name")
+            got=$(file_sha256 "$tmp/$name")
             [ "$got" = "$want" ] || fail "$name has SHA-256 $got, SHA256SUMS says $want"
             echo "trinix: SHA-256 checked against SHA256SUMS"
         elif [ -f "$HERE/release.pub" ]; then          # a release's launcher: never unchecked
@@ -156,6 +250,48 @@ do_init() {
     echo "trinix: $machine disk ready: $disk"
 }
 
+newer() {   # newer A B: release A comes after release B (X.Y.Z-rc.N < X.Y.Z < X.Y.Z+1)
+    awk -v a="$1" -v b="$2" 'function key(v, f) {
+        split(v, f, /[.-]/)
+        return sprintf("%09d%09d%09d%09d", f[1], f[2], f[3], f[4] == "rc" ? f[5] : 999999999)
+    } BEGIN { exit !(key(a) > key(b)) }'
+}
+
+do_update() {
+    [ -f "$HERE/VERSION" ] || fail "no VERSION beside $self: not a release's launcher (a source tree updates with git)"
+    cur=$(tr -d ' \r\n' < "$HERE/VERSION")
+    echo "$cur" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' || fail "$HERE/VERSION says $cur, not a version"
+    command -v curl > /dev/null || fail "this needs curl"
+    command -v tar > /dev/null || fail "this needs tar"
+    host
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/trinix-update.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT INT TERM
+    ver=$version
+    pick_version "$tmp"
+    base="your disks stay as they are ($TRINIX_HOME); inside trinix, sysupdate updates the base"
+    if ! newer "$ver" "$cur"; then
+        if [ -n "$version" ]; then say "$ver is not newer than this trinix, $cur: nothing to do"
+        else say "trinix $cur is the newest release"; fi
+        say "$base"
+        return
+    fi
+    # the installer's layout: PREFIX/VERSION/trinix, PREFIX/current -> VERSION
+    dir=$(cd "$HERE" && pwd -P)
+    prefix=$(dirname "$dir")
+    if [ "$(basename "$dir")" != "$cur" ] || [ ! -L "$prefix/current" ]; then
+        say "trinix $ver is out (this is $cur, in $dir, which the installer did not put there): nothing changed"
+        say "to update, run the installer (curl -fsSL https://trinixos.com/install.sh | sh), or unpack trinix-$ver-$os-$arch.tar.gz from https://trinixos.com/download/"
+        say "$base"
+        return
+    fi
+    say "updating trinix $cur to $ver for $os-$arch"
+    RELEASE_PUB=$(sed -n 2p "$HERE/release.pub" 2> /dev/null || true)
+    get_release "$tmp"
+    put_release "$tmp" "$prefix"
+    say "installed in $prefix/$ver, now $prefix/current; $cur stays in $prefix/$cur"
+    say "$base"
+}
+
 do_run() {
     max=8                              # what trinix runs on (HARTS_MAX), either machine
     case $cpus in ''|*[!0-9]*) fail "--cpus takes a number" ;; esac
@@ -163,6 +299,13 @@ do_run() {
     [ -f "$disk" ] || fail "no disk at $disk: trinix init --machine $machine --from FILE|URL first"
     emu=$(emulator)
     fw=$(firmware)
+    # a disk of a trinix before 0.1.0-rc.22 (names of up to 23) is not read
+    # by this one: kept aside, a new one is made from the release's image
+    if ! "$emu" tfs ls "$disk" / > /dev/null 2>&1; then
+        mv "$disk" "$disk.old" || fail "cannot move $disk aside"
+        say "$disk has the file system of an older trinix; it is $disk.old now"
+        do_init
+    fi
     set --
     [ $machine = riscv64 ] && set -- -m rv64 --no-host-calls
     set -- "$@" -c "$cpus"
@@ -171,9 +314,74 @@ do_run() {
     exec "$emu" "$@" $fwd -d "$disk" "$fw"
 }
 
+do_grow() {
+    [ -f "$disk" ] || fail "no disk at $disk: trinix init --machine $machine first"
+    case "${inodes:-0}${blocks:-0}" in *[!0-9]*) fail "--inodes and --blocks take numbers" ;; esac
+    if [ $machine = riscv64 ]; then n=${inodes:-16384}; else n=${inodes:-19683}; fi
+    # not under a running emulator, which has the disk open
+    if ps -A -o args= 2> /dev/null | grep -F -- "-d $disk" | grep -v grep > /dev/null; then
+        fail "trinix is running on $disk: shut it down first (shutdown inside)"
+    fi
+    emu=$(emulator)
+    say "growing $disk (a copy first)"
+    cp "$disk" "$disk.grow" || fail "no room for a copy of $disk beside it"
+    if "$emu" tfs grow "$disk.grow" "${blocks:-0}" "$n" && "$emu" tfs fsck "$disk.grow" > /dev/null; then
+        mv "$disk.grow" "$disk"
+        say "$disk: $("$emu" tfs fsck "$disk" | tail -1)"
+    else
+        rm -f "$disk.grow"
+        fail "the grow failed: $disk is as it was"
+    fi
+}
+
+do_clean() {
+    list=$(mktemp "${TMPDIR:-/tmp}/trinix-clean.XXXXXX")
+    trap 'rm -f "$list"' EXIT INT TERM
+    # earlier releases beside this one, in the installer's layout
+    dir=$(cd "$HERE" && pwd -P)
+    prefix=$(dirname "$dir")
+    if [ -f "$HERE/VERSION" ] && [ -L "$prefix/current" ]; then
+        cur=$(tr -d ' \r\n' < "$HERE/VERSION")
+        keep=$(readlink "$prefix/current")
+        for v in "$prefix"/*; do
+            n=${v##*/}
+            [ -d "$v" ] && [ ! -L "$v" ] || continue
+            [ "$n" = "$cur" ] || [ "$n" = "$keep" ] || [ "$v" = "$dir" ] && continue
+            echo "$n" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?(\.new)?' || continue
+            echo "$v" >> "$list"
+        done
+    fi
+    # leftovers beside the disks: an interrupted grow's copy; old disks on request
+    for d in "$TRINIX_HOME/trivm/disk.img" "$TRINIX_HOME/riscv64/disk.img" ${disk:+"$disk"}; do
+        for x in "$d.grow" ${olddisks:+"$d.old"}; do
+            [ -f "$x" ] && ! grep -qxF "$x" "$list" && echo "$x" >> "$list"
+        done
+    done
+    if [ ! -s "$list" ]; then say "nothing to clean"; return; fi
+    if ps -A -o args= 2> /dev/null | grep -F -- ".img.grow" | grep -v grep > /dev/null; then
+        fail "a grow is running: let it finish first"
+    fi
+    total=0
+    while IFS= read -r x; do
+        k=$(du -sk "$x" | cut -f1)
+        total=$((total + k))
+        printf '%8d MB  %s\n' $(((k + 1023) / 1024)) "$x"
+    done < "$list"
+    if [ -z "$yes" ]; then
+        say "$(((total + 1023) / 1024)) MB in all; trinix clean -y removes them"
+        [ -n "$olddisks" ] || say "disks set aside (disk.img.old) are not listed: --old-disks adds them"
+        return
+    fi
+    while IFS= read -r x; do rm -rf "$x"; done < "$list"
+    say "removed, $(((total + 1023) / 1024)) MB"
+}
+
 case $cmd in
 run) do_run ;;
+clean) do_clean ;;
 init) do_init ;;
+update) do_update ;;
+grow) do_grow ;;
 where)
     echo "emulator: $(emulator)"
     echo "firmware: $(firmware)"

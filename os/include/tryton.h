@@ -381,6 +381,16 @@ long ty_qlastrowid(TyQCur *k);
 TyList *ty_qfetchone(TyQCur *k, char *tc);
 TyList *ty_qfetch(TyQCur *k, long n, char *tc);  /* fetchall (n < 0), fetchmany(n) */
 
+/* zlib (ports/gzip/tyzlib.c, in /usr/lib/libz.a: ty links it when a
+ * program imports zlib) */
+typedef struct TyZobj TyZobj;
+TyBytes *ty_zcomp(TyBytes *data, long level);
+TyBytes *ty_zdecomp(TyBytes *data);
+TyZobj *ty_znew(void);
+TyBytes *ty_zdo(TyZobj *z, TyBytes *data);    /* .decompress(data) */
+TyBytes *ty_zunused(TyZobj *z);
+long ty_zeof(TyZobj *z);
+
 /* the tryton module: base 27 (tybytes.c) */
 char *ty_b27enc(TyBytes *b);
 TyBytes *ty_b27dec(char *s);
@@ -438,6 +448,10 @@ long ty_lhead(TyModel *m);
 long ty_llogit(TyModel *m, long i);
 long ty_lsetlogit(TyModel *m, long i, long v);
 long ty_lsample(TyModel *m, long temp, long r);
+TyList *ty_lcdf(TyModel *m, long tok);
+TyList *ty_lfindcdf(TyModel *m, long cum);
+long ty_ltotalfreq(TyModel *m);
+long ty_lmodelid(TyModel *m);
 long ty_lslots(TyModel *m, long n, long ctx);
 long ty_luseslot(TyModel *m, long i);
 long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */

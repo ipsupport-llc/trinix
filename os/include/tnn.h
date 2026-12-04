@@ -52,7 +52,13 @@ long tnn_forward(const struct tnn_model *m, const long *x, long *logits);
  * their own, tlm_slots); kc and vc point at the current one. */
 #define TLM_MAGIC 4782974L             /* 3^14 + 5, the first word of the file */
 
-struct tlm_mat { long m, e, rows, cols, words; long *w; };
+/* w is the packed weights (27 trits a word). On a byte machine the
+ * loader instead reads the BCT bytes straight to t8, one signed char
+ * a trit (rows * cols), and w stays 0: a plain multiply-add over t8
+ * is the same exact sum as the TDOT planes, without splitting every
+ * word into trits for every token (<tern.h> stays the definition,
+ * and the packed kernels the fallback). hq below is the head's. */
+struct tlm_mat { long m, e, rows, cols, words; long *w; signed char *t8; };
 struct tlm_layer { long g1e, g2e; long *g1, *g2; struct tlm_mat mat[7]; };   /* q k v o gate up down */
 
 struct tlm {
@@ -63,6 +69,7 @@ struct tlm {
     struct tlm_layer *layer;
     long gfe, *gf;                     /* the final norm */
     long *htf, *hw;                    /* head: row scales; hplanes x vocab x words */
+    signed char *hq;                   /* on a byte machine: the head unpacked, vocab x dim values */
     long *kc, *vc;                     /* KV cache of the current slot: nlayers x ctx x dim */
     long nslots, slot, ctx0, fit;      /* slots; the current one; the file's ctx; slots in kc0 */
     long *kc0, *vc0, *kx, *vx, *sutf;  /* the cache of load(); more slots; each slot's UTF-8 state */
@@ -70,8 +77,23 @@ struct tlm {
     long *q8, *pl, *acc, *t1, *t2, *t3, *sc;   /* scratch */
     /* the tokenizer (os/lib/tlmtok.c) */
     long *toff, *mg, *mh, mhsize, nadded, *added, byteid[256], cp, need;
-    char *tbytes, *ccls;
+    unsigned char *tbytes, *ccls;      /* token bytes (0..255); character classes (0..3) */
 };
+
+/* A TLM1 file is a stream of 27-trit words. In a trivm file a word
+ * is its 3 trytes, as tfs put stores the host file; in a byte
+ * machine's file a word is 8 bytes of BCT (2 bits a trit, little
+ * endian), the form nn/trilm/convert.py writes on the host and tfs
+ * stores unchanged on a binary TFS. The words, and so every logit,
+ * are the same either way; TLM_WBYTES is a word's size in the file
+ * on this machine, for lseek. */
+#ifdef __trivm__
+#define TLM_WBYTES 3
+#else
+#define TLM_WBYTES 8
+#endif
+int  tlm_rdw(int fd, long *p, long words);               /* words from fd in this machine's form; -1 short */
+long tlm_tryte(long w, int k);                           /* tryte k (0..2) of word w, its balanced 9-trit field */
 
 /* load a TLM1 file into m (m->lm set); 0, or -1 with a message */
 int  tlm_load(struct tnn_model *m, const char *path);
@@ -80,6 +102,14 @@ void tlm_attn(struct tlm *t, long l, long pos);          /* x += attention of la
 void tlm_mlp(struct tlm *t, long l);                     /* x += the SwiGLU MLP of layer l */
 long tlm_head(struct tlm *t);                            /* logits of x; their argmax */
 long tlm_sample(struct tlm *t, long temp, long rnd);     /* temp in 1/1000; <= 0: argmax */
+/* the CDF of the last logits for arithmetic coding (tlz): an integer
+ * softmax, freq[i] = 1 + exp(-(lmax - l[i])) * 3^14 / S with S the sum
+ * of the exps (tlm_sample's exp at temperature 1), so every token has
+ * freq >= 1 and vocab <= total <= vocab + 3^14 */
+void tlm_cdf(struct tlm *t, long tok, long *out);        /* out: cum, freq, total of tok */
+void tlm_findcdf(struct tlm *t, long cum, long *out);    /* out: tok, cum, freq, total holding cum */
+long tlm_totalfreq(struct tlm *t);                       /* the total tlm_cdf gives */
+long tlm_modelid(struct tlm *t);                         /* a fingerprint of the loaded model, 0..3^20-1 */
 /* the dense kernel: acc[r] = row r of w (rows x nw packed) . the vector
  * given as np interleaved trit planes (pl[c * np + j]: plane j, word c) */
 void tlm_dense(const long *w, long rows, long nw, const long *pl, int np, long *acc);
