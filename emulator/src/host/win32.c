@@ -179,8 +179,31 @@ static void *con_reader(void *arg)
     return NULL;
 }
 
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+static int out_cr;
+
+/* the console's own LF -> CR LF off (host.h): the guest's bare LF stays one */
+static void out_init(void)
+{
+    DWORD m;
+    if (out_cr || !out_saved || !GetConsoleMode(hout, &m)) return;
+    fflush(stdout);
+    if (SetConsoleMode(hout, m | DISABLE_NEWLINE_AUTO_RETURN)) out_cr = 1;
+}
+
+int host_out_cr(void) { return out_cr; }
+
+void host_out_cooked(void)
+{
+    fflush(stdout);
+    if (out_cr) SetConsoleMode(hout, out_mode0 | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
 void host_con_init(void)
 {
+    out_init();
     if (con_pair[0] >= 0 || !host_pair(con_pair)) return;
     u_long blocking = 0;             /* the thread's end may wait */
     ioctlsocket((SOCKET)con_pair[1], FIONBIO, &blocking);
@@ -399,4 +422,9 @@ int host_dns(uint32_t *ip)
 int host_rename(const char *from, const char *to)
 {
     return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+}
+
+int host_fsync(FILE *f)
+{
+    return fflush(f) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(f)));
 }

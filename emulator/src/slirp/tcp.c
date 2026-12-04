@@ -419,6 +419,23 @@ void tcp_timers(Slirp *s, double now)
     }
 }
 
+/* kill -USR1 (nic.c): a line a connection, for a transfer that stalls.
+ * slen: bytes from the host not yet acknowledged by the guest; wnd:
+ * the guest's window; una/nxt/max from iss; rto: ms until the timer */
+void tcp_dump(Slirp *s, FILE *f)
+{
+    double now = slirp_now();
+    int n = 0;
+    for (Tcp *c = s->tcp; c; c = c->next, n++)
+        fprintf(f, "tcp %u.%u.%u.%u:%u <- guest:%u state %d%s%s slen %d rlen %d wnd %u mss %d una %u nxt %u max %u "
+                "tries %d rto %.0f host_eof %d fin_sent %d fin_acked %d guest_fin %d shut_wr %d\n",
+                c->rip >> 24, c->rip >> 16 & 255, c->rip >> 8 & 255, c->rip & 255, c->rport, c->gport, c->state,
+                c->dead ? " dead" : "", c->abort ? " abort" : "", c->slen, c->rlen, c->wnd, c->mss,
+                c->snd_una - c->iss, c->snd_nxt - c->iss, c->snd_max - c->iss, c->tries,
+                c->rto ? c->rto - now : -1.0, c->host_eof, c->fin_sent, c->fin_acked, c->guest_fin, c->shut_wr);
+    fprintf(f, "%d tcp connections\n", n);
+}
+
 void tcp_free_all(Slirp *s)
 {
     while (s->tcp) { Tcp *c = s->tcp; s->tcp = c->next; tcp_close(c); }

@@ -1,7 +1,10 @@
 /* tybytes.c - Tryton's bytes (os/include/tryton.h, docs/TRYTON.md):
  * one byte (0..255) per element, with Python's methods and messages.
  * A str holds one code point per tryte; encode and decode convert it
- * from and to UTF-8. */
+ * from and to UTF-8. On a byte machine (CHAR_BIT 8: riscv64) a str is
+ * UTF-8 text itself, as its literals, files and input are there: UTF-8
+ * decoding checks the bytes and keeps them, encoding copies them. */
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,8 +242,12 @@ char *ty_bdecode(TyBytes *b, char *enc)
             v = v * 64 + d - 0x80;
         }
         if (!v) ty_fatal("ValueError", "decode(): NUL, which a Tryton str cannot hold");
+#if CHAR_BIT == 8
+        for (k = 0; k < len; k++) s[n++] = (char)b->v[i + k];
+#else
         if (v > 9841) ty_fatal("ValueError", "decode(): a character above 9841, which a tryte cannot hold");
         s[n++] = (char)v;
+#endif
         i += len;
     }
     s[n] = 0;
@@ -271,6 +278,8 @@ TyBytes *ty_sencode(char *s, char *enc)
             strcat(args, ty_str(i + 1, "i"));
             strcat(args, ", 'ordinal not in range(128)'");
             ty_raise(ty_exnew("UnicodeEncodeError", m, args));
+        } else if (CHAR_BIT == 8) {
+            v[o++] = (unsigned char)c;              /* the str is UTF-8 already */
         } else if (c < 0x800) {
             v[o++] = (unsigned char)(0xC0 + c / 64);
             v[o++] = (unsigned char)(0x80 + c % 64);

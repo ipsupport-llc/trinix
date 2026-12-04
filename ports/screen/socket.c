@@ -25,6 +25,9 @@
  *
  ****************************************************************
  */
+/* trinix: modified for trinix, 2026-11-28 and 2026-11-29: no sendmsg/recvmsg
+ * (the terminal is opened by its name), and SUN_LEN(&a) + 1 as the
+ * address length; marked with trinix: and __trinix__ (ports/screen/TRINIX.md). */
 
 #include "config.h"
 #include <stdbool.h>

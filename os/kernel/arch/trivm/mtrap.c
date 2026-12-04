@@ -49,31 +49,41 @@ void arch_thread_frame(struct proc *p, long pc, long sp)
     p->tf[TF_ST] = ESTAT_USER;
 }
 
-/* enter handler h for sig: the whole frame, then the signal number, go
- * on the user stack, and the handler returns into the process's
- * trampoline (libc's __sigtramp), which calls sigreturn. -1: the stack
- * cannot take it. */
-int arch_sig_push(struct proc *p, int sig, long h)
+/* a handler's frame on the user stack, from the new sp up: its three
+ * arguments (the signal, &siginfo, a context of 0), the trap frame, the
+ * mask to put back, the call to make again (rs: its number, 0 none),
+ * the siginfo. The handler returns to the trampoline with sp at the
+ * first argument */
+#define SIW ((long)((sizeof(struct ksiginfo) + WORD - 1) / WORD))
+int arch_sig_push(struct proc *p, int sig, long h, long mask, long rs, struct ksiginfo *si)
 {
-    long sp = p->tf[TF_SP] - TF_WORDS * WORD;
-    long argw = sig;
-    if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0 ||
-        copyout(p, sp - WORD, (char *)&argw, WORD) < 0)
+    long sp = p->tf[TF_SP] - (3 + TF_WORDS + 2 + SIW) * WORD;
+    long fr = sp + 3 * WORD, sv = fr + (TF_WORDS + 2) * WORD;
+    long args[3] = { sig, sv, 0 }, extra[2] = { mask, rs };
+    if (copyout(p, fr, (char *)p->tf, TF_WORDS * WORD) < 0 ||
+        copyout(p, fr + TF_WORDS * WORD, (char *)extra, sizeof extra) < 0 ||
+        copyout(p, sv, (char *)si, sizeof *si) < 0 ||
+        copyout(p, sp, (char *)args, sizeof args) < 0)
         return -1;
-    p->tf[TF_SP] = sp - WORD;
+    p->tf[TF_SP] = sp;
     p->tf[TF_A1] = sig;
+    p->tf[TF_A2] = sv;
+    p->tf[TF_A3] = 0;
     p->tf[TF_LR] = p->tg->sigtramp;
     p->tf[TF_PC] = h;
     return 0;
 }
 
-/* sigreturn: the frame sits one word above sp (above the argument). Of
- * ESTAT only the flag comes back; -1: it cannot be read */
-int arch_sig_pop(struct proc *p)
+/* sigreturn: the frame sits three words above sp (above the
+ * arguments), the mask and rs above it. Of ESTAT only the flag comes
+ * back; -1: it cannot be read */
+int arch_sig_pop(struct proc *p, long *mask, long *rs)
 {
-    long saved[TF_WORDS];
+    long saved[TF_WORDS + 2];
     long sp = p->tf[TF_SP];
-    if (copyin(p, (char *)saved, sp + WORD, TF_WORDS * WORD) < 0) return -1;
+    if (copyin(p, (char *)saved, sp + 3 * WORD, (TF_WORDS + 2) * WORD) < 0) return -1;
+    *mask = saved[TF_WORDS];
+    *rs = saved[TF_WORDS + 1];
     long nz = saved[TF_ST] - ESTAT_USER;                       /* keep only the flag */
     if (nz < -1 || nz > 1) nz = 0;
     for (int i = 1; i < TF_PC + 1; i++) p->tf[i] = saved[i];   /* r1..pc */

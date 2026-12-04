@@ -6,7 +6,7 @@ else comes as packages, which `pkg` installs into /pkg, never into
 
 ## Using pkg
 
-    pkg list                    # what is installed (the disk comes with kilo and screen)
+    pkg list                    # what is installed (the disk comes with awk, diff, kilo, patch and screen)
     pkg update                  # fetch the list of packages for this release
     pkg search                  # all of them; pkg search WORD: those with WORD
     pkg info fortune            # one package: version, license, size
@@ -19,6 +19,23 @@ else comes as packages, which `pkg` installs into /pkg, never into
     pkg gc                      # leftovers and the download cache
 
 Installing and removing need root (`su`, chapter 4).
+
+## The packages on a new disk
+
+A new disk comes with these installed (pkg/default); they are packages
+like any other, so `pkg upgrade` updates them and `pkg remove` takes
+them away:
+
+| package | what |
+|---|---|
+| awk | The One True Awk, the second edition: `awk '{ print $2 }' FILE`, `awk -F: '$3 >= 1000 { print $1 }' /etc/passwd`; characters, not bytes, in `length`, `substr` and the regular expressions |
+| diff | trinix's own diff: `diff -u OLD NEW`, `-c`, `-e` for ed, `-r` and `-N` for directories, `-q`; `-i` knows the case of every script |
+| patch | OpenBSD's patch: `patch -p1 < CHANGES`, `-R` to take one back; it reads what `diff -u` and the host's diff write |
+| kilo | a small editor (chapter 3) |
+| screen | windows that keep running when you detach (chapter 3) |
+
+diff and patch take their options before the file names (`diff -u a
+b`, not `diff a b -u`).
 
 ## Where things go
 
@@ -35,7 +52,10 @@ Installing and removing need root (`su`, chapter 4).
 
 Packages belong to a release of the base, as in Ubuntu: the packages
 for 0.1 are built for the 0.1 base, and updates to them come in 0.1's
-list. `cat /usr/lib/os-release` shows the release. After the base moves
+list. `cat /usr/lib/os-release` shows the release (VERSION_ID) and
+the base's own version within it (TRINIX_VERSION); `pkg update` also
+says when a newer base of the release is out, which `sysupdate`
+installs (chapter 9). After the base moves
 to a new release (chapter 9), `pkg update` and `pkg upgrade` install
 the new release's versions of the same packages; the old ones stay, so
 if the system falls back to the old base, its packages are still there

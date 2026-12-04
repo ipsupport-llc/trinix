@@ -1,0 +1,5 @@
+# trinix build of OpenBSD's patch (TRINIX.md): patch from patch.c, the
+# rest in libport.a; compat.c is what OpenBSD's libc has and trinix's
+# lacks. A package (pkg/recipes/patch.recipe), not part of the base.
+patch_PROGS = patch
+patch_LIBSRC = backupfile.c ed.c inp.c mkpath.c pch.c util.c compat.c

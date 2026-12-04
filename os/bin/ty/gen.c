@@ -55,7 +55,7 @@ void nomodel(Type *t)
 int netobj(Type *t)
 {
     return t->k == TY_SOCK || t->k == TY_RESP || t->k == TY_FILE || t->k == TY_TFILE || t->k == TY_CTX || t->k == TY_STAT || t->k == TY_PROC || t->k == TY_HASH ||
-           t->k == TY_QCON || t->k == TY_QCUR;
+           t->k == TY_QCON || t->k == TY_QCUR || t->k == TY_ZOBJ;
 }
 
 int opaque(Type *t) { return t->k == TY_MODEL || netobj(t); }
@@ -115,6 +115,7 @@ static void tname_to(Buf *b, Type *t)
     else if (t->k == TY_HASH) bput(b, "HASH");
     else if (t->k == TY_QCON) bput(b, "sqlite3.Connection");
     else if (t->k == TY_QCUR) bput(b, "sqlite3.Cursor");
+    else if (t->k == TY_ZOBJ) bput(b, "zlib.Decompress");
     else if (t->k == TY_DICT) { bput(b, "dict["); tname_to(b, t->key); bput(b, ", "); tname_to(b, t->e); bput(b, "]"); }
     else if (t->k == TY_SET) { bput(b, "set["); tname_to(b, t->e); bput(b, "]"); }
     else if (t->k == TY_VIEW) bput(b, t->n == 0 ? "dict_keys" : t->n == 1 ? "dict_values" : "dict_items");
@@ -183,6 +184,7 @@ char *ctype(Type *t)
     if (t->k == TY_HASH) return "TyHash *";
     if (t->k == TY_QCON) return "TyQCon *";
     if (t->k == TY_QCUR) return "TyQCur *";
+    if (t->k == TY_ZOBJ) return "TyZobj *";
     if (isdict(t)) return "TyDict *";
     return "long ";
 }

@@ -5,7 +5,8 @@
 # mirror.trinixos.com (a copy of out/mirror served by the host); pkg
 # installs a program and one with data, they run, and remove takes one
 # away; a changed index whose signature does not check is refused; a
-# new revision on the mirror is taken by pkg upgrade; lua, a port that is
+# new revision on the mirror is taken by pkg upgrade (its first download
+# breaks off half way and is tried again); lua, a port that is
 # only a package, runs tests/pkg/lua-check.lua as the host's build of
 # the same sources does. On trivm it first
 # runs tests/pkg/host.sh (dependencies, links, releases, the lock).
@@ -37,7 +38,7 @@ srv=$!
 guest=
 trap 'kill $srv $guest 2>/dev/null; wait $srv 2>/dev/null; rm -f $D $D.new' EXIT
 i=0
-while [ ! -s $O/port ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ ! -s $O/port ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 PORT=$(cat $O/port)
 printf 'mirror http://mirror.trinixos.com:%s/\n' $PORT > $O/pkg.conf
 out/tfs put $D $O/pkg.conf /etc/pkg.conf
@@ -88,6 +89,9 @@ if wait_for "tampered status"; then
     cp pkg/recipes/*.recipe $O/recipes/
     sed 's/^revision = 1$/revision = 2/' pkg/recipes/fortune.recipe > $O/recipes/fortune.recipe
     python3 pkg/mkmirror.py $O/mirror $O/recipes > $O/mkmirror.log 2>&1 || { echo "FAIL $N: mkmirror"; cat $O/mkmirror.log; }
+    # its first download breaks off half way: pkg tries again (tests/lib/httpdir.py)
+    fh=$(awk '$1 == "package" { p = $2 } p == "fortune" && $1 == "file" { print $2 }' $O/mirror/releases/$R/$M/index)
+    printf '/files/%s.tpk 1\n' "$fh" > $O/mirror/.flaky
     touch $O/mirror/ready3
 fi
 wait $guest
@@ -123,6 +127,7 @@ n1=$(grep -o "packages (serial [0-9]*)" $L | head -1 | tr -dc 0-9)
 n2=$(grep -o "packages (serial [0-9]*)" $L | tail -1 | tr -dc 0-9)
 [ -n "$n1" ] && [ "$n2" = $((n1 + 1)) ] && echo "ok   $N: a new revision: serial $n1 -> $n2" ||
     { echo "FAIL $N: the serial did not grow by one ($n1 -> $n2)"; fail=1; }
+check "a download that breaks off is tried again" 'fortune: .*trying again (2 of 3)$'
 check "upgrade" '^pkg: installed fortune 1.0-2$'
 check "remove and gc" '^ALL-DONE'
 [ $fail -eq 0 ] || tail -40 $L
