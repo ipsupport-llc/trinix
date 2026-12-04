@@ -132,7 +132,7 @@ long sys_rlimit(long res, long nva, long ova)
         if (n[0] < 0 || n[1] < 0 || n[0] > n[1]) return -EINVAL;
         if (res == RLIMIT_CORE_) cur->nocore = n[0] == 0;   /* on or off; the hard limit stays unlimited */
         else {
-            if ((n[1] > g->nofile_max && cur->uid != 0) || n[1] > nr_open) return -EPERM;
+            if ((n[1] > g->nofile_max && (cur->uid != 0 || jailed())) || n[1] > nr_open) return -EPERM;
             g->nofile_cur = n[0];
             g->nofile_max = n[1];
         }

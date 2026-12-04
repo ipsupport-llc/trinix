@@ -1,0 +1,2197 @@
+"""git - a small git for trinix, in Tryton (man/man1/git.md): the objects,
+the index and the smart HTTP protocol of git's, written like the small
+teaching gits (pygit, "Write yourself a Git"), not a port of git.
+
+    git init [DIR]
+    git add [-A] FILE|DIR ...
+    git rm [-f] [--cached] FILE ...
+    git status
+    git commit -m MSG
+    git log [--oneline] [COMMIT]
+    git diff [--cached] [COMMIT]
+    git show [COMMIT]
+    git cat-file -t|-p|-s OBJECT
+    git hash-object [-w] FILE
+    git branch [NAME] | git branch -d NAME
+    git checkout [-b] NAME
+    git config KEY [VALUE]
+    git clone URL [DIR]
+    git fetch [REMOTE]
+    git pull [REMOTE]
+    git push [REMOTE] [BRANCH]
+
+Objects are zlib-compressed, SHA-1 named, and kept in packfiles under
+.git/objects/pack (a fetched pack is kept as it came, objects made here
+get a pack of their own: a trinix file name is at most 23 characters,
+so git's loose objects/xx/ + 38 hex digits cannot exist). The index is
+git's own format (v2), so the host's git reads a repository this git
+writes — once git index-pack has indexed the packs — and the other way
+round. Files are hashed through the canonical byte view (tryton.tbytes),
+so a blob's hash in trinix equals the host git's hash of the same file.
+clone, fetch, pull and push speak the smart HTTP protocol (version 0)
+over http:// and https://; push sends a whole (undeltified) pack. The
+same file runs under CPython 3 (the tryton module is
+tests/ty/tryton.py)."""
+import hashlib
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import tryton
+import zlib
+
+ZEROS = "0" * 40
+HEX = "0123456789abcdef"
+GITDIR = ".git"
+INDEX: dict[str, list[str]] = {}              # path: [mode(octal str), sha]
+IDXSTAT: dict[str, tuple[int, int, int]] = {}  # path: (size, mtime, ino)
+
+
+class GitError(Exception):
+    pass
+
+
+def die(msg: str) -> None:
+    print("git: " + msg, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def err(msg: str) -> None:
+    raise GitError(msg)
+
+
+def valid_ref(name: str) -> bool:
+    if not name.startswith("refs/") or name.endswith(".") or ".." in name or "@{" in name:
+        return False
+    for c in name:
+        if ord(c) <= 32 or ord(c) == 127 or c in "~^:?*[\\":
+            return False
+    for part in name.split("/"):
+        if part == "" or part.startswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
+def check_sha(sha: str) -> None:
+    if len(sha) != 40 or not ishex(sha):
+        err("invalid object name")
+
+
+def check_path(path: str) -> None:
+    for part in path.split("/"):
+        if part == "" or part == "." or part == ".." or part.lower() == ".git":
+            err("non-canonical path: " + path)
+
+
+def safe_parents(path: str) -> None:
+    parts = path.split("/")
+    for k in range(1, len(parts)):
+        if os.path.islink("/".join(parts[:k])):
+            err("symlink parent: " + path)
+
+
+def readb(path: str) -> bytes:
+    """a file's canonical bytes: what the host's git hashes"""
+    try:
+        return tryton.tbytes_read(path)
+    except OSError as e:
+        die("cannot read " + path + ": " + str(e))
+        return b""
+
+
+def writeb(path: str, data: bytes) -> None:
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    tryton.tbytes_write(path, data)
+
+
+def read_bin(path: str) -> bytes:
+    """raw bytes, for .git's own binary files (the byte view is only
+    for canonical hashing: it is UTF-8, so bytes 128..255 would not
+    come back)"""
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def take_lock(lock: str) -> None:
+    """the directory lock; one left by a git stopped half way says how to clear it"""
+    try:
+        os.mkdir(lock)
+    except OSError as e:
+        if os.path.isdir(lock):
+            err(lock + " exists: another git is writing here, or one was stopped half way; if no git runs, remove it (rm -r " + lock + ")")
+        err(lock + ": " + str(e))
+
+
+def write_bin(path: str, data: bytes) -> None:
+    d = os.path.dirname(path)
+    safe_parents(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    lock = d + "/.git-write-lock" if d else ".git-write-lock"
+    take_lock(lock)
+    tmp = lock + "/data"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.rename(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        os.rmdir(lock)
+
+
+def sha1(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def b32(n: int) -> bytes:
+    return bytes([n // 16777216 % 256, n // 65536 % 256, n // 256 % 256, n % 256])
+
+
+def u32(b: bytes, i: int) -> int:
+    return b[i] * 16777216 + b[i + 1] * 65536 + b[i + 2] * 256 + b[i + 3]
+
+
+def u16(b: bytes, i: int) -> int:
+    return b[i] * 256 + b[i + 1]
+
+
+def ishex(s: str) -> bool:
+    for c in s:
+        if c not in HEX:
+            return False
+    return len(s) > 0
+
+
+def hexv(s: str) -> int:
+    v = 0
+    for c in s:
+        v = v * 16 + HEX.find(c)
+    return v
+
+
+def rfind(s: str, c: str) -> int:
+    i = -1
+    for k in range(len(s)):
+        if s[k:k + len(c)] == c:
+            i = k
+    return i
+
+
+def rstrip_s(s: str, c: str) -> str:
+    while s.endswith(c) and len(s) > len(c):
+        s = s[:len(s) - len(c)]
+    if s == c:
+        return ""
+    return s
+
+
+def bfind(data: bytes, sub: bytes, i: int) -> int:
+    while i + len(sub) <= len(data):
+        if data[i:i + len(sub)] == sub:
+            return i
+        i += 1
+    return -1
+
+
+# ---- the repository ----
+
+def in_repo() -> None:
+    if not os.path.isdir(GITDIR):
+        die("not at a repository root: .git is missing")
+
+
+def gitfile(rel: str) -> str:
+    return GITDIR + "/" + rel
+
+
+def read_text(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def write_text(path: str, s: str) -> None:
+    d = os.path.dirname(path)
+    safe_parents(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    lock = d + "/.git-write-lock" if d else ".git-write-lock"
+    take_lock(lock)
+    tmp = lock + "/data"
+    try:
+        with open(tmp, "w") as f:
+            f.write(s)
+        os.rename(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        os.rmdir(lock)
+
+
+# ---- objects ----
+
+def obj_name(kind: str, data: bytes) -> str:
+    return sha1(kind.encode() + b" " + str(len(data)).encode() + b"\x00" + data)
+
+
+def store_object(kind: str, data: bytes) -> str:
+    """the object in a pack of its own under .git/objects/pack (a trinix
+    file name has 23 characters at most, so git's loose objects,
+    objects/xx/ + 38 hex digits, cannot exist here); its SHA-1 name"""
+    h = obj_name(kind, data)
+    if read_packed(h)[0] == "":
+        save_pack(pack_of([(kind, data)]), "l")
+    return h
+
+
+def read_object(h: str) -> tuple[str, bytes]:
+    check_sha(h)
+    kind, data = read_packed(h)
+    if kind != "":
+        return (kind, data)
+    err("object " + h + " not found")
+    return ("", b"")
+
+
+def find_prefix(prefix: str) -> str:
+    """the one object whose name starts with prefix, or "" """
+    found = ""
+    pdir = gitfile("objects/pack")
+    if not os.path.isdir(pdir):
+        return ""
+    for name in os.listdir(pdir):
+        if not name.endswith(".pack"):
+            continue
+        pack = read_bin(pdir + "/" + name)
+        for kind, data in read_pack(pack):
+            full = obj_name(kind, data)
+            if full.startswith(prefix):
+                if found != "" and found != full:
+                    err("ambiguous object name " + prefix)
+                found = full
+    return found
+
+
+def blob_bytes(sha: str) -> bytes:
+    if sha == "" or sha == ZEROS:
+        return b""
+    return read_object(sha)[1]
+
+
+# ---- packs: a pack's objects, exploded on fetch, read through otherwise ----
+
+def obj_at(pack: bytes, off: int, idx: dict[int, tuple[str, bytes]], bysha: dict[str, int], depth: int) -> tuple[str, bytes]:
+    """the object at offset off of a pack: its kind and data; idx is filled"""
+    if depth >= 64 or off < 12 or off >= len(pack) - 20:
+        err("invalid delta base or delta depth exceeded")
+    c = pack[off]
+    typ = (c // 16) % 8
+    if typ not in [1, 2, 3, 4, 6, 7]:
+        err("invalid pack object type")
+    size = c % 16
+    shift = 16
+    i = off + 1
+    while c >= 128:
+        c = pack[i]
+        i += 1
+        size += (c % 128) * shift
+        shift *= 128
+        if shift > 2 ** 35:
+            err("oversized pack object")
+    if size > 16777216:
+        err("oversized pack object")
+    if off in idx and typ < 6:
+        return idx[off]
+    base = -1
+    ref = ""
+    if typ == 6:                       # ofs-delta: negative offset varint
+        c = pack[i]
+        i += 1
+        base = c % 128
+        while c >= 128:
+            c = pack[i]
+            i += 1
+            base = (base + 1) * 128 + c % 128
+            if base > off:
+                err("invalid ofs-delta distance")
+        base = off - base
+        if base >= off or base < 12:
+            err("invalid ofs-delta base")
+        if base not in idx:
+            return ("", b"")
+    elif typ == 7:                     # ref-delta: the base's 20-byte name
+        ref = pack[i:i + 20].hex()
+        i += 20
+    z = zlib.decompressobj()
+    data = z.decompress(pack[i:])
+    if not z.eof:
+        err("a pack's zlib stream does not end")
+    if len(data) != size:
+        err("pack entry size mismatch")
+    if typ == 1:
+        kind, out = "commit", data
+    elif typ == 2:
+        kind, out = "tree", data
+    elif typ == 3:
+        kind, out = "blob", data
+    elif typ == 4:
+        kind, out = "tag", data
+    elif typ == 6:
+        kind, bdata = obj_at(pack, base, idx, bysha, depth + 1)
+        out = apply_delta(bdata, data)
+    else:
+        if ref not in bysha:
+            return ("", b"")
+        kind, bdata = obj_at(pack, bysha[ref], idx, bysha, depth + 1)
+        out = apply_delta(bdata, data)
+    idx[off] = (kind, out)
+    h = obj_name(kind, out)
+    if h not in bysha:
+        bysha[h] = off
+    return (kind, out)
+
+
+def varint7(d: bytes, i: int) -> tuple[int, int]:
+    """a delta header's 7-bit-groups number; the value and the next index"""
+    v = 0
+    sh = 0
+    while i < len(d) and sh < 35:
+        c = d[i]
+        i += 1
+        v += (c % 128) * (2 ** sh)
+        sh += 7
+        if c < 128:
+            return (v, i)
+    err("invalid delta size")
+    return (0, i)
+
+
+def apply_delta(base: bytes, d: bytes) -> bytes:
+    src, i = varint7(d, 0)
+    dst, i = varint7(d, i)
+    if dst > 16777216:
+        err("oversized delta result")
+    if src != len(base):
+        err("a delta against a base of another size")
+    out: list[int] = []
+    while i < len(d):
+        c = d[i]
+        i += 1
+        if c >= 128:                   # copy from the base
+            off = 0
+            size = 0
+            for k in range(4):
+                if c % (2 ** (k + 1)) >= 2 ** k:
+                    off += d[i] * (256 ** k)
+                    i += 1
+            for k in range(3):
+                if c % (2 ** (k + 5)) >= 2 ** (k + 4):
+                    size += d[i] * (256 ** k)
+                    i += 1
+            if size == 0:
+                size = 65536
+            if off + size > len(base) or len(out) + size > dst:
+                err("delta copy exceeds size")
+            for k in range(size):
+                out.append(base[off + k])
+        elif c > 0:                    # c literal bytes
+            if i + c > len(d) or len(out) + c > dst:
+                err("delta literal exceeds size")
+            for k in range(c):
+                out.append(d[i + k])
+            i += c
+        else:
+            err("a delta opcode of 0")
+    if len(out) != dst:
+        err("a delta's result size does not match")
+    return bytes(out)
+
+
+def pack_end(pack: bytes, off: int) -> int:
+    """the offset after the entry at off (its zlib stream's end)"""
+    c = pack[off]
+    typ = (c // 16) % 8
+    i = off + 1
+    while c >= 128:
+        c = pack[i]
+        i += 1
+    if typ == 6:
+        c = pack[i]
+        i += 1
+        while c >= 128:
+            c = pack[i]
+            i += 1
+    elif typ == 7:
+        i += 20
+    z = zlib.decompressobj()
+    z.decompress(pack[i:])
+    if not z.eof:
+        err("a pack's zlib stream does not end")
+    return len(pack) - len(z.unused_data)
+
+
+def read_pack(data: bytes) -> list[tuple[str, bytes]]:
+    """every object of a packfile, as (kind, data)"""
+    if len(data) < 32 or data[:4] != b"PACK" or u32(data, 4) not in [2, 3]:
+        err("not a packfile")
+    if sha1(data[:-20]) != data[-20:].hex():
+        err("pack checksum mismatch")
+    if u32(data, 8) > (len(data) - 32) // 2:
+        err("invalid pack object count")
+    idx: dict[int, tuple[str, bytes]] = {}
+    bysha: dict[str, int] = {}
+    out: list[tuple[str, bytes]] = []
+    offsets: list[int] = []
+    i = 12
+    for k in range(u32(data, 8)):
+        offsets.append(i)
+        i = pack_end(data, i)
+    if i != len(data) - 20:
+        err("pack object count or trailing data mismatch")
+    for attempt in range(64):
+        before = len(idx)
+        for off in offsets:
+            if off not in idx:
+                obj_at(data, off, idx, bysha, 0)
+        if len(idx) == len(offsets):
+            for off in offsets:
+                out.append(idx[off])
+            return out
+        if len(idx) == before:
+            break
+    err("missing, cyclic or excessively deep delta base")
+    return out
+
+
+def pack_entry(kind: str, data: bytes) -> bytes:
+    """a packfile entry: the type-and-size varint and the deflated data"""
+    t = 1 if kind == "commit" else 2 if kind == "tree" else 3 if kind == "blob" else 4
+    n = len(data)
+    first = t * 16 + n % 16
+    n = n // 16
+    hdr: list[int] = []
+    while n > 0:
+        hdr.append(first + 128)
+        first = n % 128
+        n = n // 128
+    hdr.append(first)
+    return bytes(hdr) + zlib.compress(data, -1)
+
+
+def pack_of(items: list[tuple[str, bytes]]) -> bytes:
+    """a whole (undeltified) packfile of the (kind, data) pairs"""
+    out: list[bytes] = [b"PACK" + b32(2) + b32(len(items))]
+    for kind, data in items:
+        out.append(pack_entry(kind, data))
+    body = b"".join(out)
+    return body + bytes.fromhex(sha1(body))
+
+
+def save_pack(pack: bytes, pre: str) -> None:
+    """a pack under .git/objects/pack as pack-PRE<N>.pack"""
+    pdir = gitfile("objects/pack")
+    if not os.path.isdir(pdir):
+        os.makedirs(pdir, exist_ok=True)
+    lock = pdir + "/.pack-lock"
+    take_lock(lock)
+    try:
+        n = 0
+        while os.path.exists(pdir + "/pack-" + pre + str(n) + ".pack"):
+            n += 1
+        write_bin(pdir + "/pack-" + pre + str(n) + ".pack", pack)
+    finally:
+        os.rmdir(lock)
+
+
+def read_packed(h: str) -> tuple[str, bytes]:
+    """an object from the packs of .git/objects/pack, or ("", b"")"""
+    pdir = gitfile("objects/pack")
+    if not os.path.isdir(pdir):
+        return ("", b"")
+    for name in os.listdir(pdir):
+        if not name.endswith(".pack"):
+            continue
+        pack = read_bin(pdir + "/" + name)
+        for kind, data in read_pack(pack):
+            if obj_name(kind, data) == h:
+                return (kind, data)
+    return ("", b"")
+
+
+# ---- the index (git's format, version 2) ----
+
+def load_index() -> None:
+    global INDEX, IDXSTAT
+    INDEX = {}
+    IDXSTAT = {}
+    p = gitfile("index")
+    if not os.path.exists(p):
+        return
+    data = read_bin(p)
+    if len(data) < 12 or data[:4] != b"DIRC":
+        err("a bad index")
+    n = u32(data, 8)
+    i = 12
+    for k in range(n):
+        mtime = u32(data, i + 8)
+        ino = u32(data, i + 20)
+        mode = u32(data, i + 24)
+        size = u32(data, i + 36)
+        sha = data[i + 40:i + 60].hex()
+        ln = u16(data, i + 60) % 4096
+        name = data[i + 62:i + 62 + ln].decode("utf-8")
+        INDEX[name] = [octal(mode), sha]
+        IDXSTAT[name] = (size, mtime, ino)
+        i += ((62 + ln) // 8 + 1) * 8      # the entry pads to a multiple of 8, one NUL at least
+
+
+def octal(n: int) -> str:
+    if n == 0:
+        return "0"
+    s = ""
+    while n > 0:
+        s = str(n % 8) + s
+        n = n // 8
+    return s
+
+
+def octv(s: str) -> int:
+    v = 0
+    for c in s:
+        v = v * 8 + ord(c) - 48
+    return v
+
+
+def save_index() -> None:
+    out: list[bytes] = [b"DIRC" + b32(2) + b32(len(INDEX))]
+    for path in sorted(INDEX):
+        mode_s = INDEX[path][0]
+        sha = INDEX[path][1]
+        size, mtime, ino = IDXSTAT.get(path, (0, 0, 0))
+        name = path.encode("utf-8")
+        e = b32(0) + b32(0) + b32(mtime) + b32(0) + b32(0) + b32(ino) + b32(octv(mode_s)) + \
+            b32(0) + b32(0) + b32(size) + bytes.fromhex(sha) + bytes([len(name) // 256, len(name) % 256]) + name
+        while len(e) % 8 != 0 or len(e) == 62 + len(name):
+            e += b"\x00"
+        out.append(e)
+    body = b"".join(out)
+    write_bin(gitfile("index"), body + bytes.fromhex(sha1(body)))
+
+
+def file_entry(path: str) -> tuple[str, str, int, int, int]:
+    """a worktree file's index entry: (mode, sha, size, mtime, ino)"""
+    if os.path.islink(path):
+        data = os.readlink(path).encode("utf-8")
+        mode = "120000"
+    else:
+        data = readb(path)
+        st = os.stat(path)
+        mode = "100755" if st.st_mode // 64 % 2 else "100644"
+    st = os.lstat(path)
+    return (mode, obj_name("blob", data), st.st_size, int(st.st_mtime), st.st_ino)
+
+
+def index_add(path: str) -> None:
+    check_path(path)
+    safe_parents(path)
+    mode, h, size, mtime, ino = file_entry(path)
+    if os.path.islink(path):
+        store_object("blob", os.readlink(path).encode("utf-8"))
+    else:
+        store_object("blob", readb(path))
+    INDEX[path] = [mode, h]
+    IDXSTAT[path] = (size, mtime, ino)
+
+
+# ---- refs ----
+
+def read_ref(name: str) -> str:
+    """the sha a ref names, or "": HEAD is not a name here"""
+    if not valid_ref(name):
+        return ""
+    p = gitfile(name)
+    if os.path.exists(p):
+        return read_text(p).strip()
+    p = gitfile("packed-refs")
+    if os.path.exists(p):
+        for line in read_text(p).split("\n"):
+            if len(line) > 41 and not line.startswith("#") and not line.startswith("^"):
+                if line[41:] == name:
+                    return line[:40]
+    return ""
+
+
+def write_ref(name: str, sha: str) -> None:
+    if not valid_ref(name):
+        err("invalid refname: " + name)
+    check_sha(sha)
+    write_text(gitfile(name), sha + "\n")
+    drop_packed_ref(name)
+
+
+def drop_packed_ref(name: str) -> None:
+    p = gitfile("packed-refs")
+    if os.path.exists(p):              # a packed ref wins; unpack it
+        lines: list[str] = []
+        dropped = False
+        for line in read_text(p).split("\n"):
+            if line.startswith("^") and dropped:
+                continue
+            dropped = len(line) > 41 and line[41:] == name
+            if not dropped and line != "":
+                lines.append(line)
+        write_text(p, "\n".join(lines) + ("\n" if len(lines) else ""))
+
+
+def all_refs() -> dict[str, str]:
+    """every ref under refs/: name -> sha (loose wins over packed)"""
+    refs: dict[str, str] = {}
+    p = gitfile("packed-refs")
+    if os.path.exists(p):
+        for line in read_text(p).split("\n"):
+            if len(line) > 41 and not line.startswith("#") and not line.startswith("^"):
+                refs[line[41:]] = line[:40]
+    walk_refs("refs", refs)
+    return refs
+
+
+def walk_refs(rel: str, refs: dict[str, str]) -> None:
+    d = gitfile(rel)
+    if not os.path.isdir(d):
+        return
+    for name in sorted(os.listdir(d)):
+        p = rel + "/" + name
+        if os.path.isdir(gitfile(p)):
+            walk_refs(p, refs)
+        else:
+            refs[p] = read_ref(p)
+
+
+def head_ref() -> str:
+    """the ref HEAD points at, or "" when detached"""
+    h = read_text(gitfile("HEAD")).strip()
+    return h[5:] if h.startswith("ref: ") else ""
+
+
+def head_sha() -> str:
+    r = head_ref()
+    return read_ref(r) if r else read_text(gitfile("HEAD")).strip()
+
+
+def resolve(name: str) -> str:
+    """a commit's sha: HEAD, a branch, a ref, a full sha, a prefix, NAME~n"""
+    count = 0
+    tild = rfind(name, "~")
+    if tild >= 0:
+        count = int(name[tild + 1:]) if name[tild + 1:].isdigit() else 1
+        name = name[:tild]
+    if name == "HEAD":
+        sha = head_sha()
+    elif read_ref("refs/heads/" + name):
+        sha = read_ref("refs/heads/" + name)
+    elif read_ref("refs/tags/" + name):
+        sha = read_ref("refs/tags/" + name)
+    elif read_ref(name):
+        sha = read_ref(name)
+    elif read_ref("refs/remotes/" + name):
+        sha = read_ref("refs/remotes/" + name)
+    elif len(name) == 40 and ishex(name):
+        sha = name
+    elif len(name) >= 4 and ishex(name):
+        sha = find_prefix(name)
+    else:
+        sha = ""
+    if sha == "" or sha == ZEROS:
+        err("unknown revision " + name)
+    for k in range(count):
+        parents = parse_commit(sha)[1]
+        if len(parents) == 0:
+            err(name + " has no parent")
+        sha = parents[0]
+    return sha
+
+
+# ---- commits and trees ----
+
+def peel(sha: str) -> str:
+    for depth in range(64):
+        kind, data = read_object(sha)
+        if kind != "tag":
+            return sha
+        line = data.decode("utf-8").split("\n")[0]
+        if not line.startswith("object "):
+            err("invalid tag")
+        sha = line[7:]
+        check_sha(sha)
+    err("tag depth exceeded")
+    return ""
+
+
+def parse_commit(sha: str) -> tuple[str, list[str], str, str, str]:
+    """(tree, parents, author line, committer line, message)"""
+    kind, data = read_object(peel(sha))
+    if kind != "commit":
+        err(sha + " is not a commit")
+    text = data.decode("utf-8")
+    i = text.find("\n\n")
+    msg = text[i + 2:] if i >= 0 else ""
+    parents: list[str] = []
+    tree = ""
+    author = ""
+    committer = ""
+    for line in (text[:i] if i >= 0 else text).split("\n"):
+        if line.startswith("tree "):
+            tree = line[5:]
+        elif line.startswith("parent "):
+            parents.append(line[7:])
+        elif line.startswith("author "):
+            author = line[7:]
+        elif line.startswith("committer "):
+            committer = line[10:]
+    return (tree, parents, author, committer, msg)
+
+
+def commit_who(line: str) -> str:
+    """'Name <email>' of an author/committer line"""
+    i = rfind(line, ">")
+    return line[:i + 1]
+
+
+def commit_ts(line: str) -> int:
+    """the timestamp of an author/committer line"""
+    i = rfind(line, " ")
+    j = rfind(line[:i], " ")
+    t = line[j + 1:i]
+    return int(t) if t.isdigit() else 0
+
+
+def parse_tree(sha: str, pre: str, out: dict[str, list[str]]) -> None:
+    """the tree's files: path -> [mode, sha], recursed"""
+    kind, data = read_object(sha)
+    if kind != "tree":
+        err(sha + " is not a tree")
+    if len(pre.split("/")) > 64:
+        err("tree depth exceeded")
+    i = 0
+    while i < len(data):
+        sp = bfind(data, b" ", i)
+        mode = data[i:sp].decode()
+        nul = bfind(data, b"\x00", sp)
+        if sp < i or nul < sp or nul + 21 > len(data):
+            err("invalid tree entry")
+        name = data[sp + 1:nul].decode("utf-8")
+        check_path(name)
+        if "/" in name or mode not in ["40000", "100644", "100755", "120000"]:
+            err("invalid tree entry")
+        sha = data[nul + 1:nul + 21].hex()
+        if mode == "40000":
+            parse_tree(sha, pre + name + "/", out)
+        else:
+            out[pre + name] = [mode, sha]
+        i = nul + 21
+
+
+def head_tree() -> dict[str, list[str]]:
+    """HEAD's files: path -> [mode, sha]"""
+    out: dict[str, list[str]] = {}
+    sha = head_sha()
+    if sha != "" and sha != ZEROS:
+        parse_tree(parse_commit(sha)[0], "", out)
+    return out
+
+
+def write_tree(pre: str, paths: list[str], start: int, end: int) -> str:
+    """the tree object of sorted index paths[start:end] under prefix pre"""
+    body: list[bytes] = []
+    i = start
+    while i < end:
+        p = paths[i]
+        rest = p[len(pre):]
+        slash = rest.find("/")
+        if slash < 0:
+            body.append(INDEX[p][0].encode() + b" " + rest.encode("utf-8") + b"\x00" + bytes.fromhex(INDEX[p][1]))
+            i += 1
+            continue
+        d = rest[:slash]
+        j = i + 1
+        while j < end and paths[j].startswith(pre + d + "/"):
+            j += 1
+        sub = write_tree(pre + d + "/", paths, i, j)
+        body.append(b"40000 " + d.encode("utf-8") + b"\x00" + bytes.fromhex(sub))
+        i = j
+    return store_object("tree", b"".join(body))
+
+
+def index_tree() -> str:
+    """the index as a tree object"""
+    return write_tree("", sorted(INDEX), 0, len(INDEX))
+
+
+def now() -> int:
+    r = subprocess.run(["date", "+%s"], capture_output=True, text=True)
+    t = r.stdout.strip()
+    return int(t) if t.isdigit() else 0
+
+
+def ident() -> str:
+    """'Name <email> ts +0000' from the environment or .git/config"""
+    name = os.environ.get("GIT_AUTHOR_NAME", cfg_get("user.name", ""))
+    mail = os.environ.get("GIT_AUTHOR_EMAIL", cfg_get("user.email", ""))
+    if name == "" or mail == "":
+        err("no author: set GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, or git config user.name user.email")
+    return name + " <" + mail + "> " + str(now()) + " +0000"
+
+
+# ---- .git/config ----
+
+def cfg_lines() -> list[str]:
+    p = gitfile("config")
+    return read_text(p).split("\n") if os.path.exists(p) else []
+
+
+def cfg_section(t: str) -> tuple[str, str]:
+    """'[section]' or '[section "sub"]' -> (section, sub)"""
+    body = t[t.find("[") + 1:t.find("]")]
+    q = body.find('"')
+    if q >= 0:
+        return (body.split(" ")[0], body[q + 1:rfind(body, '"')])
+    return (body, "")
+
+
+def cfg_get(key: str, dflt: str) -> str:
+    """the value of section.key or section.sub.key in .git/config"""
+    parts = key.split(".")
+    if len(parts) < 2:
+        return dflt
+    sec = parts[0]
+    sub = parts[1] if len(parts) == 3 else ""
+    kname = parts[-1]
+    cursec = ""
+    cursub = ""
+    for line in cfg_lines():
+        t = line.strip()
+        if t.startswith("["):
+            cursec, cursub = cfg_section(t)
+        elif "=" in t:
+            i = t.find("=")
+            if cursec == sec and cursub == sub and t[:i].strip() == kname:
+                return t[i + 1:].strip()
+    return dflt
+
+
+def cfg_set(key: str, value: str) -> None:
+    parts = key.split(".")
+    if len(parts) < 2 or len(parts) > 3:
+        err("a config key is SECTION.NAME or SECTION.SUB.NAME")
+    sec = parts[0]
+    sub = parts[1] if len(parts) == 3 else ""
+    kname = parts[-1]
+    out: list[str] = []
+    done = False
+    lines = cfg_lines()
+    i = 0
+    while i < len(lines):
+        t = lines[i]
+        if t.strip().startswith("[") and not done:
+            s2, b2 = cfg_section(t.strip())
+            if s2 == sec and b2 == sub:
+                out.append(t)
+                i += 1
+                while i < len(lines) and not lines[i].strip().startswith("["):
+                    t2 = lines[i]
+                    j = t2.find("=")
+                    if j >= 0 and t2[:j].strip() == kname and not done:
+                        out.append("\t" + kname + " = " + value)
+                        done = True
+                    elif t2 != "":
+                        out.append(t2)
+                    i += 1
+                if not done:
+                    out.append("\t" + kname + " = " + value)
+                    done = True
+                continue
+        if t != "" or done:
+            out.append(t)
+        i += 1
+    if not done:
+        out.append("[" + sec + (' "' + sub + '"' if sub else "") + "]")
+        out.append("\t" + kname + " = " + value)
+    while len(out) > 0 and out[-1] == "":
+        out.pop()
+    write_text(gitfile("config"), "\n".join(out) + "\n")
+
+
+# ---- the working tree ----
+
+def scan_worktree(d: str, pre: str, out: list[str]) -> None:
+    for name in sorted(os.listdir(d)):
+        if name == ".git":
+            continue
+        p = pre + name
+        if os.path.isdir(p) and not os.path.islink(p):
+            scan_worktree(p, p + "/", out)
+        else:
+            out.append(p)
+
+
+def changed_paths(a: dict[str, list[str]], b: dict[str, list[str]]) -> list[str]:
+    """the paths whose (mode, sha) differs between file maps a and b"""
+    out: list[str] = []
+    for p in a:
+        if p not in b or b[p][1] != a[p][1] or b[p][0] != a[p][0]:
+            out.append(p)
+    for p in b:
+        if p not in a:
+            out.append(p)
+    return sorted(out)
+
+
+def status() -> tuple[list[str], list[str], list[str]]:
+    """(staged, unstaged, untracked): 'X path' lines in each"""
+    ht = head_tree()
+    staged: list[str] = []
+    idx: dict[str, list[str]] = {}
+    for p in INDEX:
+        idx[p] = INDEX[p]
+    for p in changed_paths(ht, idx):
+        code = "A" if p not in ht else "D" if p not in idx else "M"
+        staged.append(code + " " + p)
+    unstaged: list[str] = []
+    for p in sorted(INDEX):
+        if not os.path.exists(p) and not os.path.islink(p):
+            unstaged.append("D " + p)
+            continue
+        mode, h, size, mtime, ino = file_entry(p)
+        if h != INDEX[p][1] or mode != INDEX[p][0]:
+            unstaged.append("M " + p)
+    new: list[str] = []
+    scan_worktree(".", "", new)
+    out_new: list[str] = []
+    for p in new:
+        if p not in INDEX:
+            out_new.append("? " + p)
+    return (staged, unstaged, out_new)
+
+
+# ---- diff ----
+
+def lcs_diff(a: list[str], b: list[str]) -> list[str]:
+    """a unified diff of lines a and lines b, 3 lines of context"""
+    n = len(a)
+    m = len(b)
+    cost: list[list[int]] = []
+    for i in range(n + 1):
+        cost.append([0] * (m + 1))
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            if a[i - 1] == b[j - 1]:
+                cost[i][j] = cost[i - 1][j - 1] + 1
+            elif cost[i - 1][j] > cost[i][j - 1]:
+                cost[i][j] = cost[i - 1][j]
+            else:
+                cost[i][j] = cost[i][j - 1]
+    ops: list[str] = []
+    i = n
+    j = m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and a[i - 1] == b[j - 1]:
+            ops.append(" " + a[i - 1])
+            i -= 1
+            j -= 1
+        elif j > 0 and (i == 0 or cost[i][j - 1] >= cost[i - 1][j]):
+            ops.append("+" + b[j - 1])
+            j -= 1
+        else:
+            ops.append("-" + a[i - 1])
+            i -= 1
+    ops.reverse()
+    return hunks(ops)
+
+
+def hunks(ops: list[str]) -> list[str]:
+    """the op lines as hunks, changes closer than 6 context lines merged"""
+    groups: list[list[int]] = []
+    for k in range(len(ops)):
+        if ops[k][0] == " ":
+            continue
+        if len(groups) and k - groups[-1][-1] <= 6:
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    out: list[str] = []
+    for g in groups:
+        lo = g[0] - 3
+        if lo < 0:
+            lo = 0
+        hi = g[-1] + 4
+        if hi > len(ops):
+            hi = len(ops)
+        na = 0
+        nb = 0
+        for k in range(lo):
+            if ops[k][0] != "+":
+                na += 1
+            if ops[k][0] != "-":
+                nb += 1
+        ca = 0
+        cb = 0
+        body: list[str] = []
+        for k in range(lo, hi):
+            body.append(ops[k])
+            if ops[k][0] != "+":
+                ca += 1
+            if ops[k][0] != "-":
+                cb += 1
+        head = ("@@ -" + (str(na + 1) if ca else str(na)) + "," + str(ca) +
+                " +" + (str(nb + 1) if cb else str(nb)) + "," + str(cb) + " @@")
+        out.append(head)
+        for line in body:
+            out.append(line)
+    return out
+
+
+def text_lines(data: bytes) -> list[str]:
+    try:
+        return data.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return []
+
+
+def drop_empty_last(lines: list[str]) -> list[str]:
+    """'a\nb\n'.split() ends in ""; drop it for the diff"""
+    if len(lines) and lines[-1] == "":
+        return lines[:-1]
+    return lines
+
+
+def diff_pair(old: bytes, new: bytes, has_old: bool, has_new: bool,
+              aname: str, bname: str, oldmode: str, newmode: str) -> list[str]:
+    """a git-style diff of two contents"""
+    out: list[str] = []
+    if has_old == has_new and old == new and oldmode == newmode:
+        return out
+    a = text_lines(old)
+    b = text_lines(new)
+    binary = (len(old) > 0 and a == []) or (len(new) > 0 and b == [])
+    if b"\x00" in old or b"\x00" in new:
+        binary = True
+    out.append("diff --git " + aname + " " + bname)
+    if not has_old:
+        out.append("new file mode " + newmode)
+    elif not has_new:
+        out.append("deleted file mode " + oldmode)
+    elif oldmode != newmode:
+        out.append("old mode " + oldmode)
+        out.append("new mode " + newmode)
+    if binary:
+        if old != new:
+            out.append("Binary files " + aname + " and " + bname + " differ")
+        return out
+    body = lcs_diff(drop_empty_last(a), drop_empty_last(b))
+    if len(body):
+        out.append("--- " + (aname if has_old else "/dev/null"))
+        out.append("+++ " + (bname if has_new else "/dev/null"))
+        for line in body:
+            out.append(line)
+    return out
+
+
+def maps_diff(old_m: dict[str, list[str]], new_m: dict[str, list[str]],
+              old_b: dict[str, bytes], new_b: dict[str, bytes]) -> None:
+    """print the diff of two file maps (path -> [mode, sha]) with contents"""
+    for p in changed_paths(old_m, new_m):
+        has_old = p in old_m
+        has_new = p in new_m
+        old = old_b.get(p, b"")
+        new = new_b.get(p, b"")
+        om = old_m[p][0] if has_old else ""
+        nm = new_m[p][0] if has_new else ""
+        for line in diff_pair(old, new, has_old, has_new, "a/" + p, "b/" + p,
+                              om if om else nm, nm if nm else om):
+            print(line)
+
+
+def map_blobs(m: dict[str, list[str]]) -> dict[str, bytes]:
+    """the contents of a file map's blobs"""
+    out: dict[str, bytes] = {}
+    for p in m:
+        out[p] = blob_bytes(m[p][1])
+    return out
+
+
+def map_files(m: dict[str, list[str]]) -> dict[str, bytes]:
+    """the contents of the worktree files in m"""
+    out: dict[str, bytes] = {}
+    for p in m:
+        out[p] = readb(p) if os.path.exists(p) or os.path.islink(p) else b""
+    return out
+
+
+def work_map() -> dict[str, list[str]]:
+    """path -> [mode, hash] for every index file still in the worktree"""
+    out: dict[str, list[str]] = {}
+    for p in INDEX:
+        if os.path.exists(p) or os.path.islink(p):
+            mode, h, size, mt, ino = file_entry(p)
+            out[p] = [mode, h]
+    return out
+
+
+# ---- commands ----
+
+def init_repo(d: str) -> None:
+    for sub in ["objects/info", "objects/pack", "refs/heads", "refs/tags"]:
+        os.makedirs(d + "/.git/" + sub, exist_ok=True)
+    write_text(d + "/.git/HEAD", "ref: refs/heads/main\n")
+    write_text(d + "/.git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+
+
+def cmd_init(args: list[str]) -> None:
+    d = args[0] if len(args) else "."
+    os.makedirs(d, exist_ok=True)
+    if os.path.isdir(d + "/.git"):
+        die("repository already exists in " + d)
+    init_repo(d)
+    print("Initialized empty Git repository in " + os.path.join(os.getcwd(), d) + "/.git")
+
+
+def cmd_add(args: list[str]) -> None:
+    in_repo()
+    load_index()
+    targets: list[str] = []
+    for a in args:
+        if a == "-A" or a == "--all" or a == ".":
+            scan_worktree(".", "", targets)
+            continue
+        check_path(a)
+        safe_parents(a)
+        if not os.path.exists(a) and not os.path.islink(a):
+            die(a + ": no such file or directory")
+        if os.path.isdir(a) and not os.path.islink(a):
+            scan_worktree(a, rstrip_s(a, "/") + "/", targets)
+        else:
+            targets.append(a)
+    all = "-A" in args or "--all" in args or "." in args
+    if all:                            # -A also unstages vanished files
+        for p in sorted(INDEX):
+            if not os.path.exists(p) and not os.path.islink(p):
+                del INDEX[p]
+                if p in IDXSTAT:
+                    del IDXSTAT[p]
+    for p in targets:
+        if p == ".git" or p.startswith(".git/"):
+            continue
+        index_add(p)
+    save_index()
+
+
+def cmd_rm(args: list[str]) -> None:
+    in_repo()
+    load_index()
+    paths: list[str] = []
+    for a in args:
+        if a in ["-f", "--cached"]:
+            continue
+        if a.startswith("-"):
+            die("unsupported rm option: " + a)
+        check_path(a)
+        safe_parents(a)
+        if a not in INDEX:
+            die(a + ": not under version control")
+        paths.append(a)
+    staged, unstaged, new = status()
+    dirty = dirty_paths(staged, unstaged)
+    for a in paths:
+        if "-f" not in args and a in dirty:
+            die(a + ": has local changes (use -f)")
+    for a in paths:
+        del INDEX[a]
+        if a in IDXSTAT:
+            del IDXSTAT[a]
+        if "--cached" not in args and (os.path.exists(a) or os.path.islink(a)):
+            os.remove(a)
+    save_index()
+
+
+def cmd_status() -> None:
+    in_repo()
+    load_index()
+    r = head_ref()
+    print("On branch " + (r[len("refs/heads/"):] if r.startswith("refs/heads/") else "HEAD"))
+    staged, unstaged, new = status()
+    for line in staged:
+        print(line[0] + "  " + line[2:])
+    for line in unstaged:
+        print(" " + line[0] + " " + line[2:])
+    for line in new:
+        print("?? " + line[2:])
+
+
+def cmd_commit(msg: str) -> None:
+    in_repo()
+    load_index()
+    staged, unstaged, new = status()
+    if len(staged) == 0:
+        print("nothing to commit")
+        raise SystemExit(1)
+    tree = index_tree()
+    parent = head_sha()
+    who = ident()
+    body = "tree " + tree + "\n"
+    if parent != "" and parent != ZEROS:
+        body += "parent " + parent + "\n"
+    body += "author " + who + "\ncommitter " + who + "\n\n" + msg + "\n"
+    sha = store_object("commit", body.encode("utf-8"))
+    r = head_ref()
+    if r:
+        write_ref(r, sha)
+    else:
+        write_text(gitfile("HEAD"), sha + "\n")
+    rname = r[len("refs/heads/"):] if r.startswith("refs/heads/") else "detached HEAD"
+    root = " (root-commit)" if parent == "" or parent == ZEROS else ""
+    print("[" + rname + root + " " + sha[:7] + "] " + msg.split("\n")[0])
+
+
+def fmt_time(ts: int) -> str:
+    """'Thu Dec  3 12:00:00 2026 +0000' (UTC), as git log prints"""
+    days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    d = ts // 86400
+    secs = ts % 86400
+    z = d + 719468                      # civil from days (Hinnant)
+    era = z // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    day = doy - (153 * mp + 2) // 5 + 1
+    mon = mp + (3 if mp < 10 else -9)
+    if mon <= 2:
+        y += 1
+    hh = secs // 3600
+    mm = secs % 3600 // 60
+    ss = secs % 60
+    return (days[(d + 3) % 7] + " " + months[mon - 1] + ("  " if day < 10 else " ") + str(day) + " " +
+            ("0" if hh < 10 else "") + str(hh) + ":" + ("0" if mm < 10 else "") + str(mm) + ":" +
+            ("0" if ss < 10 else "") + str(ss) + " " + str(y) + " +0000")
+
+
+def log_commits(tip: str) -> list[str]:
+    """the commits reachable from tip, newest first by committer time"""
+    seen: list[str] = []
+    frontier: list[str] = [tip]
+    while len(frontier):
+        best = ""
+        best_ts = -1
+        for s in frontier:
+            ts = commit_ts(parse_commit(s)[3])
+            if ts > best_ts:
+                best_ts = ts
+                best = s
+        del frontier[frontier.index(best)]
+        seen.append(best)
+        for p in parse_commit(best)[1]:
+            if p not in seen and p not in frontier:
+                frontier.append(p)
+    return seen
+
+
+def cmd_log(oneline: bool, name: str) -> None:
+    in_repo()
+    sha = peel(resolve(name))
+    if sha == "" or sha == ZEROS:
+        die("your current branch does not have any commits yet")
+    for s in log_commits(sha):
+        c = parse_commit(s)
+        if oneline:
+            print(s[:7] + " " + c[4].split("\n")[0])
+            continue
+        print("commit " + s)
+        print("Author: " + commit_who(c[2]))
+        print("Date:   " + fmt_time(commit_ts(c[2])))
+        print("")
+        for line in c[4].rstrip().split("\n"):
+            print("    " + line)
+        print("")
+
+
+def resolve_path(name: str) -> str:
+    """REV:PATH -> the blob's sha under the commit's tree"""
+    i = name.find(":")
+    if i < 0:
+        return ""
+    base: dict[str, list[str]] = {}
+    parse_tree(parse_commit(resolve(name[:i]))[0], "", base)
+    p = name[i + 1:]
+    return base[p][1] if p in base else ""
+
+
+def cmd_catfile(args: list[str]) -> None:
+    in_repo()
+    if len(args) != 2 or (args[0] != "-t" and args[0] != "-p" and args[0] != "-s"):
+        die("usage: git cat-file -t|-p|-s OBJECT")
+    sha = resolve_path(args[1])
+    if sha == "":
+        sha = resolve(args[1])
+    kind, data = read_object(sha)
+    if args[0] == "-t":
+        print(kind)
+    elif args[0] == "-s":
+        print(len(data))
+    elif kind == "tree":
+        i = 0
+        while i < len(data):
+            sp = bfind(data, b" ", i)
+            mode = data[i:sp].decode()
+            nul = bfind(data, b"\x00", sp)
+            name = data[sp + 1:nul].decode("utf-8")
+            tsha = data[nul + 1:nul + 21].hex()
+            print("0" * (6 - len(mode)) + mode + " " + ("tree" if mode == "40000" else "blob") + " " + tsha + "\t" + name)
+            i = nul + 21
+    else:
+        sys.stdout.write(data.decode("utf-8"))
+        sys.stdout.flush()
+
+
+def cmd_hashobject(args: list[str]) -> None:
+    in_repo()
+    write = "-w" in args
+    path = ""
+    for a in args:
+        if not a.startswith("-"):
+            path = a
+    if path == "":
+        die("usage: git hash-object [-w] FILE")
+    data = readb(path)
+    if write:
+        print(store_object("blob", data))
+    else:
+        print(obj_name("blob", data))
+
+
+def cmd_branch(args: list[str]) -> None:
+    in_repo()
+    if len(args) == 0:
+        cur = head_ref()
+        for r in sorted(all_refs()):
+            if not r.startswith("refs/heads/"):
+                continue
+            print(("* " if r == cur else "  ") + r[len("refs/heads/"):])
+        return
+    if args[0] == "-d" or args[0] == "-D":
+        if len(args) < 2:
+            die("branch -d needs a name")
+        name = args[1]
+        if head_ref() == "refs/heads/" + name:
+            die("cannot delete the current branch")
+        if not read_ref("refs/heads/" + name):
+            die("no branch " + name)
+        p = gitfile("refs/heads/" + name)
+        if os.path.exists(p):
+            os.remove(p)
+        drop_packed_ref("refs/heads/" + name)
+        print("Deleted branch " + name)
+        return
+    name = args[0]
+    if read_ref("refs/heads/" + name):
+        die("branch " + name + " already exists")
+    sha = head_sha()
+    if sha == "" or sha == ZEROS:
+        die("no commits yet")
+    write_ref("refs/heads/" + name, sha)
+
+
+def checkout_tree(tree: dict[str, list[str]]) -> None:
+    """make the worktree and the index look like tree"""
+    global INDEX, IDXSTAT
+    old = head_tree()
+    for p in tree:
+        check_path(p)
+        safe_parents(p)
+        parts = p.split("/")
+        for k in range(1, len(parts)):
+            if "/".join(parts[:k]) in tree:
+                err("overlapping tree paths")
+        if os.path.islink(p) and tree[p][0] != "120000":
+            err("refusing to write through symlink: " + p)
+    for p in changed_paths(old, tree):
+        safe_parents(p)
+        if p in tree:
+            if tree[p][0] == "120000":
+                if os.path.exists(p) or os.path.islink(p):
+                    os.remove(p)
+                d = os.path.dirname(p)
+                if d:
+                    os.makedirs(d, exist_ok=True)
+                os.symlink(blob_bytes(tree[p][1]).decode("utf-8"), p)
+            else:
+                writeb(p, blob_bytes(tree[p][1]))
+                os.chmod(p, 0o755 if tree[p][0] == "100755" else 0o644)
+        elif os.path.exists(p) or os.path.islink(p):
+            os.remove(p)
+            prune_dirs(p)
+    INDEX = {}
+    IDXSTAT = {}
+    for p in tree:
+        INDEX[p] = [tree[p][0], tree[p][1]]
+        if os.path.exists(p):
+            st = os.lstat(p)
+            IDXSTAT[p] = (st.st_size, int(st.st_mtime), st.st_ino)
+    save_index()
+
+
+def prune_dirs(p: str) -> None:
+    d = os.path.dirname(p)
+    while d and os.path.isdir(d) and len(os.listdir(d)) == 0:
+        os.rmdir(d)
+        d = os.path.dirname(d)
+
+
+def dirty_paths(staged: list[str], unstaged: list[str]) -> list[str]:
+    out: list[str] = []
+    for line in staged:
+        out.append(line[2:])
+    for line in unstaged:
+        out.append(line[2:])
+    return out
+
+
+def cmd_checkout(args: list[str]) -> None:
+    in_repo()
+    load_index()
+    if len(args) == 0:
+        die("checkout needs a branch name (-b makes one)")
+    create = args[0] == "-b"
+    name = args[-1]
+    if not valid_ref("refs/heads/" + name):
+        die("invalid branch name")
+    if create and read_ref("refs/heads/" + name):
+        die("branch " + name + " already exists")
+    if not create and not read_ref("refs/heads/" + name):
+        die("no branch " + name)
+    sha = read_ref("refs/heads/" + name) if not create else head_sha()
+    if head_ref() == "refs/heads/" + name and not create:
+        print("Already on '" + name + "'")
+        return
+    if create:
+        write_ref("refs/heads/" + name, sha)
+        write_text(gitfile("HEAD"), "ref: refs/heads/" + name + "\n")
+        print("Switched to a new branch '" + name + "'")
+        return
+    tree: dict[str, list[str]] = {}
+    parse_tree(parse_commit(sha)[0], "", tree)
+    staged, unstaged, new = status()
+    if len(staged):
+        die("staged changes: commit or unstage before checkout")
+    changed = changed_paths(head_tree(), tree)
+    clash: list[str] = []
+    for p in dirty_paths(staged, unstaged) + dirty_paths(new, []):
+        for target in changed:
+            if p == target or p.startswith(target + "/") or target.startswith(p + "/"):
+                clash.append(p)
+                break
+    if len(clash):
+        die("your local changes to " + ", ".join(clash) + " would be overwritten by checkout")
+    checkout_tree(tree)
+    write_text(gitfile("HEAD"), "ref: refs/heads/" + name + "\n")
+    print("Switched to branch '" + name + "'")
+
+
+def cmd_config(args: list[str]) -> None:
+    in_repo()
+    if len(args) == 1:
+        v = cfg_get(args[0], "")
+        if v == "":
+            raise SystemExit(1)
+        print(v)
+    elif len(args) == 2:
+        cfg_set(args[0], args[1])
+    else:
+        die("usage: git config KEY [VALUE]")
+
+
+def cmd_diff(args: list[str]) -> None:
+    in_repo()
+    load_index()
+    cached = False
+    rev = ""
+    for a in args:
+        if a == "--cached" or a == "--staged":
+            cached = True
+        elif not a.startswith("-"):
+            rev = a
+    idx: dict[str, list[str]] = {}
+    for p in INDEX:
+        idx[p] = INDEX[p]
+    if rev != "":                          # commit vs worktree
+        base: dict[str, list[str]] = {}
+        parse_tree(parse_commit(resolve(rev))[0], "", base)
+        maps_diff(base, work_map(), map_blobs(base), map_files(idx))
+        return
+    if cached:
+        ht = head_tree()
+        maps_diff(ht, idx, map_blobs(ht), map_blobs(idx))
+        return
+    wm = work_map()
+    maps_diff(idx, wm, map_blobs(idx), map_files(wm))
+
+
+def cmd_show(name: str) -> None:
+    in_repo()
+    sha = peel(resolve(name))
+    c = parse_commit(sha)
+    print("commit " + sha)
+    print("Author: " + commit_who(c[2]))
+    print("Date:   " + fmt_time(commit_ts(c[2])))
+    print("")
+    for line in c[4].rstrip().split("\n"):
+        print("    " + line)
+    print("")
+    tree: dict[str, list[str]] = {}
+    parse_tree(c[0], "", tree)
+    ptree: dict[str, list[str]] = {}
+    if len(c[1]):
+        parse_tree(parse_commit(c[1][0])[0], "", ptree)
+    maps_diff(ptree, tree, map_blobs(ptree), map_blobs(tree))
+
+
+# ---- HTTP ----
+
+def split_url(url: str) -> tuple[bool, str, int, str, str]:
+    """https?://[user:pass@]host[:port][/prefix] -> (tls, host, port, prefix, auth)"""
+    tls = url.startswith("https://")
+    if not tls and not url.startswith("http://"):
+        err(url + ": not an http:// or https:// URL")
+    rest = url[8:] if tls else url[7:]
+    slash = rest.find("/")
+    hostport = rest if slash < 0 else rest[:slash]
+    prefix = "" if slash < 0 else rest[slash:]
+    while prefix.endswith("/"):
+        prefix = prefix[:len(prefix) - 1]
+    auth = ""
+    at = hostport.find("@")
+    if at >= 0:
+        auth = hostport[:at]
+        hostport = hostport[at + 1:]
+    port = 443 if tls else 80
+    colon = hostport.find(":")
+    host = hostport
+    if colon >= 0:
+        host = hostport[:colon]
+        if not hostport[colon + 1:].isdigit():
+            err(url + ": a bad port")
+        port = int(hostport[colon + 1:])
+    return (tls, host, port, prefix, auth)
+
+
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def b64(data: bytes) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(data):
+        n = len(data) - i
+        if n > 3:
+            n = 3
+        v = 0
+        for k in range(n):
+            v = v * 256 + data[i + k]
+        v = v * (256 ** (3 - n))
+        for k in range(4):
+            if k <= n:
+                out.append(B64[v // (64 ** (3 - k)) % 64])
+            else:
+                out.append("=")
+        i += n
+    return "".join(out)
+
+
+def dechunk(b: bytes) -> bytes:
+    parts: list[bytes] = []
+    while True:
+        j = b.find(b"\r\n")
+        if j < 0:
+            err("the answer ends inside a chunk")
+        t = b[:j].decode().split(";")[0].strip().lower()
+        n = 0
+        for c in t:
+            d = HEX.find(c)
+            if d < 0:
+                err("a bad chunk size in the answer")
+            n = n * 16 + d
+        if n == 0:
+            return b"".join(parts)
+        parts.append(b[j + 2:j + 2 + n])
+        b = b[j + 4 + n:]
+
+
+def http(method: str, url: str, path: str, ctype: str, body: bytes) -> tuple[int, bytes]:
+    """one request, the whole answer read: (status, payload)"""
+    tls, host, port, prefix, auth = split_url(url)
+    try:
+        sock = socket.create_connection((host, port), 120)
+    except OSError as e:
+        err("cannot reach " + host + ": " + str(e))
+        return (0, b"")
+    if tls:
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    hosthdr = host if port == (443 if tls else 80) else host + ":" + str(port)
+    ah = "Authorization: Basic " + b64(auth.encode()) + "\r\n" if auth else ""
+    head = (method + " " + prefix + path + " HTTP/1.1\r\nHost: " + hosthdr + "\r\n" +
+            "Accept-Encoding: identity\r\nConnection: close\r\n" + ah)
+    if method == "POST":
+        head += "Content-Type: " + ctype + "\r\nContent-Length: " + str(len(body)) + "\r\n"
+    head += "\r\n"
+    sock.sendall(head.encode() + (body if method == "POST" else b""))
+    parts: list[bytes] = []
+    while True:
+        part = sock.recv(65536)
+        if part == b"":
+            break
+        parts.append(part)
+    sock.close()
+    data = b"".join(parts)
+    end = data.find(b"\r\n\r\n")
+    if end < 0:
+        err("the server closed without an answer")
+        return (0, b"")
+    lines = data[:end].decode("ascii").split("\r\n")
+    words = lines[0].split()
+    if len(words) < 2 or not words[1].isdigit():
+        err("not an HTTP answer: " + lines[0])
+        return (0, b"")
+    payload = data[end + 4:]
+    for hline in lines[1:]:
+        if hline.lower().replace(" ", "") == "transfer-encoding:chunked":
+            payload = dechunk(payload)
+    return (int(words[1]), payload)
+
+
+# ---- the smart protocol (version 0) ----
+
+def pkt(s: bytes) -> bytes:
+    n = len(s) + 4
+    return (HEX[n // 4096] + HEX[n // 256 % 16] + HEX[n // 16 % 16] + HEX[n % 16]).encode() + s
+
+
+def pkt_read(data: bytes, i: int) -> tuple[bytes, int]:
+    """the line at i, or (b"", i+4) at a flush, (b"", -1) at the end"""
+    if i + 4 > len(data):
+        return (b"", -1)
+    n = hexv(data[i:i + 4].decode())
+    if n == 0:
+        return (b"", i + 4)
+    return (data[i + 4:i + n], i + n)
+
+
+def info_refs(url: str, service: str) -> tuple[dict[str, str], str]:
+    """the server's refs: (name -> sha, HEAD's target)"""
+    st, data = http("GET", url, "/info/refs?service=git-" + service, "", b"")
+    if st == 401:
+        err("the server asks for credentials: put them in the URL (http://user:pass@host/...) or GIT_CREDENTIALS")
+    if st != 200:
+        err("info/refs: HTTP " + str(st))
+    refs: dict[str, str] = {}
+    head = ""
+    caps: list[str] = []
+    i = 0
+    first = True
+    while i >= 0 and i < len(data):
+        line, i = pkt_read(data, i)
+        if i < 0 or line == b"":
+            continue
+        if first:
+            first = False
+            if line.startswith(b"#"):
+                continue
+        nul = bfind(line, b"\x00", 0)
+        if nul >= 0:
+            caps = line[nul + 1:].decode().split(" ")
+            line = line[:nul]
+        sp = line.find(b" ")
+        if sp < 0:
+            continue
+        name = line[sp + 1:].decode()
+        if name.endswith("\n"):
+            name = name[:-1]
+        sha = line[:sp].decode().lower()
+        check_sha(sha)
+        ref = name[:-3] if name.endswith("^{}") else name
+        if name != "capabilities^{}" and ref != "HEAD" and not valid_ref(ref):
+            err("invalid advertised refname")
+        if not name.endswith("^{}"):
+            refs[name] = sha
+    for c in caps:
+        if c.startswith("symref=HEAD:"):
+            head = c[len("symref=HEAD:"):].strip()
+            if not valid_ref(head):
+                err("invalid HEAD symref")
+    return (refs, head)
+
+
+def fetch_pack(url: str, wants: list[str]) -> bytes:
+    """POST git-upload-pack: the pack of the wanted tips"""
+    body: list[bytes] = []
+    for k in range(len(wants)):
+        body.append(pkt(("want " + wants[k] + (" ofs-delta\n" if k == 0 else "\n")).encode()))
+    body.append(b"0000")
+    body.append(pkt(b"done\n"))
+    st, data = http("POST", url, "/git-upload-pack", "application/x-git-upload-pack-request", b"".join(body))
+    if st != 200:
+        err("git-upload-pack: HTTP " + str(st))
+    i = 0
+    while i >= 0 and i < len(data):
+        line, ni = pkt_read(data, i)
+        if ni < 0:
+            break
+        if line.startswith(b"NAK"):
+            return data[ni:]
+        if line == b"" or line.startswith(b"ACK"):
+            i = ni
+            continue
+        break
+    err("the upload-pack answer has no pack")
+    return b""
+
+
+def explode_pack(pack: bytes) -> int:
+    """a fetched pack is kept as it came under objects/pack; its count"""
+    read_pack(pack)
+    save_pack(pack, "f")
+    return u32(pack, 8)
+
+
+def reachable(tips: list[str]) -> set[str]:
+    """the objects the tips' history uses (commits, trees, blobs)"""
+    seen: set[str] = set()
+    todo = list(tips)
+    while len(todo):
+        sha = todo.pop()
+        if sha in seen:
+            continue
+        seen.add(sha)
+        kind, data = read_object(sha)
+        if kind == "commit":
+            c = parse_commit(sha)
+            todo.append(c[0])
+            for p in c[1]:
+                todo.append(p)
+        elif kind == "tag":
+            target = data.decode("utf-8").split("\n")[0]
+            if not target.startswith("object "):
+                err("invalid tag")
+            check_sha(target[7:])
+            todo.append(target[7:])
+        elif kind == "tree":
+            i = 0
+            while i < len(data):
+                sp = bfind(data, b" ", i)
+                nul = bfind(data, b"\x00", sp)
+                todo.append(data[nul + 1:nul + 21].hex())
+                i = nul + 21
+    return seen
+
+
+def make_pack(shas: list[str]) -> bytes:
+    """a whole (undeltified) pack of the named objects"""
+    items: list[tuple[str, bytes]] = []
+    for sha in shas:
+        items.append(read_object(sha))
+    return pack_of(items)
+
+
+def cred_url(url: str) -> str:
+    """url with credentials from config or GIT_CREDENTIALS when it has none"""
+    tls, host, port, prefix, auth = split_url(url)
+    if auth != "":
+        return url
+    env = os.environ.get("GIT_CREDENTIALS", cfg_get("http.credentials", ""))
+    if env == "":
+        return url
+    scheme = "https://" if tls else "http://"
+    p = "" if port == (443 if tls else 80) else ":" + str(port)
+    return scheme + env + "@" + host + p + prefix
+
+
+def public_url(url: str) -> str:
+    """url without the userinfo, for storing in .git/config"""
+    tls, host, port, prefix, auth = split_url(url)
+    scheme = "https://" if tls else "http://"
+    p = "" if port == (443 if tls else 80) else ":" + str(port)
+    return scheme + host + p + prefix
+
+
+def is_ancestor(a: str, b: str) -> bool:
+    """is commit a in b's history"""
+    if a == b:
+        return True
+    seen: set[str] = set()
+    todo = [b]
+    while len(todo):
+        s = todo.pop()
+        if s == a:
+            return True
+        if s in seen:
+            continue
+        seen.add(s)
+        for p in parse_commit(s)[1]:
+            todo.append(p)
+    return False
+
+
+def cmd_clone(args: list[str]) -> None:
+    url = ""
+    dest = ""
+    for a in args:
+        if a.startswith("-"):
+            continue
+        if url == "":
+            url = a
+        else:
+            dest = a
+    if url == "":
+        die("usage: git clone URL [DIR]")
+    url = cred_url(url)
+    if dest == "":
+        dest = rstrip_s(url, "/").split("/")[-1]
+        if dest.endswith(".git"):
+            dest = dest[:len(dest) - 4]
+    refs, head = info_refs(url, "upload-pack")
+    if len(refs) == 0:
+        err("the remote has no refs")
+    if head == "":
+        head = "refs/heads/main" if "refs/heads/main" in refs else "refs/heads/master"
+    if head not in refs:
+        head = sorted(refs)[0]
+    if os.path.exists(dest):
+        die(dest + ": path already exists")
+    init_repo(dest)
+    wants: list[str] = []
+    for r in refs:
+        if r.startswith("refs/heads/") or r.startswith("refs/tags/"):
+            if refs[r] not in wants:
+                wants.append(refs[r])
+    saved = os.getcwd()
+    os.chdir(dest)
+    n = explode_pack(fetch_pack(url, wants))
+    branch = head[len("refs/heads/"):] if head.startswith("refs/heads/") else "main"
+    for r in refs:
+        if r.startswith("refs/heads/"):
+            write_ref("refs/remotes/origin/" + r[len("refs/heads/"):], refs[r])
+        if r.startswith("refs/tags/"):
+            write_ref(r, refs[r])
+    # the checkout comes first: once HEAD names the new branch,
+    # head_tree() would already be this tree and nothing would be written
+    load_index()
+    tree: dict[str, list[str]] = {}
+    parse_tree(parse_commit(refs[head])[0], "", tree)
+    checkout_tree(tree)
+    write_ref("refs/heads/" + branch, refs[head])
+    write_text(gitfile("HEAD"), "ref: refs/heads/" + branch + "\n")
+    cfg_set("remote.origin.url", public_url(url))
+    cfg_set("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    cfg_set("branch." + branch + ".remote", "origin")
+    cfg_set("branch." + branch + ".merge", head)
+    print("Cloned into '" + dest + "' (" + str(n) + " objects, branch " + branch + ")")
+    os.chdir(saved)
+
+
+def cmd_fetch(name: str) -> None:
+    in_repo()
+    url = cred_url(remote_url(name))
+    refs, head = info_refs(url, "upload-pack")
+    wants: list[str] = []
+    for r in refs:
+        if (r.startswith("refs/heads/") or r.startswith("refs/tags/")) and refs[r] not in wants:
+            wants.append(refs[r])
+    if len(wants) == 0:
+        print("no refs on " + name)
+        return
+    for r in refs:
+        if r.startswith("refs/tags/") and read_ref(r) not in ["", refs[r]]:
+            err("fetch would clobber tag " + r)
+    n = explode_pack(fetch_pack(url, wants))
+    lines: list[str] = []
+    for r in sorted(refs):
+        if r.startswith("refs/heads/"):
+            write_ref("refs/remotes/" + name + "/" + r[len("refs/heads/"):], refs[r])
+            lines.append(refs[r] + "\t\tbranch '" + r[len("refs/heads/"):] + "' of " + public_url(url))
+        if r.startswith("refs/tags/"):
+            write_ref(r, refs[r])
+    write_text(gitfile("FETCH_HEAD"), "\n".join(lines) + "\n")
+    print("fetched " + str(n) + " objects from " + name)
+
+
+def remote_url(name: str) -> str:
+    u = cfg_get("remote." + name + ".url", "")
+    if u == "":
+        err("no remote " + name)
+    return u
+
+
+def cmd_pull(name: str) -> None:
+    in_repo()
+    cur = head_ref()
+    if cur == "":
+        die("pull on a detached HEAD")
+    load_index()
+    staged, unstaged, new = status()
+    if len(staged):
+        die("staged changes: commit or unstage before pull")
+    cmd_fetch(name)
+    branch = cur[len("refs/heads/"):]
+    merge = cfg_get("branch." + branch + ".merge", "")
+    if merge == "":
+        die("the branch has no remote (branch." + branch + ".merge)")
+    their = read_ref("refs/remotes/" + name + "/" + merge[len("refs/heads/"):])
+    if their == "":
+        die("no such branch on " + name)
+    load_index()
+    mine = read_ref(cur)
+    if mine == their:
+        print("Already up to date.")
+        return
+    if mine != "" and mine != ZEROS and not is_ancestor(mine, their):
+        die("not a fast-forward")
+    old: dict[str, list[str]] = {}
+    if mine != "" and mine != ZEROS:
+        parse_tree(parse_commit(mine)[0], "", old)
+    tree: dict[str, list[str]] = {}
+    parse_tree(parse_commit(their)[0], "", tree)
+    staged, unstaged, new = status()
+    changed = changed_paths(old, tree)
+    clash: list[str] = []
+    for p in dirty_paths(staged, unstaged) + dirty_paths(new, []):
+        for target in changed:
+            if p == target or p.startswith(target + "/") or target.startswith(p + "/"):
+                clash.append(p)
+                break
+    if len(clash):
+        die("your local changes to " + ", ".join(clash) + " would be overwritten by pull")
+    checkout_tree(tree)
+    write_ref(cur, their)
+    print("Updated " + (mine[:7] if mine else "empty") + ".." + their[:7])
+
+
+def cmd_push(args: list[str]) -> None:
+    in_repo()
+    name = "origin"
+    refname = ""
+    if len(args) == 2:
+        name = args[0]
+        refname = "refs/heads/" + args[1]
+    elif len(args) == 1:
+        if cfg_get("remote." + args[0] + ".url", "") != "" or args[0] == "origin":
+            name = args[0]
+        else:
+            refname = "refs/heads/" + args[0]
+    if not valid_ref("refs/remotes/" + name + "/check"):
+        die("invalid remote name")
+    if refname == "":
+        refname = head_ref()
+    if refname == "":
+        die("push on a detached HEAD")
+    mine = read_ref(refname)
+    if mine == "":
+        die("the branch " + refname + " has no commits")
+    url = cred_url(remote_url(name))
+    refs, head = info_refs(url, "receive-pack")
+    their = refs.get(refname, ZEROS)
+    if their == mine:
+        print("Everything up-to-date")
+        return
+    if their != ZEROS:
+        kind, data = read_packed(their)
+        if kind == "":
+            err("the remote's " + refname + " (" + their[:7] + ") is not here: fetch first")
+        if not is_ancestor(their, mine):
+            die("push refused: " + refname + " is not a fast-forward")
+    base: list[str] = []
+    if their != ZEROS:
+        base.append(their)
+    send = sorted(reachable([mine]) - reachable(base))
+    pack = make_pack(send)
+    body = pkt((their + " " + mine + " " + refname).encode() + b"\x00 report-status\n") + b"0000" + pack
+    st, data = http("POST", url, "/git-receive-pack", "application/x-git-receive-pack-request", body)
+    if st != 200:
+        err("git-receive-pack: HTTP " + str(st))
+    i = 0
+    ok = False
+    detail = ""
+    while i >= 0 and i < len(data):
+        line, ni = pkt_read(data, i)
+        if ni < 0:
+            break
+        i = ni
+        if line == b"":
+            continue
+        t = line.decode("utf-8").rstrip()
+        if t.startswith("unpack"):
+            if t != "unpack ok":
+                err("the remote could not unpack: " + t)
+            ok = True
+        elif t.startswith("ok ") or t.startswith("ng "):
+            if t.startswith("ng "):
+                err("the remote refused " + refname + ": " + t)
+            detail = t
+    if not ok:
+        err("the receive-pack answer was empty" + (" (" + detail + ")" if detail else ""))
+    print("To " + public_url(url))
+    print("   " + their[:7] + ".." + mine[:7] + "  " + refname + " -> " + refname)
+    write_ref("refs/remotes/" + name + "/" + refname[len("refs/heads/"):], mine)
+
+
+def usage() -> None:
+    print("""usage: git COMMAND
+  init [DIR]                    an empty repository
+  add [-A] FILE|DIR ...         stage files
+  rm [-f] [--cached] FILE ...   unstage (and unless --cached, remove) files
+  status                        staged, unstaged and untracked files
+  commit -m MSG                 commit the index
+  log [--oneline] [COMMIT]      the history
+  diff [--cached] [COMMIT]      worktree vs index, index vs HEAD, or worktree vs COMMIT
+  show [COMMIT]                 a commit and its diff
+  cat-file -t|-p|-s OBJECT      an object's kind, contents or size
+  hash-object [-w] FILE         a file's blob name (and store it)
+  branch [NAME] | branch -d N   list, create or delete branches
+  checkout [-b] NAME            switch branches
+  config KEY [VALUE]            get or set .git/config
+  clone URL [DIR]               clone over smart HTTP
+  fetch [REMOTE]                fetch a remote's objects and refs
+  pull [REMOTE]                 fetch and fast-forward
+  push [REMOTE] [BRANCH]        push a branch over smart HTTP""")
+    raise SystemExit(2)
+
+
+def check_args(cmd: str, args: list[str]) -> None:
+    options: dict[str, list[str]] = {
+        "init": [], "add": ["-A", "--all"], "rm": ["-f", "--cached"],
+        "status": [], "commit": ["-m"], "log": ["--oneline"],
+        "diff": ["--cached", "--staged"], "show": [], "cat-file": ["-t", "-p", "-s"],
+        "hash-object": ["-w"], "branch": ["-d", "-D"], "checkout": ["-b"],
+        "config": ["--get"], "clone": [], "fetch": [], "pull": [], "push": []}
+    bounds: dict[str, tuple[int, int]] = {
+        "init": (0, 1), "add": (0, 100000), "rm": (1, 100000), "status": (0, 0),
+        "commit": (0, 0), "log": (0, 1), "diff": (0, 1), "show": (0, 1),
+        "cat-file": (1, 1), "hash-object": (1, 1), "branch": (0, 1),
+        "checkout": (1, 1), "config": (1, 2), "clone": (1, 2),
+        "fetch": (0, 1), "pull": (0, 1), "push": (0, 2)}
+    if cmd not in options:
+        return
+    count = 0
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if cmd == "commit" and a.startswith("-m"):
+            if a == "-m":
+                i += 1
+                if i == len(args):
+                    die("-m needs a message")
+        elif a.startswith("-"):
+            if a not in options[cmd]:
+                die("unsupported " + cmd + " option: " + a)
+        else:
+            count += 1
+        i += 1
+    low, high = bounds[cmd]
+    if count < low or count > high:
+        die("unsupported arguments for " + cmd)
+    if cmd == "add" and len(args) == 0:
+        die("add needs paths or -A")
+    if cmd == "checkout" and len(args) != (2 if "-b" in args else 1):
+        die("usage: git checkout [-b] NAME")
+    if cmd == "branch" and len(args) > 1 and (len(args) != 2 or args[0] not in ["-d", "-D"]):
+        die("usage: git branch [NAME] | branch -d NAME")
+    if cmd == "branch" and len(args) == 1 and args[0].startswith("-"):
+        die("branch deletion needs a name")
+    if cmd == "config" and "--get" in args and (len(args) != 2 or args[0] != "--get"):
+        die("usage: git config --get KEY")
+    if cmd == "cat-file" and (len(args) != 2 or args[0] not in ["-t", "-p", "-s"]):
+        die("usage: git cat-file -t|-p|-s OBJECT")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) == 0:
+        usage()
+    cmd = args[0]
+    rest = args[1:]
+    try:
+        check_args(cmd, rest)
+        if cmd == "init":
+            cmd_init(rest)
+        elif cmd == "add":
+            cmd_add(rest)
+        elif cmd == "rm":
+            cmd_rm(rest)
+        elif cmd == "status":
+            cmd_status()
+        elif cmd == "commit":
+            msg = ""
+            k = 0
+            while k < len(rest):
+                if rest[k] == "-m" and k + 1 < len(rest):
+                    msg = rest[k + 1] if msg == "" else msg + "\n\n" + rest[k + 1]
+                    k += 2
+                    continue
+                if rest[k].startswith("-m"):
+                    msg = rest[k][2:]
+                    k += 1
+                    continue
+                k += 1
+            if msg == "":
+                die("commit needs -m MSG (no editor in this git)")
+            cmd_commit(msg)
+        elif cmd == "log":
+            rev = "HEAD"
+            for a in rest:
+                if a != "--oneline":
+                    rev = a
+            cmd_log("--oneline" in rest, rev)
+        elif cmd == "diff":
+            cmd_diff(rest)
+        elif cmd == "show":
+            cmd_show(rest[0] if len(rest) else "HEAD")
+        elif cmd == "cat-file":
+            cmd_catfile(rest)
+        elif cmd == "hash-object":
+            cmd_hashobject(rest)
+        elif cmd == "branch":
+            cmd_branch(rest)
+        elif cmd == "checkout":
+            cmd_checkout(rest)
+        elif cmd == "config":
+            if len(rest) and rest[0] == "--get":
+                rest = rest[1:]
+            cmd_config(rest)
+        elif cmd == "clone":
+            cmd_clone(rest)
+        elif cmd == "fetch":
+            cmd_fetch(rest[0] if len(rest) else "origin")
+        elif cmd == "pull":
+            cmd_pull(rest[0] if len(rest) else "origin")
+        elif cmd == "push":
+            cmd_push(rest)
+        elif cmd == "help" or cmd == "--help" or cmd == "-h":
+            usage()
+        else:
+            die(cmd + ": not a git command")
+    except GitError as e:
+        die(str(e))
+    except IndexError:
+        die("truncated object or pack")
+    except zlib.error as e:
+        die(str(e))
+    except OSError as e:
+        die(str(e))
+    except ValueError as e:
+        die(str(e))
+    return 0
+
+
+sys.exit(main())

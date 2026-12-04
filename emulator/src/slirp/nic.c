@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <signal.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #define RXQ     256               /* frames waiting for an armed buffer */
 #define MAXFD   1024
@@ -80,6 +86,31 @@ static void enqueue(void *ctx, const uint8_t *f, int len)
     if (n->armed) kick(n, 1);
 }
 
+/* kill -USR1 asks (from a signal handler: only the flag); the gateway
+ * thread, awake at least once a second, writes the file */
+static volatile sig_atomic_t dump_req;
+void nic_dump_request(void) { dump_req = 1; }
+
+static void dump(Net *n)
+{
+    char path[1024];
+    const char *t = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!t || !*t) t = getenv("TEMP");
+    int pid = _getpid();
+#else
+    int pid = getpid();
+#endif
+    snprintf(path, sizeof path, "%s/trivm-%d-net.txt", t && *t ? t : "/tmp", pid);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "at %.0f ms; frames for the guest queued %d of %d, guest buffer %s, kick %d\n",
+            slirp_now(), n->qn, RXQ, n->armed ? "armed" : "not armed", n->kick);
+    tcp_dump(n->s, f);
+    fclose(f);
+    fprintf(stderr, "\n[trivm: network state in %s]\n", path);
+}
+
 static void *gw_thread(void *arg)
 {
     Net *n = arg;
@@ -97,6 +128,7 @@ static void *gw_thread(void *arg)
         if (pfd[0].revents) host_drain(n->wake[0]);
         pthread_mutex_lock(&n->mu);
         if (!n->stop) slirp_poll(n->s, pfd + 1, k);
+        if (dump_req && !n->stop) { dump_req = 0; dump(n); }
         pthread_mutex_unlock(&n->mu);
     }
 }

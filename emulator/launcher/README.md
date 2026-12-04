@@ -8,6 +8,12 @@ fetches the one of this release.
 
 ## Start
 
+The installer does all of this, and puts `trinix` on the PATH:
+`curl -fsSL https://trinixos.com/install.sh | sh` on macOS and Linux,
+`irm https://trinixos.com/install.ps1 | iex` in PowerShell on Windows
+(install.sh and install.ps1 in the source tree). By hand, from this
+archive's folder:
+
 macOS and Linux:
 
     ./trinix init            # fetch and check the trivm disk of this release
@@ -26,6 +32,29 @@ emulator at once. Your disk is kept between runs: in
 `~/.local/share/trinix` on Linux, `%LOCALAPPDATA%\trinix` on Windows.
 `trinix where` shows the paths; `trinix help` every option.
 
+## Update
+
+    trinix update            # the newest release, when it is newer than this one
+
+On an installed trinix (the installer's `~/.trinix` or
+`%LOCALAPPDATA%\trinix`) it fetches the new release's archive for this
+machine, checks it as the installer does and puts it beside this one,
+which stays; `trinix` then runs the new one. `--version V` (on Windows
+`-Version V`) asks for a given release. From an unpacked archive it
+only says what is new: unpack the new archive, or install with the
+installer. Your disk stays as it is; inside trinix, `sysupdate`
+updates the base system on it.
+
+## A bigger disk
+
+    trinix grow              # as many inodes as a new disk has (19683; riscv64 16384)
+    trinix grow --blocks N   # and N blocks
+
+With trinix shut down. A disk made before 0.1.0-rc.18 has 2187 inodes
+(riscv64: 4096), which two base trees nearly fill: run `trinix grow`
+once, after `trinix update`, before the next `sysupdate` or `mkjail`.
+The disk is grown in a copy beside it, which then takes its place.
+
 ## Checking a download
 
 Every release file is listed in SHA256SUMS, signed with the release
@@ -34,8 +63,8 @@ key (release.pub here, and on https://trinixos.com):
     minisign -Vm SHA256SUMS -p release.pub
     shasum -a 256 -c SHA256SUMS --ignore-missing
 
-`trinix init` checks the SHA-256 of the image it fetches, and on macOS
-and Linux the signature too when minisign is installed.
+`trinix init` and `trinix update` check the SHA-256 of what they fetch,
+and on macOS and Linux the signature too when minisign is installed.
 
 ## More
 

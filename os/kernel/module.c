@@ -25,7 +25,7 @@ struct modreq { long base, image, len, name, init, fini; };   /* lib/arch/trivm/
 /* modalloc(trytes): memory for a module, the kernel address it runs at */
 long sys_modalloc(long n)
 {
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (n <= 0 || n > 1000 * PAGE) return -EINVAL;
     for (int i = 0; i < NMOD; i++) {
         if (mods[i].state) continue;
@@ -51,7 +51,7 @@ long sys_modload(long va)
 {
     struct modreq r;
     struct kmod *m = 0;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (copyin(cur, (char *)&r, va, sizeof r) < 0) return -EFAULT;
     for (int i = 0; i < NMOD; i++)
         if (mods[i].state == 1 && mods[i].base == r.base) m = &mods[i];
@@ -79,7 +79,7 @@ long sys_modload(long va)
 long sys_modunload(long va)
 {
     char name[16];
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (copyinstr(cur, name, va, sizeof name) < 0) return -EFAULT;
     for (int i = 0; i < NMOD; i++) {
         struct kmod *m = &mods[i];

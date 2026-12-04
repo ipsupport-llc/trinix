@@ -43,10 +43,26 @@ int host_in_tty(void) { return isatty(STDIN_FILENO); }
 int host_out_tty(void) { return isatty(STDOUT_FILENO); }
 int host_tty_is_raw(void) { return raw_on; }
 
+/* the output's ONLCR, taken over by host_con_init (host.h) */
+static tcflag_t out_oflag;
+static int out_owned, out_cr;
+
+void host_out_cooked(void)
+{
+    struct termios t;
+    if (!out_owned || tcgetattr(STDOUT_FILENO, &t)) return;
+    fflush(stdout);
+    t.c_oflag = out_oflag;
+    tcsetattr(STDOUT_FILENO, TCSANOW, &t);     /* not TCSADRAIN: a reader that stopped reading would hold us */
+}
+
+int host_out_cr(void) { return out_cr; }
+
 static void tty_restore(void)
 {
     if (before) before();
     if (raw_on) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    host_out_cooked();      /* last: stdin's saved modes may be the same terminal's, taken after */
 }
 
 static void on_sig(int s) { tty_restore(); signal(s, SIG_DFL); raise(s); }
@@ -78,8 +94,30 @@ void host_tty_raw(int vmin0, void (*before_restore)(void))
 static int in_fl = -1;
 static void con_restore(void) { if (in_fl >= 0) fcntl(STDIN_FILENO, F_SETFL, in_fl); }
 
+/* stdout a terminal: its own LF -> CR LF off, so a guest's bare LF stays
+ * one; the emulator writes the CR when the guest's console asks for it */
+static void out_init(void)
+{
+    struct termios t;
+    if (out_cr || !isatty(STDOUT_FILENO) || tcgetattr(STDOUT_FILENO, &t)) return;
+    out_oflag = t.c_oflag;
+    if ((t.c_oflag & OPOST) && (t.c_oflag & ONLCR)) {
+        t.c_oflag &= ~ONLCR;
+        if (tcsetattr(STDOUT_FILENO, TCSANOW, &t)) return;
+        out_owned = 1;
+        atexit(host_out_cooked);
+        if (!raw_on) {                  /* host_tty_raw did not: give it back on a signal too */
+            signal(SIGTERM, on_sig);
+            signal(SIGHUP, on_sig);
+            signal(SIGINT, on_sig);
+        }
+    }
+    out_cr = 1;
+}
+
 void host_con_init(void)
 {
+    out_init();
     if (in_fl >= 0) return;
     in_fl = fcntl(STDIN_FILENO, F_GETFL);
     if (in_fl < 0) return;
@@ -255,3 +293,14 @@ int host_dns(uint32_t *ip)
 }
 
 int host_rename(const char *from, const char *to) { return rename(from, to); }
+
+/* macOS's fsync leaves the writes in the drive's own cache; F_FULLFSYNC
+ * flushes that too. A file system without it gets fsync */
+int host_fsync(FILE *f)
+{
+    if (fflush(f) != 0) return 0;
+#ifdef F_FULLFSYNC
+    if (fcntl(fileno(f), F_FULLFSYNC) == 0) return 1;
+#endif
+    return fsync(fileno(f)) == 0;
+}

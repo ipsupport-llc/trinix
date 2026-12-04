@@ -1,8 +1,10 @@
 /* tlmtok.c - loading a TLM1 model (<tnn.h>, nn/trilm/convert.py writes
  * it) and its tokenizer: GPT-NeoX byte-level BPE. nn/trilm/tlm.py does
- * the same on the host. Text is a Tryton/trinix string: one code point
- * per tryte. */
+ * the same on the host. The tokenizer works on code points: on trivm a
+ * string is one code point per tryte, on a byte machine it is UTF-8
+ * text (docs/TRYTON.md), decoded here and encoded back in piece(). */
 #include <tnn.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,18 +14,54 @@
 #define HDR 64
 #define NCLS 9842                      /* character classes for code points 0..9841 */
 
-static int rdw(int fd, void *p, long words)
+/* words from the model file in this machine's form (<tnn.h>): on
+ * trivm the file's trytes are the words in memory already; on a byte
+ * machine each word is 8 bytes of BCT (2 bits a trit, the trit codes
+ * 1 and 2 for +1 and -1), decoded here a trit at a time */
+int tlm_rdw(int fd, long *p, long words)
 {
-    char *c = p;
-    long n = words * 3;
+    char *c = (char *)p;
+    long n = words * TLM_WBYTES;
     while (n > 0) {
         long k = read(fd, c, n);
         if (k <= 0) return -1;
         c += k;
         n -= k;
     }
+#ifndef __trivm__
+    for (long i = 0; i < words; i++) {
+        unsigned char *b = (unsigned char *)p + 8 * i;
+        unsigned long u = 0;
+        long v = 0, pw = 1;
+        for (int j = 7; j >= 0; j--) u = u * 256 + b[j];   /* u now holds b[0..7] over p[i] */
+        for (int j = 0; j < 27; j++, pw *= 3) {
+            unsigned long code = u % 4;
+            u /= 4;
+            if (code == 1) v += pw;
+            else if (code == 2) v -= pw;
+        }
+        p[i] = v;
+    }
+#endif
     return 0;
 }
+
+/* tryte k of a word: its balanced 9-trit field (the fields pack
+ * 3 tryte values a word in the file: embeddings, token bytes,
+ * character classes) */
+long tlm_tryte(long w, int k)
+{
+    for (;;) {
+        long r = w % 19683;            /* 3^9 */
+        if (r > 9841) r -= 19683;
+        else if (r < -9841) r += 19683;
+        if (!k) return r;
+        k--;
+        w = (w - r) / 19683;
+    }
+}
+
+#define rdw(fd, p, words) tlm_rdw(fd, (long *)(p), words)
 
 static long *rdnew(int fd, long words, int *bad)
 {
@@ -31,6 +69,91 @@ static long *rdnew(int fd, long words, int *bad)
     if (!p || rdw(fd, p, words) < 0) *bad = 1;
     return p;
 }
+
+/* n values packed 3 trytes a word in the file (token bytes and
+ * character classes, each 0..255) as n unsigned chars */
+static unsigned char *rdtrytes(int fd, long n, int *bad)
+{
+    long *w = rdnew(fd, (n + 2) / 3, bad);
+    unsigned char *p = malloc(n ? n : 1);
+    if (!p) *bad = 1;
+    if (!*bad)
+        for (long i = 0; i < n; i++) p[i] = (unsigned char)tlm_tryte(w[i / 3], (int)(i % 3));
+    free(w);
+    return p;
+}
+
+#ifndef __trivm__
+static int rdbytes(int fd, unsigned char *p, long n)
+{
+    while (n > 0) {
+        long k = read(fd, p, n);
+        if (k <= 0) return -1;
+        p += k;
+        n -= k;
+    }
+    return 0;
+}
+
+/* a ternary matrix read straight from its BCT bytes to one signed
+ * char a trit (rows * cols), in blocks of rows: 2 bits a trit in
+ * each 8-byte word, codes 1 and 2 for +1 and -1 (<tnn.h>) */
+#define RD8ROWS 512
+
+static signed char *rdmat8(int fd, long rows, long cols, int *bad)
+{
+    long nw = (cols + 26) / 27;
+    signed char *p = malloc(rows * cols ? rows * cols : 1);
+    unsigned char *buf = malloc(nw * 8 * RD8ROWS ? nw * 8 * RD8ROWS : 1);
+    if (!p || !buf) *bad = 1;
+    for (long r0 = 0; r0 < rows && !*bad; r0 += RD8ROWS) {
+        long nr = rows - r0 < RD8ROWS ? rows - r0 : RD8ROWS;
+        if (rdbytes(fd, buf, nr * nw * 8) < 0) { *bad = 1; break; }
+        for (long r = 0; r < nr; r++)
+            for (long c = 0; c < nw; c++) {
+                unsigned char *b = buf + (r * nw + c) * 8;
+                unsigned long u = 0;
+                for (int j = 7; j >= 0; j--) u = u * 256 + b[j];
+                for (long k = 0; k < 27 && c * 27 + k < cols; k++) {
+                    unsigned long code = u % 4;
+                    u /= 4;
+                    p[(r0 + r) * cols + c * 27 + k] = (signed char)(code == 1 ? 1 : code == 2 ? -1 : 0);
+                }
+            }
+    }
+    free(buf);
+    return p;
+}
+
+/* the head the same way, its hplanes planes summed into one value a
+ * signed char (hplanes <= 5, so |value| <= 121; the caller keeps the
+ * packed form for more) */
+static signed char *rdhead8(int fd, long vocab, long dim, long hplanes, int *bad)
+{
+    long nw = (dim + 26) / 27, pw = 1;
+    signed char *p = calloc(vocab * dim ? vocab * dim : 1, 1);
+    unsigned char *buf = malloc(nw * 8 * RD8ROWS ? nw * 8 * RD8ROWS : 1);
+    if (!p || !buf) *bad = 1;
+    for (long i = 0; i < hplanes && !*bad; i++, pw *= 3)
+        for (long r0 = 0; r0 < vocab && !*bad; r0 += RD8ROWS) {
+            long nr = vocab - r0 < RD8ROWS ? vocab - r0 : RD8ROWS;
+            if (rdbytes(fd, buf, nr * nw * 8) < 0) { *bad = 1; break; }
+            for (long r = 0; r < nr; r++)
+                for (long c = 0; c < nw; c++) {
+                    unsigned char *b = buf + (r * nw + c) * 8;
+                    unsigned long u = 0;
+                    for (int j = 7; j >= 0; j--) u = u * 256 + b[j];
+                    for (long k = 0; k < 27 && c * 27 + k < dim; k++) {
+                        unsigned long code = u % 4;
+                        u /= 4;
+                        if (code) p[(r0 + r) * dim + c * 27 + k] += (signed char)(code == 1 ? pw : -pw);
+                    }
+                }
+        }
+    free(buf);
+    return p;
+}
+#endif
 
 static long hslot(long a, long b, long size)
 {
@@ -60,12 +183,12 @@ int tlm_load(struct tnn_model *m, const char *path)
     t->qmax = (t->qmax - 1) / 2;
     t->off_emb = h[20];
     t->erow = 2 + (t->dim + 2) / 3;
-    lseek(fd, h[16] * 3, SEEK_SET);
+    lseek(fd, h[16] * TLM_WBYTES, SEEK_SET);
     t->eh = rdnew(fd, t->nexp, &bad);
     t->el = rdnew(fd, 729, &bad);
     t->cos = rdnew(fd, t->ctx * t->hdim / 2, &bad);
     t->sin = rdnew(fd, t->ctx * t->hdim / 2, &bad);
-    lseek(fd, h[17] * 3, SEEK_SET);
+    lseek(fd, h[17] * TLM_WBYTES, SEEK_SET);
     t->layer = calloc(t->nlayers, sizeof(struct tlm_layer));
     for (long l = 0; l < t->nlayers && !bad; l++) {
         struct tlm_layer *L = &t->layer[l];
@@ -77,21 +200,30 @@ int tlm_load(struct tnn_model *m, const char *path)
             struct tlm_mat *a = &L->mat[i];
             if (rdw(fd, &a->m, 4) < 0) bad = 1;
             a->words = (a->cols + 26) / 27;
+#ifndef __trivm__
+            a->t8 = rdmat8(fd, a->rows, a->cols, &bad);
+#else
             a->w = rdnew(fd, a->rows * a->words, &bad);
+#endif
         }
     }
-    lseek(fd, h[18] * 3, SEEK_SET);
+    lseek(fd, h[18] * TLM_WBYTES, SEEK_SET);
     rdw(fd, &t->gfe, 1);
     t->gf = rdnew(fd, t->dim, &bad);
-    lseek(fd, h[19] * 3, SEEK_SET);
+    lseek(fd, h[19] * TLM_WBYTES, SEEK_SET);
     nw = (t->dim + 26) / 27;
     t->htf = rdnew(fd, 2 * t->vocab, &bad);
+#ifndef __trivm__
+    if (t->hplanes <= 5) t->hq = rdhead8(fd, t->vocab, t->dim, t->hplanes, &bad);
+    else t->hw = rdnew(fd, t->hplanes * t->vocab * nw, &bad);
+#else
     t->hw = rdnew(fd, t->hplanes * t->vocab * nw, &bad);
-    lseek(fd, h[21] * 3, SEEK_SET);
+#endif
+    lseek(fd, h[21] * TLM_WBYTES, SEEK_SET);
     t->toff = rdnew(fd, t->ntok + 1, &bad);
-    if (!bad) t->tbytes = (char *)rdnew(fd, (t->toff[t->ntok] + 2) / 3, &bad);
+    if (!bad) t->tbytes = rdtrytes(fd, t->toff[t->ntok], &bad);
     t->mg = rdnew(fd, 3 * t->nmerge, &bad);
-    t->ccls = (char *)rdnew(fd, (NCLS + 2) / 3, &bad);
+    t->ccls = rdtrytes(fd, NCLS, &bad);
     rdw(fd, &t->nadded, 1);
     t->added = rdnew(fd, t->nadded, &bad);
     if (bad) {
@@ -202,15 +334,16 @@ static long rank(struct tlm *t, long a, long b, long *merged)
     return -1;
 }
 
-/* BPE on the UTF-8 bytes of s[0..n): appends the ids to out */
-static long bpe(struct tlm *t, const char *s, long n, long *out, long k, long max)
+/* BPE on the UTF-8 bytes of the code points s[0..n): appends the ids to out */
+static long bpe(struct tlm *t, const long *s, long n, long *out, long k, long max)
 {
-    long *ids = malloc((3 * n + 1) * sizeof(long)), m = 0;
+    long *ids = malloc((4 * n + 1) * sizeof(long)), m = 0;
     for (long i = 0; i < n; i++) {
-        long c = s[i], b[3], nb = 0;
+        long c = s[i], b[4], nb = 0;
         if (c < 0x80) b[nb++] = c;
         else if (c < 0x800) { b[nb++] = 0xC0 | (c >> 6); b[nb++] = 0x80 | (c & 0x3F); }
-        else { b[nb++] = 0xE0 | (c >> 12); b[nb++] = 0x80 | ((c >> 6) & 0x3F); b[nb++] = 0x80 | (c & 0x3F); }
+        else if (c < 0x10000) { b[nb++] = 0xE0 | (c >> 12); b[nb++] = 0x80 | ((c >> 6) & 0x3F); b[nb++] = 0x80 | (c & 0x3F); }
+        else { b[nb++] = 0xF0 | (c >> 18); b[nb++] = 0x80 | ((c >> 12) & 0x3F); b[nb++] = 0x80 | ((c >> 6) & 0x3F); b[nb++] = 0x80 | (c & 0x3F); }
         for (long j = 0; j < nb; j++) ids[m++] = t->byteid[b[j]];
     }
     while (m > 1) {
@@ -229,8 +362,8 @@ static long bpe(struct tlm *t, const char *s, long n, long *out, long k, long ma
     return k;
 }
 
-/* GPT-2's pre-tokenizer on s[0..n), then BPE on each piece */
-static long words(struct tlm *t, const char *s, long n, long *out, long k, long max)
+/* GPT-2's pre-tokenizer on the code points s[0..n), then BPE on each piece */
+static long words(struct tlm *t, const long *s, long n, long *out, long k, long max)
 {
     long i = 0;
     while (i < n) {
@@ -257,22 +390,73 @@ static long words(struct tlm *t, const char *s, long n, long *out, long k, long 
     return k;
 }
 
+/* the string s as code points, malloc'd: on a byte machine (CHAR_BIT
+ * 8) s is UTF-8 text and is decoded (a byte that starts no valid
+ * sequence is a code point of its own value); on trivm each tryte of
+ * s is a code point already. Their number goes to *np. */
+static long *codepoints(const char *s, long *np)
+{
+    long n0 = strlen(s), n = 0, *cp = malloc((n0 + 1) * sizeof(long));
+#if CHAR_BIT == 8
+    const unsigned char *b = (const unsigned char *)s;
+    for (long i = 0; i < n0;) {
+        long c = b[i], len = 1, v = c;
+        if (c >= 0xC2 && c < 0xE0) { len = 2; v = c - 0xC0; }
+        else if (c >= 0xE0 && c < 0xF0) { len = 3; v = c - 0xE0; }
+        else if (c >= 0xF0 && c < 0xF5) { len = 4; v = c - 0xF0; }
+        if (len > 1) {
+            long w = v;
+            int ok = i + len <= n0;
+            for (long j = 1; ok && j < len; j++) {
+                if (b[i + j] < 0x80 || b[i + j] > 0xBF) ok = 0;
+                else w = w * 64 + b[i + j] - 0x80;
+            }
+            if (ok) v = w;
+            else { len = 1; v = c; }
+        }
+        cp[n++] = v;
+        i += len;
+    }
+#else
+    for (long i = 0; i < n0; i++) cp[n++] = s[i];
+#endif
+    *np = n;
+    return cp;
+}
+
 long tlm_encode(struct tlm *t, const char *s, long *out, long max)
 {
-    long n = strlen(s), start = 0, k = 0;
+    long n, start = 0, k = 0, *cp = codepoints(s, &n);
     for (long i = 0; i <= n;) {
         long hit = -1, hl = 0;
         for (long a = 0; a < t->nadded && i < n; a++) {
-            long id = t->added[a], len = t->toff[id + 1] - t->toff[id];
-            if (len > hl && i + len <= n && !memcmp(s + i, t->tbytes + t->toff[id], len)) { hit = id; hl = len; }
+            long id = t->added[a], len = t->toff[id + 1] - t->toff[id], j;
+            if (len <= hl || i + len > n) continue;
+            for (j = 0; j < len && cp[i + j] == t->tbytes[t->toff[id] + j]; j++) ;
+            if (j == len) { hit = id; hl = len; }
         }
         if (hit < 0 && i < n) { i++; continue; }
-        k = words(t, s + start, i - start, out, k, max);
+        k = words(t, cp + start, i - start, out, k, max);
         if (hit < 0) break;
         if (k < max) out[k++] = hit;
         i += hl;
         start = i;
     }
+    free(cp);
+    return k;
+}
+
+/* one code point (or '?') into out at k, in this machine's string
+ * form: itself on trivm, its UTF-8 bytes on a byte machine; the new k */
+static long putcp(char *out, long k, long c)
+{
+#if CHAR_BIT == 8
+    if (c < 0x80) out[k++] = (char)c;
+    else if (c < 0x800) { out[k++] = (char)(0xC0 + c / 64); out[k++] = (char)(0x80 + c % 64); }
+    else { out[k++] = (char)(0xE0 + c / 4096); out[k++] = (char)(0x80 + c / 64 % 64); out[k++] = (char)(0x80 + c % 64); }
+#else
+    out[k++] = (char)c;
+#endif
     return k;
 }
 
@@ -284,15 +468,15 @@ long tlm_piece(struct tlm *t, long tok, char *out)
         long c = t->tbytes[i];
         if (need && (c & 0xC0) == 0x80) {
             cp = cp << 6 | (c & 0x3F);
-            if (--need == 0) out[k++] = cp > 0 && cp <= 9841 ? (char)cp : '?';
+            if (--need == 0) k = putcp(out, k, cp > 0 && cp <= 9841 ? cp : '?');
             continue;
         }
-        if (need) { out[k++] = '?'; need = 0; }
-        if (c < 0x80) out[k++] = c ? (char)c : '?';
+        if (need) { k = putcp(out, k, '?'); need = 0; }
+        if (c < 0x80) k = putcp(out, k, c ? c : '?');
         else if (c >= 0xF0) { cp = c & 7; need = 3; }
         else if (c >= 0xE0) { cp = c & 15; need = 2; }
         else if (c >= 0xC0) { cp = c & 31; need = 1; }
-        else out[k++] = '?';
+        else k = putcp(out, k, '?');
     }
     t->cp = cp;
     t->need = need;

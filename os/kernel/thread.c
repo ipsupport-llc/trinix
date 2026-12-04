@@ -96,9 +96,11 @@ static long thread_create(long pc, long sp, long ctid)
     np->killed = np->tkill = np->fwoken = 0;
     np->exitcode = 0;
     np->chan = -1;
-    np->wake = np->alarm_at = np->cputicks = 0;
+    np->wake = np->alarm_at = np->alarm_itv = np->cputicks = 0;
+    np->sus = 0;                         /* the mask itself is inherited */
     np->restart = np->timedout = 0;
     np->atbase = 0;
+    np->fifo_ip = 0;
     for (int s = 0; s < NSIG; s++) np->sigpend[s] = 0;
     arch_thread_frame(np, pc, sp);
     cur->tg->nthreads++;
