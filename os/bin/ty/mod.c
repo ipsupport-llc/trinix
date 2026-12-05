@@ -27,8 +27,12 @@ static char *ssl_names[] = { "create_default_context", "SSLContext", "SSLSocket"
     "SSLCertVerificationError", "CertificateError", "SSLZeroReturnError", "SSLEOFError", 0 };
 static char *no_names[] = { 0 };
 
+extern char *term_names[];
+extern char *time_names[];
 static Mod mods[] = {
     { "tnn", 0, 0 },
+    { "term", term_names, 0 },
+    { "time", time_names, 0 },
     { "sys", sys_names, 0 },
     { "os", os_names, 0 },
     { "os.path", ospath_names, 0 },
@@ -46,6 +50,7 @@ static Mod mods[] = {
     { "typing", typing_names, 0 },
     { "ssl", ssl_names, 0 },
     { "sqlite3", sqlite3_names, 0 },
+    { "zlib", zlib_names, 0 },
     { 0, 0, 0 }
 };
 
@@ -92,10 +97,11 @@ static void add_name(Mod *m, char *s, int line)
 static void do_import(Node *n)
 {
     Mod *m = findmod(n->s);
-    if (!m) err(n->line, "import of '%s': Tryton v1 has the modules tnn, sys, os, os.path, shutil, subprocess, hashlib, json, tryton, gc, socket, select, urllib.request, urllib.error, ssl, sqlite3 and typing", n->s);
+    if (!m) err(n->line, "import of '%s': Tryton v1 has the modules tnn, sys, os, os.path, shutil, subprocess, hashlib, json, tryton, gc, socket, select, urllib.request, urllib.error, ssl, sqlite3, zlib, term, time and typing", n->s);
     if (!strcmp(n->s, "ssl") || !strcmp(n->s, "urllib.request")) uses_tls = 1;
     if (!strcmp(n->s, "hashlib")) uses_crypto = 1;
     if (!strcmp(n->s, "sqlite3")) uses_sqlite = 1;
+    if (!strcmp(n->s, "zlib")) uses_zlib = 1;
     if (n->n == 0) {
         m->imported = 1;
         if (!strncmp(n->s, "urllib.", 7)) findmod("urllib")->imported = 1;
@@ -204,6 +210,7 @@ char *mod_class(Node *n)
     if (is(m, "ssl") && !strncmp(name, "SSL", 3) && strcmp(name, "SSLContext") && strcmp(name, "SSLSocket")) return name;
     if (is(m, "ssl") && !strcmp(name, "CertificateError")) return "SSLCertVerificationError";
     if (is(m, "sqlite3") && strcmp(name, "connect") && strcmp(name, "Connection") && strcmp(name, "Cursor")) return name;
+    if (is(m, "zlib") && !strcmp(name, "error")) return name;
     return 0;
 }
 
@@ -212,6 +219,8 @@ Type *mod_call(Node *n, Buf *o)
     char *f;
     Mod *m = modref(n->a, &f);
     if (!m) return 0;
+    if (is(m, "term")) return term_call(f, n, o);
+    if (is(m, "time")) return time_call(f, n, o);
     if (is(m, "tnn")) return tnn_call(f, n, o);
     if ((is(m, "os") && strcmp(f, "urandom")) || is(m, "os.path") || is(m, "shutil")) return os_call(m->name, f, n, o);
     if (is(m, "subprocess")) {
@@ -222,6 +231,7 @@ Type *mod_call(Node *n, Buf *o)
     if (is(m, "json")) return json_call(f, n, o);
     if (is(m, "tryton")) return tryton_call(f, n, o);
     if (is(m, "sqlite3")) return sql_call(f, n, o);
+    if (is(m, "zlib")) return z_call(f, n, o);
     return net_call(m->name, f, n, o);
 }
 
@@ -279,6 +289,7 @@ Type *mod_attr(Node *n, Buf *o)
     if (ops[0].t->k == TY_PROC) return proc_attr(n, ops, o);
     if (ops[0].t->k == TY_HASH) return hash_attr(n, ops, o);
     if (ops[0].t->k == TY_QCON || ops[0].t->k == TY_QCUR) return sql_attr(n, ops, o);
+    if (ops[0].t->k == TY_ZOBJ) return z_attr(n, ops, o);
     err(n->line, "attribute '%s' is not in Tryton v1 (methods must be called)", n->s);
     return 0;
 }

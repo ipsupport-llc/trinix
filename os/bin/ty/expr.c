@@ -144,12 +144,21 @@ Type *fstring(Node *n, Buf *o)
         ops[i].n = p->a;
         ops[i].t = T_STR;
         ops[i].b = newbuf();
-        if (v.t->k == TY_STR && !p->n) bput(ops[i].b, bstr(v.b));
+        if (p->s && *p->s) {
+            if (v.t->k != TY_STR && !p->n) err(n->line, "format specs need a string or an explicit !s or !r conversion%s", "");
+            bput(ops[i].b, "ty_sformat(");
+        }
+        if (v.t->k == TY_STR && p->n != 1) bput(ops[i].b, bstr(v.b));
         else {
-            bput(ops[i].b, p->n ? "ty_repr(" : "ty_str(");
+            bput(ops[i].b, p->n == 1 ? "ty_repr(" : "ty_str(");
             boxed(ops[i].b, &v);
             bput(ops[i].b, ", ");
             bput(ops[i].b, tcode(v.t));
+            bput(ops[i].b, ")");
+        }
+        if (p->s && *p->s) {
+            bput(ops[i].b, ", ");
+            cstr(ops[i].b, p->s);
             bput(ops[i].b, ")");
         }
     }

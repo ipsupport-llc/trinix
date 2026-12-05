@@ -1,4 +1,5 @@
 /* builtin.c - built-in commands and the shell's main loop. */
+#include <limits.h>
 #include "sh.h"
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -8,7 +9,7 @@
 static char *builtins[] = {
     ":", "true", "false", "cd", "pwd", "exit", "export", "readonly", "unset", "set", "shift", "read",
     "test", "[", "echo", "printf", "source", ".", "eval", "exec", "wait", "type", "help", "alias", "unalias",
-    "break", "continue", "return", "history", "umask", "ulimit", 0
+    "break", "continue", "return", "history", "umask", "ulimit", "jobs", "fg", "bg", "kill", 0
 };
 
 /* ---- ulimit [-HS] [-a | -c | -f | -n] [N | unlimited], as bash ---- */
@@ -178,6 +179,7 @@ static int set_options(char *s, int on)
         else if (*p == 'u') opt_u = on;
         else if (*p == 'f') opt_f = on;
         else if (*p == 'n') opt_n = on;
+        else if (*p == 'm') { if (on && !jobctl) jobs_init(0); else if (!on && jobctl) jobs_off(); }
         else { char op[2] = { *p, 0 }; sh_error("unknown option -%s", op, 0); return 2; }
     }
     return 0;
@@ -219,18 +221,46 @@ static int b_read(int argc, char **argv)
     return got ? 0 : 1;
 }
 
-/* ---- printf: %s %d %c %x %o %e %f %g %% with widths; \n \t \\ escapes ---- */
+/* ---- printf: %s %b %d %c %x %o %e %f %g %% with widths; the escapes
+ * \\ \a \b \e \f \n \r \t \v and \ddd (octal) in the format ---- */
+
+/* the escape after a backslash at *pp; *pp is left on its last character.
+ * in_b: %b's argument, where octal is \0ddd and \c ends the output */
+static int esc(char **pp, int in_b, int *stop)
+{
+    char *p = *pp;
+    int c = *p, v = 0, n = 0;
+    switch (c) {
+    case 0: (*pp)--; return '\\';           /* a backslash at the end */
+    case 'a': return 7;
+    case 'b': return 8;
+    case 'e': return 27;
+    case 'f': return 12;
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'v': return 11;
+    case 'c': if (in_b) *stop = 1; return c;
+    }
+    if (c >= '0' && c <= '7') {
+        if (in_b && c == '0') p++;            /* \0ddd */
+        while (n < 3 && *p >= '0' && *p <= '7') { v = v * 8 + (*p++ - '0'); n++; }
+        *pp = p - 1;
+        return v;
+    }
+    return c;                                 /* \\ and any other: itself */
+}
 
 static int b_printf(int argc, char **argv)
 {
     if (argc < 2) { sh_error("printf: usage: printf format [args]", 0, 0); return 2; }
     char *f = argv[1];
-    int a = 2;
+    int a = 2, stop = 0;
     do {
-        for (char *p = f; *p; p++) {
+        for (char *p = f; *p && !stop; p++) {
             if (*p == '\\') {
                 p++;
-                putchar(*p == 'n' ? '\n' : *p == 't' ? '\t' : *p == 'e' ? 27 : *p);
+                putchar(esc(&p, 0, &stop));
                 continue;
             }
             if (*p != '%') { putchar(*p); continue; }
@@ -240,14 +270,28 @@ static int b_printf(int argc, char **argv)
             p++;
             while (*p && strchr("-+ 0#123456789.", *p) && k < 28) spec[k++] = *p++;
             if (*p == '%') { putchar('%'); continue; }
+            if (!*p) { p--; continue; }
             char *arg = a < argc ? argv[a++] : "";
             if (*p == 'd' || *p == 'i') { spec[k++] = 'l'; spec[k++] = 'd'; spec[k] = 0; printf(spec, atol(arg)); }
             else if (*p == 'x' || *p == 'o' || *p == 'X') { spec[k++] = 'l'; spec[k++] = *p; spec[k] = 0; printf(spec, atol(arg)); }
-            else if (*p && strchr("eEfFgG", *p)) { spec[k++] = *p; spec[k] = 0; printf(spec, strtod(arg, 0)); }
-            else if (*p == 'c') putchar(arg[0]);
+            else if (strchr("eEfFgG", *p)) { spec[k++] = *p; spec[k] = 0; printf(spec, strtod(arg, 0)); }
+            else if (*p == 'c') { if (arg[0]) putchar(arg[0]); }
+            else if (*p == 'b') {
+                char *out = xmalloc(strlen(arg) + 1), *o = out;
+                for (char *q = arg; *q && !stop; q++) {
+                    if (*q != '\\') { *o++ = *q; continue; }
+                    q++;
+                    int c = esc(&q, 1, &stop);
+                    if (!stop) *o++ = (char)c;
+                }
+                *o = 0;
+                spec[k++] = 's'; spec[k] = 0;
+                printf(spec, out);
+                free(out);
+            }
             else { spec[k++] = 's'; spec[k] = 0; printf(spec, arg); }
         }
-    } while (a < argc && a > 2);
+    } while (!stop && a < argc && a > 2);
     return 0;
 }
 
@@ -295,16 +339,16 @@ int run_builtin(int argc, char **argv)
     if (!strcmp(c, "cd")) {
         char *dir = argc > 1 ? argv[1] : get_var("HOME") ? get_var("HOME") : "/";
         if (!strcmp(dir, "-")) dir = get_var("OLDPWD") ? get_var("OLDPWD") : ".";
-        char old[256];
+        char old[PATH_MAX];
         if (!getcwd(old, sizeof old)) old[0] = 0;
         if (chdir(dir) < 0) { sh_error("cd: %s: %s", dir, strerror(errno)); return 1; }
-        char now[256];
+        char now[PATH_MAX];
         set_var("OLDPWD", old);
         if (getcwd(now, sizeof now)) set_var("PWD", now);
         return 0;
     }
     if (!strcmp(c, "pwd")) {
-        char buf[256];
+        char buf[PATH_MAX];
         if (!getcwd(buf, sizeof buf)) { sh_error("pwd: %s", strerror(errno), 0); return 1; }
         printf("%s\n", buf);
         return 0;
@@ -372,28 +416,16 @@ int run_builtin(int argc, char **argv)
         if (!interactive) exit(st);
         return st;
     }
-    if (!strcmp(c, "wait")) {
-        int st, pid;
-        if (argc == 1) {
-            do pid = wait(&st);
-            while (pid > 0 || errno == EINTR);
-            return 0;
-        }
-        int rc = 0;
-        for (int i = 1; i < argc; i++) {
-            int want = fd_number(argv[i]);
-            if (want <= 0) { rc = 127; continue; }
-            do pid = waitpid(want, &st, 0);
-            while (pid < 0 && errno == EINTR);
-            rc = pid < 0 ? 127 : status_of(st);
-        }
-        return rc;
-    }
+    if (!strcmp(c, "wait")) return b_wait(argc, argv);
+    if (!strcmp(c, "jobs")) return b_jobs(argc, argv);
+    if (!strcmp(c, "fg")) return b_fg(argc, argv);
+    if (!strcmp(c, "bg")) return b_bg(argc, argv);
+    if (!strcmp(c, "kill")) return b_kill(argc, argv);
     if (!strcmp(c, "type")) {
         int rc = 0;
         for (int i = 1; i < argc; i++) {
             if (is_builtin(argv[i])) { printf("%s is a shell builtin\n", argv[i]); continue; }
-            char path[256];
+            char path[PATH_MAX];
             char *p = get_var("PATH") ? get_var("PATH") : "/bin";
             int found = 0;
             while (*p && !found) {
@@ -440,11 +472,13 @@ int run_builtin(int argc, char **argv)
         printf("  builtins: cd pwd echo printf read test [ export readonly unset set shift source .\n");
         printf("            alias unalias (alias ll='ls -l'; unalias -a)\n");
         printf("            eval exec wait type exit break continue return true false : history\n");
+        printf("  jobs:     ^Z stops the job; jobs, fg [%%n], bg [%%n], kill %%n, wait %%n (%%+ %%- %%name)\n");
         printf("            umask ulimit (-a; -n open files, -c core; -H hard, -S soft)\n");
         printf("  editing:  Tab completes (twice: lists), Up/Down history, Left/Right, ^A ^E\n");
         printf("            ^U ^K ^W ^L ^C; history is kept in ~/.sh_history\n");
         printf("  prompt:   PS1 with \\u \\h \\w \\W \\$ \\t \\n \\e \\[ \\]; set in /etc/profile\n");
         printf("  programs: ls /bin; less/more [FILE...] page files or piped input (h for keys)\n");
+        printf("  manual:   man sh (all of the shell), man CMD, man -k WORD, man intro\n");
         printf("  trinix:   cat /usr/share/doc/welcome (what this is, why, what to try)\n");
         printf("  docs:     mdv /usr/share/doc/handbook/README.md; the reference in /usr/share/doc/reference\n");
         return 0;
@@ -519,8 +553,8 @@ int main(int argc, char **argv)
     if (interactive) opt_n = 0;
     if (interactive) {
         signal(SIGINT, SIG_IGN);
-        setpgid(0, 0);
-        tcsetpgrp(0, 0);
+        signal(SIGQUIT, SIG_IGN);       /* ^\ at the prompt: no core of the login shell */
+        jobs_init(1);
         if (argv[0][0] == '-') {         /* a login shell */
             char *src, path[300];
             if (read_file("/etc/profile", &src) == 0) { run_string(src); free(src); }
@@ -528,6 +562,8 @@ int main(int argc, char **argv)
             if (read_file(path, &src) == 0) { run_string(src); free(src); }
             if (read_file("/etc/motd", &src) == 0) { fputs(src, stdout); free(src); }
             else printf("\ntrinix. Type 'help'.\n");
+            /* a newer base, or one waiting for a reboot (sysupdate(8)) */
+            if (read_file("/var/db/sysupdate/notice", &src) == 0) { fputs(src, stdout); free(src); }
         }
         edit_init();
     }
@@ -536,6 +572,7 @@ int main(int argc, char **argv)
     for (;;) {
         if (interactive) {
             char ps[512];
+            if (n == 0) jobs_notify();
             fflush(stdout);
             make_prompt(n > 0, ps, sizeof ps);
             if (edit_line(ps, line, sizeof line) == 0) {

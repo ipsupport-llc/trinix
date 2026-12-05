@@ -528,6 +528,11 @@ static void tcp_input(long src, long dst, u8 *p, long n)
         need_ack = 1;
     }
     if (off != 0) { tcp_ack(t); return; }        /* out of order: dropped */
+    if (dlen > 0 && !t->sock && !t->parent) {    /* its program closed it: nobody will read */
+        tcp_reset(t);                            /* so the peer stops sending (RFC 1122 4.2.2.13) */
+        tcb_free(t);
+        return;
+    }
     if (dlen > 0 && (t->state == ESTAB || t->state == FIN_WAIT1 || t->state == FIN_WAIT2)) {
         long k = dlen > rwin ? rwin : dlen;
         for (long i = 0; i < k; i++) t->rbuf[(t->rhead + t->rlen + i) % TBUF] = data[i];

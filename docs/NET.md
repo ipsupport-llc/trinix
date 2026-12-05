@@ -64,6 +64,14 @@ side (modules, the stack, sockets) is in docs/OS.md.
 - The subnet holds only 10.0.2.2 and 10.0.2.3: packets to other 10.0.2.x
   addresses, broadcast and multicast are dropped.
 
+A transfer that stalls: `kill -USR1` to the emulator writes the
+gateway's state to `$TMPDIR/trivm-PID-net.txt` (nic.c, tcp.c
+`tcp_dump`): the frames queued for the guest, and for each TCP
+connection its state, `slen` (bytes from the host the guest has not
+acknowledged; at 64 KB the gateway stops reading the host), the
+guest's window `wnd`, `una`/`nxt`/`max` from the initial sequence
+number, the retransmissions `tries` and the ms to the timer.
+
 ## The kernel side
 
 The network has three layers. On trivm, the driver and IPv4 load as

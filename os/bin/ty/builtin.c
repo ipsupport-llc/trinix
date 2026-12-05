@@ -34,6 +34,15 @@ Type *builtin(Node *n, char *f, Buf *o, Type *want)
         callf(o, f[0] == 's' ? "ty_str(%b0, %t0)" : "ty_repr(%b0, %t0)", ops, 1);
         return T_STR;
     }
+    if (!strcmp(f, "format")) {
+        nargs(n, f, na, 1, 2);
+        need(n, ops[0].t, T_STR, f);
+        if (na == 2) {
+            need(n, ops[1].t, T_STR, f);
+            callf(o, "ty_sformat(%0, %1)", ops, 2);
+        } else callf(o, "%0", ops, 1);
+        return T_STR;
+    }
     if (!strcmp(f, "int")) {
         nargs(n, f, na, 0, 1);
         if (!na) { bput(o, "0"); return T_INT; }
@@ -304,16 +313,38 @@ Type *method(Node *n, Buf *o, Type *want)
     }
     if (t->k == TY_BYTES) return bytes_method(n, m, ops, na, o);
     if (t->k == TY_STR) {
+        if (!strcmp(m, "format")) {
+            for (int i = 1; i <= na; i++) need(n, ops[i].t, T_STR, m);
+            Buf *fmt = newbuf();
+            bput(fmt, "ty_sfields(%0, ty_lit(");
+            bputn(fmt, na);
+            for (int i = 1; i <= na; i++) {
+                bput(fmt, ", %b");
+                bputn(fmt, i);
+            }
+            bput(fmt, "))");
+            callf(o, bstr(fmt), ops, na + 1);
+            return T_STR;
+        }
         if (!strcmp(m, "encode")) {
             nargs(n, m, na, 0, 1);
             if (na) { need(n, ops[1].t, T_STR, "encode()"); callf(o, "ty_sencode(%0, %1)", ops, 2); }
             else callf(o, "ty_sencode(%0, \"utf-8\")", ops, 1);
             return T_BYTES;
         }
-        if (!strcmp(m, "index")) {
-            nargs(n, m, na, 1, 1);
+        if (!strcmp(m, "find") || !strcmp(m, "index") || !strcmp(m, "count")) {
+            nargs(n, m, na, 1, 3);
             need(n, ops[1].t, T_STR, m);
-            callf(o, "ty_sindexof(%0, %1)", ops, 2);
+            for (int i = 2; i <= na; i++) needint(n, ops[i].t, m);
+            Buf *fmt = newbuf();
+            bput(fmt, "ty_ssearch(%0, %1, ");
+            bput(fmt, na >= 2 ? "%2, " : "0, ");
+            bput(fmt, na == 3 ? "%3, " : "0, ");
+            bputn(fmt, na == 3 ? 3 : na - 1);
+            bput(fmt, ", ");
+            bputn(fmt, m[0] == 'f' ? 0 : m[0] == 'i' ? 1 : 2);
+            bput(fmt, ")");
+            callf(o, bstr(fmt), ops, na + 1);
             return T_INT;
         }
         if (!strcmp(m, "join")) {
@@ -343,12 +374,6 @@ Type *method(Node *n, Buf *o, Type *want)
             need(n, ops[1].t, T_STR, m);
             callf(o, m[0] == 's' ? "ty_sstarts(%0, %1)" : "ty_sends(%0, %1)", ops, 2);
             return T_BOOL;
-        }
-        if (!strcmp(m, "find")) {
-            nargs(n, m, na, 1, 1);
-            need(n, ops[1].t, T_STR, m);
-            callf(o, "ty_sfind(%0, %1)", ops, 2);
-            return T_INT;
         }
         if (!strcmp(m, "replace")) {
             nargs(n, m, na, 2, 2);

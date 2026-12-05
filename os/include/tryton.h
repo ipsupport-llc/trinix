@@ -5,7 +5,8 @@
  * (docs/TRYTON.md).
  *
  * Values are words: int and bool are long, str is a NUL-terminated
- * char * (one code point per tryte), list[T] is a TyList * whose items
+ * char * (one code point per tryte on trivm, UTF-8 on riscv64),
+ * list[T] is a TyList * whose items
  * are words (pointers stored as long). Runtime functions that must know
  * the element type take a type code: "i" int, "b" bool, "s" str,
  * "L..." list of the type that follows ("LLi" is list[list[int]]),
@@ -53,6 +54,9 @@ extern TyTry *ty_top;
 extern TyExc *ty_cur;                         /* the exception being raised */
 extern TyList *ty_argv;                       /* sys.argv */
 void ty_init(int argc, char **argv);
+void ty_check_interrupt(void);
+void ty_interrupts(void);
+void ty_wait_input(void);
 void ty_push(TyTry *h);
 void ty_pop(TyTry *h);
 void ty_raise(TyExc *e);
@@ -134,6 +138,17 @@ char *ty_sslice(char *s, long lo, long hi, long step, long has);
 char *ty_chr(long c);
 long ty_ord(char *s);
 long ty_sfind(char *s, char *sub);
+long ty_scontains(char *s, char *sub);
+long ty_ssearch(char *s, char *sub, long lo, long hi, long has, long mode);
+/* Fetch a character and advance a native-char offset. */
+#ifdef __trivm__
+#define ty_snext(s, offset) ty_chr((unsigned char)(s)[(*(offset))++])
+#else
+char *ty_snext(char *s, long *offset);
+#endif
+char *ty_sformat(char *s, char *spec);
+char *ty_sfields(char *fmt, TyList *args);
+char *ty_spercent(char *fmt, long v, char *tc);
 long ty_int(char *s);
 char *ty_sjoin(char *sep, TyList *xs);
 TyList *ty_ssplit(char *s, char *sep);        /* sep 0: runs of white space */
@@ -294,11 +309,12 @@ long ty_ioclose(TyFile *f);
 long ty_iofill(TyFile *f);                    /* more bytes into the read buffer; 0 at the end */
 TyList *ty_ioreadlines(TyFile *f);
 
-/* open() and its files (os/lib/tyfile.c): trytes on disk, a code point
- * or a byte (0..255) each; the methods are tyio.c's */
+/* open() and its files (os/lib/tyfile.c): the methods are in tyio.c. */
 TyFile *ty_open(char *path, char *fmode, long mode);
 long ty_ffill(TyFile *f);
+#ifdef __trivm__
 char *ty_ftext(TyFile *f, long n, long line);
+#endif
 void ty_fput(TyFile *f, char *p, long n);
 long ty_fflush(TyFile *f);
 long ty_fclose(TyFile *f);
@@ -381,6 +397,16 @@ long ty_qlastrowid(TyQCur *k);
 TyList *ty_qfetchone(TyQCur *k, char *tc);
 TyList *ty_qfetch(TyQCur *k, long n, char *tc);  /* fetchall (n < 0), fetchmany(n) */
 
+/* zlib (ports/gzip/tyzlib.c, in /usr/lib/libz.a: ty links it when a
+ * program imports zlib) */
+typedef struct TyZobj TyZobj;
+TyBytes *ty_zcomp(TyBytes *data, long level);
+TyBytes *ty_zdecomp(TyBytes *data);
+TyZobj *ty_znew(void);
+TyBytes *ty_zdo(TyZobj *z, TyBytes *data);    /* .decompress(data) */
+TyBytes *ty_zunused(TyZobj *z);
+long ty_zeof(TyZobj *z);
+
 /* the tryton module: base 27 (tybytes.c) */
 char *ty_b27enc(TyBytes *b);
 TyBytes *ty_b27dec(char *s);
@@ -438,6 +464,10 @@ long ty_lhead(TyModel *m);
 long ty_llogit(TyModel *m, long i);
 long ty_lsetlogit(TyModel *m, long i, long v);
 long ty_lsample(TyModel *m, long temp, long r);
+TyList *ty_lcdf(TyModel *m, long tok);
+TyList *ty_lfindcdf(TyModel *m, long cum);
+long ty_ltotalfreq(TyModel *m);
+long ty_lmodelid(TyModel *m);
 long ty_lslots(TyModel *m, long n, long ctx);
 long ty_luseslot(TyModel *m, long i);
 long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
@@ -452,4 +482,29 @@ long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
 #define ty_tmax(a, b) t_max(a, b)
 #define ty_tshl(x, n) t_shl(x, n)
 
+/* term: one terminal session and one history editor per process. All output
+ * helpers return strings; frame submits the composed screen in one write. */
+long ty_term_start(void);
+void ty_term_stop(void);
+TyList *ty_term_size(void);                 /* [rows, columns] */
+char *ty_term_key(long milliseconds);       /* empty on timeout, EOF on hangup */
+char *ty_term_decode(char *sequence);
+void ty_term_frame(char *s);
+char *ty_term_move(long row, long col);     /* zero based */
+char *ty_term_style(long fg, long bg, long bold); /* -1 default, else 0..7 */
+long ty_term_columns(char *s);
+char *ty_term_cut(char *s, long start, long count);
+char *ty_term_view(char *text, long width, long height, long offset);
+char *ty_term_paint(TyList *lines, TyList *styles, long width, long height, long offset);
+char *ty_term_status(char *text, long width);
+char *ty_term_line(char *key);              /* submit, eof, cancel, or empty */
+char *ty_term_text(void);
+char *ty_term_editor(long width);
+char *ty_term_answer(char *key);            /* y, n, a, or empty */
+
+/* time: whole seconds (v1 has no floats); sleep resumes after a caught
+ * signal and lets a pending Ctrl-C raise KeyboardInterrupt */
+long ty_time(void);                         /* seconds since 1970 */
+long ty_monotonic(void);                    /* seconds since power-on */
+void ty_sleep(long seconds);
 #endif

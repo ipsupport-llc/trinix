@@ -65,9 +65,10 @@ void mon_init(int enable)
 
 void mon_exit(void)
 {
+    host_out_cooked();                       /* what follows (a crash report) gets the terminal's CR again */
     if (!on) return;
     mon_lock();
-    printf("\0337\033[r\033[%d;1H\033[2K\0338\n", rows);
+    printf("\0337\033[r\033[%d;1H\033[2K\0338\r\n", rows);
     fflush(stdout);
     on = 0;
     mon_unlock();

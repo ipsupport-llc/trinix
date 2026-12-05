@@ -54,6 +54,12 @@ void tlb_shootdown(struct tgroup *g)
 {
     int asked[NCPU];
     arch_pt_load(g->pt);
+#ifdef arch_tlb_remote
+    long mask = 0;
+    for (int h = 0; h < ncpu; h++)
+        if (h != this_cpu && cpus[h].online && cpus[h].cur->tg == g) mask |= 1L << h;
+    if (arch_tlb_remote(mask)) return;
+#endif
     for (int h = 0; h < ncpu; h++) {
         asked[h] = h != this_cpu && cpus[h].online && cpus[h].cur->tg == g;
         if (!asked[h]) continue;
@@ -167,7 +173,7 @@ static void kick_idle(void)
     if (!idle) return;
     int runnable = 0;
     for (int i = 0; i < NPROC; i++)
-        if (proc[i].state == P_RUNNABLE) { runnable = 1; break; }
+        if (proc[i].state == P_RUNNABLE && !proc_parked(&proc[i])) { runnable = 1; break; }
     if (!runnable) return;
     for (int h = 0; h < ncpu; h++)
         if (h != this_cpu && cpus[h].online && cpus[h].idle) arch_ipi(h);

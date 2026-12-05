@@ -313,9 +313,15 @@ void for_stmt(Node *n, Buf *o)
         else { bput(o, k); bput(o, " < "); bput(o, c); bput(o, "->len"); }
         bput(o, "; ");
         bput(o, k);
-        bput(o, "++) {\n");
+        bput(o, t->k == TY_STR ? ") {\n" : "++) {\n");
         depth++;
-        if (t->k == TY_STR) { bput(e.b, "ty_chr((unsigned char)"); bput(e.b, c); bput(e.b, "["); bput(e.b, k); bput(e.b, "])"); }
+        if (t->k == TY_STR) {
+            bput(e.b, "ty_snext(");
+            bput(e.b, c);
+            bput(e.b, ", &");
+            bput(e.b, k);
+            bput(e.b, ")");
+        }
         else {
             unbox_open(e.b, e.t);
             bput(e.b, c);

@@ -1,0 +1,2 @@
+Write a Tryton program squares.ty that prints the squares of 1 to 5,
+one per line, and run it once with ty squares.ty to be sure it works.

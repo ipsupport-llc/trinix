@@ -137,10 +137,22 @@ space:
   for bytes above 127 where `char` is signed; on trivm a `char` is a
   code point), scanf's character sets above 255, tbytes (the identity
   on a byte machine), ctype above 127: the text model, D2.
-- **Model files:** tlm.c and tlmtok.c read TLM1 files in words and
-  trytes (`* 3` offsets, rows of trytes); a binary machine needs the
-  file's byte form. libtnn, the tlm kernels and crypt already run
-  exactly through tern.h (suite `tern`).
+- **Model files:** done. A TLM1 file is a stream of 27-trit words;
+  a binary machine's file holds each word as 8 bytes of BCT, the form
+  nn/trilm/convert.py writes on the host (tfs stores those bytes as
+  they are on the binary TFS, and turns them into 3 trytes a word on
+  trivm's). One host file is the source of the numbers for both.
+  tlm_rdw (os/lib/tlm.c, <tnn.h>'s TLM_WBYTES for the seeks) reads
+  either form, fields packed 3 trytes a word (embeddings, token
+  bytes, character classes) unpack through tlm_tryte, and the
+  tokenizer works on code points decoded from the byte machine's
+  UTF-8 strings, pieces encoded back. The byte machine's loader also
+  unpacks the matrices and the head from the BCT bytes to one signed
+  char a weight, so its dense sums are plain multiply-adds of the
+  same exact integers (the packed t_dot kernels through tern.h stay
+  the definition and the fallback; suites tern, rv64trilm, rv64tlz).
+  install.sh puts the model into riscv64 images as into trivm's
+  (TRINIX_NO_TRILM=1 still leaves it out).
 - **crypt:** SHA-512 on emulated trits takes some 9 s for the default
   5000 rounds. On riscv64 crypt.c uses a plain 64-bit SHA-512
   (os/lib/arch/riscv64/sha512.h) under `#ifdef __riscv`; the key is
@@ -157,6 +169,11 @@ space:
 
 
 ## The RV64 port (as built)
+
+The standard SBI path and the VisionFive 2 build use the same kernel,
+with an Image header and FDT-selected devices. See [RISC-V boards](BOARDS.md)
+for the loader contract and boot instructions. The description below
+covers the emulator's RV64 machine and its firmware.
 
 Trinix on trivm's RV64 core (`trivm -m rv64`, docs/ISA-RV64.md) has
 up to eight harts, console, disk and an optional Ethernet interface. The
@@ -347,4 +364,11 @@ and thread_create checks a pc for instruction alignment (INSN_ALIGN,
 **What remains for packages on RV64:**
 
 - the remaining trivm-isms of ARCH-PORT.md's two lists above (sizes in
-  trytes, `st_blksize`, select's fd_set, model files).
+  trytes, `st_blksize`, select's fd_set).
+
+**TriLM** ("Model files" above): TriLM 99M loads and runs in trinix
+on riscv64 with the same tokens and logits as on trivm and under
+CPython, and tlz is a package for both machines. Suites rv64trilm
+and rv64tlz. The speeds are in nn/README.md: the control group at
+ordinary hardware's pace, some 15-22 times slower per token than
+trivm's TDOT in the same emulator on the same host.

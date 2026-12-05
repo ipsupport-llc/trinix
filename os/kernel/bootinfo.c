@@ -6,6 +6,10 @@
 #include "kernel.h"
 #include <sys/boot.h>
 
+#ifndef arch_firmware
+#define arch_firmware() FIRMWARE
+#endif
+
 static struct bootinfo bi;
 static int have_bi;            /* the firmware left a valid structure */
 static int boot_ok;            /* kernel.bootok was written this boot */
@@ -48,11 +52,13 @@ static char *why[] = { "", "its checksum failed", "it never reached a good start
 void bootinfo_log(void)
 {
     if (!have_bi) { kprintf("  firmware: no boot information (an older BIOS)\n"); return; }
-    kprintf("  firmware: " FIRMWARE " %ld.%02ld, %ld " UNITS ", %ld hart(s), disk %ld blocks%s%s\n",
-            bi.firmware / 100, bi.firmware % 100, bi.memsz, bi.nharts, bi.disk_blocks,
+    kprintf("  firmware: %s %ld.%02ld, %ld " UNITS ", %ld hart(s), disk %ld blocks%s%s\n",
+            arch_firmware(), bi.firmware / 100, bi.firmware % 100, bi.memsz, bi.nharts, bi.disk_blocks,
             bi.nic ? ", nic" : "", bi.entropy ? ", entropy" : "");
-    if (bi.slot < 0)
-        kprintf("  boot: the only kernel (an old boot block; tfs upgrade makes slots A and B)\n");
+    if (bi.slot < 0) {
+        if (bi.bootfmt != BB_VERSION)
+            kprintf("  boot: the only kernel (an old boot block; tfs upgrade makes slots A and B)\n");
+    }
     else {
         kprintf("  boot: slot %c, generation %ld", (int)('A' + bi.slot), bi.gen);
         if (bi.build[0]) kprintf(", %s", bi.build);
@@ -127,7 +133,7 @@ long bootinfo_text(char *buf, long max)
     on = 0;
     omax = max;
     if (!have_bi) { o_s("none: the firmware left no boot information\n"); return on; }
-    o_k("firmware"); o_s(MACHINE_NAME " " FIRMWARE " "); o_n(bi.firmware / 100); o_s(".");
+    o_k("firmware"); o_s(MACHINE_NAME " "); o_s(arch_firmware()); o_s(" "); o_n(bi.firmware / 100); o_s(".");
     o_n(bi.firmware / 10 % 10); o_n(bi.firmware % 10); o_s("\n");
     o_k("memory"); o_n(bi.memsz); o_s(" " UNITS "\n");
     o_kn("harts", bi.nharts);

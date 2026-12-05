@@ -1,21 +1,15 @@
 /* pmap.c - Sv39 page tables for riscv64 (trivm's is arch/trivm/pmap.c;
  * docs/ARCH-PORT.md "The RV64 boot path").
  *
- * Every address space is a root table (its physical address is struct
- * tgroup's pt) with three parts:
- *   - root[2]: all of RAM at its own address, one 1 GiB page, kernel
- *     only (the kernel's pointers are real addresses: machine.h P2V);
- *   - root[0] -> a table for the low gigabyte, whose entry 128 is the
- *     device window (2 MiB at 0x10000000, kernel only), and whose
- *     entries below hold the user's level-0 tables: user pages lie in
- *     [0, USTACK_TOP), 0x10000000;
- *   - nothing else.
- * The kernel's own table (rv_kroot, rv_kl1 in entry.tas) has the same
- * kernel parts and no user pages; it is the one in satp at boot and
- * whenever the current table is being freed. */
+ * Every address space identity-maps RAM with kernel-only 1 GiB pages.
+ * root[0] holds the user tables for [0, USTACK_TOP) and, on trivm,
+ * the 2 MiB device page at USTACK_TOP. Boards use a shared supervisor
+ * I/O table above the RAM mapping. The kernel's own table has the
+ * same RAM and device mappings without the user pages. */
 #include "../../kernel.h"
 
 #ifdef __riscv
+#include "board.h"
 
 #define PTE_V 1L
 #define PTE_R 2L
@@ -38,19 +32,39 @@ static long *table(long pte) { return (long *)P2V(pte_pa(pte)); }
 static int valid(long pte) { return pte % 2 != 0; }
 static int leaf(long pte) { return pte / 2 % 8 != 0; }   /* R, W or X */
 
+/* I/O uses a shared supervisor-only table on boards. Its virtual addresses
+ * are well above user space even when the physical PLIC is below USTACK_TOP. */
+extern long rv_board_io[NPTE];
+#define KERN_RW (PTE_V | PTE_R | PTE_W | PTE_G | PTE_A | PTE_D)
+
 static void kernel_parts(long *root, long *l1)
 {
-    root[2] = mkpte(0, PTE_V | PTE_R | PTE_W | PTE_X | PTE_G | PTE_A | PTE_D);
-    l1[DEV_L1] = mkpte(IO_BASE - RAM_BASE, PTE_V | PTE_R | PTE_W | PTE_G | PTE_A | PTE_D);
     root[0] = mkpte(V2P(l1), PTE_V);
+    if (!rv_board) {
+        root[2] = mkpte(0, KERN_RW | PTE_X);
+        l1[DEV_L1] = mkpte(IO_BASE - RAM_BASE, KERN_RW);
+        return;
+    }
+    for (long off = 0; off < rv_hw.memsz; off += RV_GIGAPAGE)
+        root[(RAM_BASE + off) / RV_GIGAPAGE] = mkpte(off, KERN_RW | PTE_X);
+    root[RV_IO_VA / RV_GIGAPAGE] = mkpte(V2P(rv_board_io), PTE_V);
 }
 
 /* entry.tas, before kmain: the kernel's table, then Sv39 on */
 void rv_vm_init(void)
 {
+    if (rv_board) {
+        long uart_page = rv_hw.uart / RV_MEGAPAGE * RV_MEGAPAGE;
+        rv_board_io[0] = mkpte(uart_page - RAM_BASE, KERN_RW);
+        if (rv_hw.plic_context >= 0) {
+            rv_board_io[1] = mkpte(rv_hw.plic - RAM_BASE, KERN_RW);
+            rv_board_io[2] = mkpte(rv_hw.plic + RV_MEGAPAGE - RAM_BASE, KERN_RW);
+        }
+    }
     kernel_parts(rv_kroot, rv_kl1);
     kpt = V2P(rv_kroot);
     arch_pt_load(kpt);
+    if (rv_board) rv_board_mapped = 1;
 }
 
 /* satp for table pt: mode 8 (Sv39) in bits 63..60, so the value is

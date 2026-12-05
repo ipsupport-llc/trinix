@@ -22,26 +22,26 @@ static int fix, nerr, nfixed;
 static char *dupino;           /* inodes that claimed a block already claimed */
 static char *walked;           /* blocks the copying walk has met */
 static long copy_next;         /* where the search for a free block goes on */
+static int unshare_failed;
+
+static void report_result(int repaired)
+{
+    nerr++;
+    if (repaired) { printf("  [fixed]"); nfixed++; }
+    printf("\n");
+}
 
 static void problem3(int fixable, const char *fmt, long a, long b, long c)
 {
     printf("  ");
     printf(fmt, a, b, c);
-    nerr++;
-    if (fix && fixable) { printf("  [fixed]"); nfixed++; }
-    printf("\n");
+    report_result(fix && fixable);
 }
 
 static void problem(int fixable, const char *fmt, long a, long b)
 {
-    printf("  ");
-    printf(fmt, a, b);
-    nerr++;
-    if (fix && fixable) { printf("  [fixed]"); nfixed++; }
-    printf("\n");
+    problem3(fixable, fmt, a, b, 0);
 }
-
-static long dent_inum(long *e) { return DENT_INUM(e); }
 
 static void dent_name(long *e, char *out)
 {
@@ -109,6 +109,7 @@ static int unshare(long i, long *p, int level, long nblocks, long *owner, long *
         long nb = copy_block(i, b, nblocks, owner);
         if (!nb) {
             problem(0, "inode %ld: no free block for a copy of block %ld", i, b);
+            unshare_failed = 1;
             return 0;
         }
         *p = b = nb;
@@ -127,30 +128,203 @@ static int unshare(long i, long *p, int level, long nblocks, long *owner, long *
     return changed;
 }
 
+/* Count ordinary names in every directory before choosing a parent.
+ * Links from disconnected directories matter too. */
+static long *parent, *refs, *subdirs, *queue;
+static char *dtype, *seen, *dots;
+static long ninodes;
+static int new_lost_found;
+
+static int dotname(char *name) { return !strcmp(name, ".") || !strcmp(name, ".."); }
+
+static void find_parents(void)
+{
+    for (long d = 1; d < ninodes; d++) {
+        if (dtype[d] != T_DIR) continue;
+        long ino[27], e[DIRENT];
+        iread(d, ino);
+        for (long off = 0; off + DIRENT <= ino[I_SIZE]; off += DIRENT) {
+            char name[NAMELEN + 1];
+            readi(d, off, e, DIRENT);
+            long n = DENT_INUM(e);
+            if (n < 1 || n >= ninodes || !dtype[n]) continue;
+            dent_name(e, name);
+            if (dotname(name)) continue;
+            refs[n]++;
+            if (dtype[n] == T_DIR) parent[n] = refs[n] == 1 ? d : -1;
+        }
+    }
+}
+
+/* Write the name and size first, then publish the aligned inode word. */
+static int ck_link(long dir, char *name, long inum)
+{
+    long off = dirlink_try(dir, name, 0);
+    if (off < 0) return 0;
+    bmap_flush();
+    ck_sync();
+    long e[WU];
+    DENT_SET(e, inum);
+    return writei_try(dir, off, e, WU);
+}
+
+static void missing_dot(long d, char *name, long target)
+{
+    int repaired = fix && target > 0 && ck_link(d, name, target);
+    printf("  directory %ld has no \"%s\"", d, name);
+    report_result(repaired);
+}
+
+static void check_tree(long root, int bitmap_ready)
+{
+    long tail = 0;
+    queue[tail++] = root;
+    seen[root] = 1;
+    for (long head = 0; head < tail; head++) {
+        long d = queue[head], ino[27], e[DIRENT], up = d == 1 ? 1 : parent[d];
+        iread(d, ino);
+        if (ino[I_SIZE] % DIRENT) {
+            problem(1, "directory %ld has a partial entry at size %ld", d, ino[I_SIZE]);
+            if (fix) { ino[I_SIZE] -= ino[I_SIZE] % DIRENT; iwrite(d, ino); }
+        }
+        int has_dot = 0, has_dotdot = 0;
+        for (long off = 0; off + DIRENT <= ino[I_SIZE]; off += DIRENT) {
+            char name[NAMELEN + 1];
+            readi(d, off, e, DIRENT);
+            long n = DENT_INUM(e);
+            if (!n) continue;
+            dent_name(e, name);
+            if (n < 1 || n >= ninodes || !dtype[n]) {
+                printf("  directory %ld: entry \"%s\" names a free or invalid inode %ld", d, name, n);
+                nerr++;
+                if (fix) {
+                    DENT_SET(e, 0);
+                    writei(d, off, e, WU);
+                    printf("  [removed]");
+                    nfixed++;
+                }
+                printf("\n");
+                continue;
+            }
+            if (dotname(name)) {
+                int dot = !strcmp(name, ".");
+                long want = dot ? d : up;
+                if (dot ? has_dot : has_dotdot) {
+                    printf("  directory %ld has more than one \"%s\"", d, name);
+                    report_result(0);
+                } else if (want > 0 && n != want) {
+                    if (dot) problem(1, "directory %ld: \".\" is %ld", d, n);
+                    else problem3(1, "directory %ld: \"..\" is %ld, the parent is %ld", d, n, want);
+                    if (fix) { DENT_SET(e, want); writei(d, off, e, WU); }
+                }
+                if (dot) has_dot = 1;
+                else has_dotdot = 1;
+                continue;
+            }
+            if (dtype[n] != T_DIR) continue;
+            if (seen[n]) { problem(0, "directory %ld is reachable twice (again from %ld)", n, d); continue; }
+            seen[n] = 1;
+            subdirs[d]++;
+            queue[tail++] = n;
+        }
+        if (bitmap_ready) {
+            if (!has_dot) missing_dot(d, ".", d);
+            if (!has_dotdot) missing_dot(d, "..", up);
+        } else {
+            dots[d] = has_dot + 2 * has_dotdot;
+        }
+    }
+}
+
+/* A root with no incoming name can be moved as a unit when every
+ * descendant has just one incoming name, from within the subtree. */
+static int orphan_tree(long root)
+{
+    long tail = 0;
+    queue[tail++] = root;
+    for (long head = 0; head < tail; head++) {
+        long d = queue[head], ino[27], e[DIRENT];
+        iread(d, ino);
+        for (long off = 0; off + DIRENT <= ino[I_SIZE]; off += DIRENT) {
+            char name[NAMELEN + 1];
+            readi(d, off, e, DIRENT);
+            long n = DENT_INUM(e);
+            if (n < 1 || n >= ninodes || dtype[n] != T_DIR) continue;
+            dent_name(e, name);
+            if (dotname(name)) continue;
+            if (seen[n] || parent[n] != d || tail == ninodes) return 0;
+            queue[tail++] = n;
+        }
+    }
+    return 1;
+}
+
+static long recovery_dir(void)
+{
+    long d = dirlookup(1, "lost+found"), ino[27];
+    if (d) return seen[d] && parent[d] == 1 ? d : 0;
+    d = ialloc_try(T_DIR);
+    if (!d) return 0;
+    iread(d, ino);
+    ino[I_MODE] = 0700;
+    ino[I_NLINK] = 1;
+    iwrite(d, ino);
+    if (!ck_link(d, ".", d) || !ck_link(d, "..", 1) || !ck_link(1, "lost+found", d)) {
+        iread(d, ino);
+        itrunc(d, ino);
+        memset(ino, 0, sizeof ino);
+        iwrite(d, ino);
+        return 0;
+    }
+    dtype[d] = T_DIR;
+    seen[d] = 1;
+    refs[d] = 1;
+    parent[d] = 1;
+    subdirs[1]++;
+    new_lost_found = 1;
+    return d;
+}
+
+static int reconnect(long lf, long i, char *name)
+{
+    if (lf <= 0) return 0;
+    snprintf(name, NAMELEN, "#%ld", i);
+    for (long suffix = 1; suffix < ninodes && dirlookup(lf, name); suffix++)
+        snprintf(name, NAMELEN, "#%ld.%ld", i, suffix);
+    if (dirlookup(lf, name)) return 0;
+    return ck_link(lf, name, i);
+}
+
 static int cmd_fsck(int repair)
 {
-    long ninodes = sb[2], nblocks = sb[1], data = sb[7];
+    ninodes = sb[2];
+    long nblocks = sb[1], data = sb[7];
     long *owner = calloc(nblocks, sizeof(long));
-    long *refs = calloc(ninodes, sizeof(long));
-    long *subdirs = calloc(ninodes, sizeof(long));
-    long *parent = calloc(ninodes, sizeof(long));
-    char *seen = calloc(ninodes, 1);
-    long *queue = malloc(ninodes * sizeof(long));
+    refs = calloc(ninodes, sizeof(long));
+    subdirs = calloc(ninodes, sizeof(long));
+    parent = calloc(ninodes, sizeof(long));
+    seen = calloc(ninodes, 1);
+    dtype = calloc(ninodes, 1);
+    dots = calloc(ninodes, 1);
+    queue = malloc(ninodes * sizeof(long));
     long ino[27], used_inodes = 0, used_blocks = 0, i, k;
     dupino = calloc(ninodes, 1);
     walked = calloc(nblocks, 1);
     copy_next = data;
     fix = repair;
-    printf("file system %s\n", sb[SB_STATE] == 1 ? "marked clean" : "not marked clean");
+    int was_clean = sb[SB_STATE] == 1;
+    printf("file system %s\n", was_clean ? "marked clean" : "not marked clean");
+    if (fix && was_clean) { set_state(0); ck_sync(); }
     printf("phase 1: inodes and blocks\n");
     for (i = 1; i < ninodes; i++) {
         iread(i, ino);
         if (ino[0] == 0) continue;
-        if (ino[0] != T_DIR && ino[0] != T_FILE && ino[0] != T_DEV && ino[0] != 5 && ino[0] != 6) {   /* 5 symlink, 6 socket */
+        if (ino[0] != T_DIR && ino[0] != T_FILE && ino[0] != T_DEV && (ino[0] < 4 || ino[0] > 6)) {   /* 4 fifo, 5 symlink, 6 socket */
             problem(1, "inode %ld: bad type %ld (cleared)", i, ino[0]);
             if (fix) { memset(ino, 0, sizeof ino); iwrite(i, ino); }
             continue;
         }
+        dtype[i] = (char)ino[I_TYPE];
         used_inodes++;
         int dirty = 0;
         if (ino[I_TYPE] != T_DEV)
@@ -179,65 +353,12 @@ static int cmd_fsck(int repair)
         if (dirty) iwrite(i, ino);
     }
 
+    if (unshare_failed) return 4;   /* later repairs may edit directory data in place */
+
     printf("phase 2: directory tree\n");
-    long head = 0, tail = 0;
-    iread(1, ino);
-    if (ino[0] != T_DIR) { printf("  the root (inode 1) is not a directory; giving up\n"); return 4; }
-    queue[tail++] = 1;
-    seen[1] = 1;
-    parent[1] = 1;
-    while (head < tail) {
-        long d = queue[head++], dino_[27], e[DIRENT];
-        iread(d, dino_);
-        int has_dot = 0, has_dotdot = 0;
-        for (long off = 0; off < dino_[2]; off += DIRENT) {
-            char name[NAMELEN + 1];
-            readi(d, off, e, DIRENT);
-            long n = dent_inum(e);
-            if (!n) continue;
-            dent_name(e, name);
-            long ci[27];
-            int bad = n < 1 || n >= ninodes;
-            if (!bad) { iread(n, ci); bad = ci[0] == 0; }
-            if (bad) {
-                printf("  ");
-                printf("directory %ld: entry \"%s\" names a free or invalid inode %ld", d, name, n);
-                nerr++;
-                if (fix) { memset(e, 0, sizeof e); writei(d, off, e, DIRENT); printf("  [removed]"); nfixed++; }
-                printf("\n");
-                continue;
-            }
-            if (!strcmp(name, ".")) {
-                has_dot = 1;
-                if (n != d) {
-                    problem(1, "directory %ld: \".\" is %ld", d, n);
-                    if (fix) { DENT_SET(e, d); writei(d, off, e, DIRENT); }
-                }
-                continue;
-            }
-            if (!strcmp(name, "..")) {
-                has_dotdot = 1;
-                long want = parent[d];
-                if (n != want) {
-                    problem3(1, "directory %ld: \"..\" is %ld, the parent is %ld", d, n, want);
-                    if (fix) { DENT_SET(e, want); writei(d, off, e, DIRENT); }
-                    n = want;
-                }
-                if (d != 1) refs[n]++;               /* a parent's link from its child */
-                continue;
-            }
-            refs[n]++;
-            if (ci[0] == T_DIR) {
-                if (seen[n]) { problem(0, "directory %ld is reachable twice (again from %ld)", n, d); continue; }
-                seen[n] = 1;
-                parent[n] = d;
-                subdirs[d]++;
-                queue[tail++] = n;
-            }
-        }
-        if (!has_dot) problem(0, "directory %ld has no \".\"%s", d, (long)"");
-        if (!has_dotdot) problem(0, "directory %ld has no \"..\"%s", d, (long)"");
-    }
+    if (dtype[1] != T_DIR) { printf("  the root (inode 1) is not a directory; giving up\n"); return 4; }
+    find_parents();
+    check_tree(1, 0);
 
     printf("phase 3: block bitmap\n");
     long leaked = 0, lost = 0;
@@ -254,39 +375,49 @@ static int cmd_fsck(int repair)
         }
         if (dirty) twrite(sb[5] + bb, t);
     }
-    if (lost) problem(1, "%ld blocks in use are marked free%s", lost, (long)"");
-    if (leaked) problem(1, "%ld blocks marked in use belong to no file%s", leaked, (long)"");
+    if (lost) problem(1, "%ld blocks in use are marked free", lost, 0);
+    if (leaked) problem(1, "%ld blocks marked in use belong to no file", leaked, 0);
 
+
+    for (i = 1; i < ninodes; i++) {
+        if (!seen[i]) continue;
+        if (dots[i] % 2 == 0) missing_dot(i, ".", i);
+        if (dots[i] < 2) missing_dot(i, "..", i == 1 ? 1 : parent[i]);
+    }
 
     printf("phase 4: unreferenced inodes\n");
     long lf = 0;
+    for (i = 2; fix && i < ninodes; i++) {
+        if (dtype[i] != T_DIR || seen[i] || parent[i] || !orphan_tree(i)) continue;
+        if (!lf) { lf = recovery_dir(); if (!lf) lf = -1; }
+        char name[NAMELEN];
+        if (!reconnect(lf, i, name)) continue;
+        printf("  directory %ld is not in the tree  [moved to /lost+found/%s]\n", i, name);
+        nerr++;
+        nfixed++;
+        refs[i]++;
+        parent[i] = lf;
+        subdirs[lf]++;
+        check_tree(i, 1);
+    }
     for (i = 2; i < ninodes; i++) {
-        iread(i, ino);
-        if (ino[0] == 0 || refs[i] || seen[i] || i == lf) continue;
-        if (ino[0] == T_DIR) {
-            problem(0, "directory %ld is not in the tree%s", i, (long)"");
+        if (!dtype[i]) continue;
+        if (dtype[i] == T_DIR) {
+            if (!seen[i]) problem(0, "directory %ld is not in the tree", i, 0);
             continue;
         }
+        if (refs[i]) continue;
+        iread(i, ino);
         printf("  inode %ld (type %ld, %ld " UNITS ") is not in any directory", i, ino[0], ino[2]);
         nerr++;
         if (fix) {
+            if (!lf) { lf = recovery_dir(); if (!lf) lf = -1; }
             char name[NAMELEN];
-            if (!lf) {
-                lf = dirlookup(1, "lost+found");
-                if (!lf) {                   /* the bitmap is right by now */
-                    make_dir(1, "lost+found");
-                    lf = dirlookup(1, "lost+found");
-                    seen[lf] = 1;
-                    parent[lf] = 1;
-                    subdirs[1]++;
-                    refs[lf] = 1;
-                }
+            if (reconnect(lf, i, name)) {
+                refs[i]++;
+                printf("  [moved to /lost+found/%s]", name);
+                nfixed++;
             }
-            snprintf(name, sizeof name, "#%ld", i);
-            dirlink(lf, name, i);
-            refs[i] = 1;
-            printf("  [moved to /lost+found/%s]", name);
-            nfixed++;
         }
         printf("\n");
     }
@@ -295,7 +426,7 @@ static int cmd_fsck(int repair)
     for (i = 1; i < ninodes; i++) {
         iread(i, ino);
         if (ino[0] == 0) continue;
-        long want = ino[0] == T_DIR ? (i == 1 ? 2 + subdirs[1] : refs[i]) : refs[i];
+        long want = ino[0] == T_DIR ? (i == 1 ? 2 : 1) + subdirs[i] : refs[i];
         if (ino[0] == T_DIR && i != 1 && !seen[i]) continue;   /* reported above */
         if (ino[1] != want) {
             problem3(1, "inode %ld: link count %ld, should be %ld", i, ino[1], want);
@@ -303,12 +434,23 @@ static int cmd_fsck(int repair)
         }
     }
 
+    used_inodes += new_lost_found;
+    if (bm) {
+        used_blocks = 0;
+        for (long b = data; b < nblocks; b++) if (bm[b]) used_blocks++;
+    }
     printf("%ld/%ld inodes, %ld/%ld data blocks in use; ", used_inodes, ninodes - 1,
            used_blocks, nblocks - data);
     if (!nerr) printf("clean\n");
     else printf("%d problem%s, %d fixed%s\n", nerr, nerr == 1 ? "" : "s", nfixed,
                 !fix ? " (run with -y to repair)" : "");
-    if (fix && nfixed == nerr && sb[SB_STATE] != 1) { set_state(1); printf("marked clean\n"); }
+    if (fix && nfixed == nerr) {
+        bmap_flush();
+        ck_sync();
+        set_state(1);
+        ck_sync();
+        if (!was_clean) printf("marked clean\n");
+    }
     else if (!fix && !nerr && sb[SB_STATE] != 1) printf("(not marked clean: -y marks it)\n");
     return !nerr ? 0 : nfixed == nerr ? 1 : 4;
 }
