@@ -1,0 +1,967 @@
+"""agent: a coding agent for OpenAI-compatible endpoints (see agent(1))."""
+import os
+import sys
+import socket
+import ssl
+import subprocess
+import json
+import term
+TIMEOUT = 600               # seconds a read of the answer may wait
+STEPS = 40                  # tool rounds for one task
+CLIP = 12000                # characters of a tool's output the model gets
+SHOW = 12                   # lines of it shown on the terminal
+READ = 200                  # lines read gives at a time
+LINE = 500                  # characters of a line read gives
+KEEP = 4                    # the last messages fit() leaves whole
+DROPPED = "[the output was dropped to save context]"
+HEX = "0123456789abcdef"
+TOOLS = ('[{"type":"function","function":{"name":"sh","description":'
+         '"Run one command line with /bin/sh (POSIX sh, not bash) in the working directory. Standard input '
+         'is empty, so nothing interactive works (no vi, no pagers, no prompts), and a command that does not '
+         'end stops you: run servers in the background with their output to a file. The output (stdout and '
+         'stderr together, long output cut in the middle) and the exit status come back.",'
+         '"parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},'
+         '{"type":"function","function":{"name":"write","description":'
+         '"Write a whole file, making its directory when it is missing. For new files and for small files '
+         'you rewrite completely; change an existing file with edit.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},'
+         '"required":["path","content"]}}},'
+         '{"type":"function","function":{"name":"read","description":'
+         '"Read a text file with line numbers: limit lines (default 200) from line offset (default 1). The '
+         'last line says where the rest begins. Read a file before you edit it.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},'
+         '"limit":{"type":"integer"}},"required":["path"]}}},'
+         '{"type":"function","function":{"name":"edit","description":'
+         '"Replace one exact text in a file. old must occur exactly once: copy it from read without the line '
+         'numbers and the tab after them, with enough of the lines around it to be unique; new replaces it.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},'
+         '"new":{"type":"string"}},"required":["path","old","new"]}}}]')
+INSTRUCTIONS = """You are a coding agent. You work inside trinix, a small Unix-like operating system \
+that runs on trivm, a balanced-ternary machine, or on riscv64 (uname -m says which). The \
+working directory is {cwd}; relative paths are taken from there.
+
+Tools:
+- sh runs one command line with /bin/sh (POSIX sh, not bash). Its input is empty: nothing \
+interactive works (no vi, no pagers, no questions), and a command that never ends stops \
+you, so run a server in the background with its output to a file. Long output is cut in \
+the middle.
+- read shows a file with line numbers, 200 lines at a time; offset goes on from there.
+- write writes a whole file: for new files, or small ones you rewrite completely.
+- edit replaces one exact text that occurs once in the file. Read the file first and copy \
+old from it without the line numbers, with enough lines around it to be unique. Use edit, \
+not write, to change an existing file.
+
+The system: cc builds C (cc -o prog prog.c), make runs Makefiles, ty compiles and runs \
+Tryton, a statically typed subset of Python 3 (ty prog.ty; man ty says what it takes), \
+and man NAME documents a command. There are ls, cat, grep, find, sed, sort, uniq, wc, \
+head, tail, cut, tr, xargs, tar, diff and awk; there is no bash, python, git or curl \
+(wget fetches a URL). pkg search lists packages and pkg install NAME installs one.
+
+How to work: look first (ls, grep, read), make small changes, build and run what you \
+changed to check it, and fix what fails. Do not stop to ask; when the task is done, say \
+in a few lines what you did and how to use it."""
+
+class BadJSON(Exception): pass
+class Failed(Exception): pass               # the endpoint said no: the task ends
+# All terminal state and widgets belong to term; agent supplies the content.
+def look(role: str) -> str:
+    """a role's style in the theme: dark is for light text on a dark
+    terminal, light for dark text on a light one; model text and tool
+    output keep the terminal's own colors"""
+    dark = theme == "dark"
+    if role == "you": return term.style(6 if dark else 4, -1, True)
+    if role == "tool": return term.style(3 if dark else 5, -1, False)
+    if role == "minus": return term.style(1, -1, False)
+    if role == "plus": return term.style(2, -1, False)
+    if role == "note": return term.style(5 if dark else 4, -1, False)
+    if role == "error": return term.style(1, -1, True)
+    return ""
+
+def draw() -> None:
+    size = term.size()
+    h, w = max(1, size[0] - 2), max(1, size[1] - 1)
+    screen = term.paint(tlines, tstyles, w, h, scroll)
+    info = f"{model} | {url} | {estimate()}/{context} | {state}"
+    screen += term.move(h, 0) + term.inverse() + term.status(info, w) + term.style(-1, -1, False)
+    screen += term.move(h + 1, 0) + (term.status(question, w) if question else "> " + term.editor(max(1, w - 2)))
+    term.frame(screen)
+
+def draw_input() -> None:
+    """only the input line: what a key typed into it changes"""
+    size = term.size()
+    h, w = max(1, size[0] - 2), max(1, size[1] - 1)
+    term.frame(term.move(h + 1, 0) + "> " + term.editor(max(1, w - 2)))
+
+def redact(s: str) -> str:
+    for secret in [key, stored_key]:
+        if secret:
+            s = s.replace(jstr(secret)[1:-1], "[redacted]").replace(secret, "[redacted]")
+    return s
+
+def say(s: str, role: str) -> None:
+    """a line for the user; role (you, tool, out, minus, plus, model, note,
+    error) picks its style in the full-screen mode"""
+    global scroll
+    s = redact(s)
+    if tui:
+        for line in s.split("\n"):
+            tlines.append(line)
+            troles.append(role)
+            tstyles.append(look(role))
+        scroll = 0
+        draw()
+    else:
+        print(s)
+
+def ui_event(k: str) -> None:
+    global scroll
+    if k == "CTRL-C": raise KeyboardInterrupt
+    if k == "PGUP":
+        scroll += max(1, term.size()[0] - 2)
+    elif k == "PGDN":
+        scroll = max(0, scroll - max(1, term.size()[0] - 2))
+    if k:
+        draw()
+
+def confirm(q: str) -> str:
+    global question, state
+    question, state = q, "confirmation"
+    try:
+        while True:
+            draw()
+            k = term.key(-1)
+            if k == "CTRL-C": raise KeyboardInterrupt
+            if k == "CTRL-D" or k == "EOF": raise EOFError
+            a = term.answer(k)
+            if a: return a
+            ui_event(k)
+    finally:
+        question, state = "", "working"
+
+# ---- JSON out ----
+
+def jstr(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+# ---- JSON in: (path, value) pairs, as serve.ty ----
+
+def ws(b: bytes, i: int) -> int:
+    while i < len(b) and (b[i] == 32 or b[i] == 10 or b[i] == 13 or b[i] == 9):
+        i += 1
+    return i
+
+def expect(b: bytes, i: int, c: int, what: str) -> int:
+    i = ws(b, i)
+    if i >= len(b) or b[i] != c: raise BadJSON(f"expected {what} at byte {i}")
+    return i + 1
+
+def putcp(out: list[int], cp: int) -> None:
+    """code point cp as UTF-8; '?' for what a Tryton str cannot hold"""
+    if cp <= 0 or cp > 9841:
+        out.append(63)
+    elif cp < 128:
+        out.append(cp)
+    elif cp < 2048:
+        out += [192 + cp // 64, 128 + cp % 64]
+    else:
+        out += [224 + cp // 4096, 128 + cp // 64 % 64, 128 + cp % 64]
+
+def utf8char(b: bytes, i: int, out: list[int]) -> int:
+    c = b[i]
+    k = 1 if 194 <= c < 224 else 2 if 224 <= c < 240 else 3 if 240 <= c < 245 else 0
+    if c < 128 or k == 0:
+        putcp(out, c if c < 128 else 63)
+        return i + 1
+    cp = c % (64 // 2 ** k)
+    for j in range(k):
+        i += 1
+        if i >= len(b) or b[i] < 128 or b[i] >= 192:
+            out.append(63)
+            return i
+        cp = cp * 64 + b[i] - 128
+    putcp(out, 0 if k == 2 and cp < 2048 else cp)
+    return i + 1
+
+def text(b: bytes) -> str:
+    out: list[int] = []
+    i = 0
+    while i < len(b):
+        i = utf8char(b, i, out)
+    return bytes(out).decode()
+
+def hex4(b: bytes, i: int) -> int:
+    v = 0
+    for j in range(4):
+        d = HEX.find(b[i + j:i + j + 1].decode().lower()) if i + j < len(b) else -1
+        if d < 0: raise BadJSON("a bad \\u escape")
+        v = v * 16 + d
+    return v
+
+def jstring(b: bytes, i: int) -> tuple[str, int]:
+    i = expect(b, i, 34, "a string")
+    out: list[int] = []
+    while True:
+        if i >= len(b): raise BadJSON("a string does not end")
+        c = b[i]
+        if c == 34: return bytes(out).decode(), i + 1
+        if c != 92:
+            i = utf8char(b, i, out)
+            continue
+        e = b[i + 1:i + 2]
+        i += 2
+        if e == b"u":
+            cp = hex4(b, i)
+            i += 4
+            if 55296 <= cp < 56320 and b[i:i + 2] == b"\\u" and 56320 <= hex4(b, i + 2) < 57344:
+                i += 6
+                cp = 65536                      # a surrogate pair: beyond a str
+            putcp(out, cp)
+        elif e == b"n":
+            out.append(10)
+        elif e == b"t":
+            out.append(9)
+        elif e == b"r":
+            out.append(13)
+        elif e == b"b":
+            out.append(8)
+        elif e == b"f":
+            out.append(12)
+        elif e == b'"' or e == b"\\" or e == b"/":
+            out.append(e[0])
+        else:
+            raise BadJSON("a bad escape")
+
+def flat(b: bytes, i: int, path: str, depth: int, d: dict[str, str]) -> int:
+    """the value at b[i] into d: key "a.0.b", value kind + text (s a
+    string, n a number as written, w true, false or null); the next i"""
+    i = ws(b, i)
+    c = b[i] if i < len(b) else 0
+    if c == 123 or c == 91:                     # an object or an array
+        if depth > 30: raise BadJSON("nested too deep")
+        i += 1
+        n = 0
+        while True:
+            i = ws(b, i)
+            if i < len(b) and b[i] == c + 2:    # } or ]
+                if path:
+                    d[path] = ("a" if c == 91 else "o") + str(n)      # an object or array of n
+                return i + 1
+            if n > 0:
+                i = expect(b, i, 44, "','")
+            k = str(n)
+            if c == 123:
+                k, i = jstring(b, i)
+                i = expect(b, i, 58, "':'")
+            i = flat(b, i, path + "." + k if path else k, depth + 1, d)
+            n += 1
+    if c == 34:
+        s, i = jstring(b, i)
+        d[path] = "s" + s
+        return i
+    for w in ["true", "false", "null"]:
+        if b[i:i + len(w)] == w.encode():
+            d[path] = "w" + w
+            return i + len(w)
+    at = i
+    while i < len(b) and b[i:i + 1] in b"0123456789+-.eE":
+        i += 1
+    if i == at: raise BadJSON(f"expected a value at byte {i}")
+    d[path] = "n" + b[at:i].decode()
+    return i
+
+def parse(b: bytes) -> dict[str, str]:
+    d: dict[str, str] = {}
+    i = ws(b, flat(b, 0, "", 0, d))
+    if i < len(b): raise BadJSON(f"extra data at byte {i}")
+    return d
+
+def sval(d: dict[str, str], k: str) -> str:
+    """the string at k, or "" (absent, null, or not a string)"""
+    v = d.get(k, "")
+    return v[1:] if v.startswith("s") else ""
+
+def ival(d: dict[str, str], k: str, default: int) -> int:
+    """the whole number at k (written as a number or as a string), or default"""
+    v = d.get(k, "")
+    t = v[1:]
+    if (v.startswith("n") or v.startswith("s")) and t.isdigit(): return int(t)
+    return default
+
+# ---- HTTP ----
+
+def split_url(url: str) -> tuple[bool, str, int, str]:
+    """https?://host[:port][/prefix] as (tls, host, port, prefix)"""
+    tls = url.startswith("https://")
+    if not tls and not url.startswith("http://"): raise Failed(f"{url}: not an http:// or https:// URL")
+    rest = url[8:] if tls else url[7:]
+    slash = rest.find("/")
+    hostport = rest if slash < 0 else rest[:slash]
+    prefix = "" if slash < 0 else rest[slash:]
+    while prefix.endswith("/"):
+        prefix = prefix[:len(prefix) - 1]
+    port = 443 if tls else 80
+    colon = hostport.find(":")
+    host = hostport
+    if colon >= 0:
+        host = hostport[:colon]
+        if not hostport[colon + 1:].isdigit(): raise Failed(f"{url}: a bad port")
+        port = int(hostport[colon + 1:])
+    return tls, host, port, prefix
+
+def hexnum(s: str) -> int:
+    v = 0
+    t = s.split(";")[0].strip().lower()
+    if t == "": raise Failed("a bad chunk size in the answer")
+    for c in t:
+        n = HEX.find(c)
+        if n < 0: raise Failed("a bad chunk size in the answer")
+        v = v * 16 + n
+    return v
+
+def dechunk(b: bytes) -> bytes:
+    parts: list[bytes] = []
+    while True:
+        j = b.find(b"\r\n")
+        if j < 0: raise Failed("the answer ends inside a chunk")
+        n = hexnum(b[:j].decode())
+        if n == 0: return b"".join(parts)
+        parts.append(b[j + 2:j + 2 + n])
+        b = b[j + 4 + n:]
+
+def http(url: str, key: str, body: bytes, models: bool) -> tuple[int, bytes]:
+    event("request", text(body), -1)
+    tls, host, port, prefix = split_url(url)
+    sock = socket.create_connection((host, port), TIMEOUT)
+    if tls:
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    auth = f"Authorization: Bearer {key}\r\n" if key else ""
+    hosthdr = host if port == (443 if tls else 80) else f"{host}:{port}"
+    target = "GET " + prefix + "/models" if models else "POST " + prefix + "/chat/completions"
+    head = (f"{target} HTTP/1.1\r\nHost: {hosthdr}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+            f"Accept-Encoding: identity\r\nConnection: close\r\n{auth}\r\n")
+    parts: list[bytes] = []
+    try:
+        sock.sendall(head.encode() + body)
+        if tui:
+            sock.settimeout(1)
+        waits = 0
+        while True:
+            if tui:
+                ui_event(term.key(0))
+            try:
+                part = sock.recv(65536)
+            except (TimeoutError, InterruptedError):
+                if not tui: raise
+                ui_event(term.key(0))
+                waits += 1
+                if waits >= TIMEOUT: raise Failed("the endpoint timed out")
+                continue
+            if part == b"": break
+            parts.append(part)
+    finally:
+        sock.close()
+    data = b"".join(parts)
+    end = data.find(b"\r\n\r\n")
+    if end < 0: raise Failed("the endpoint closed without an answer")
+    lines = data[:end].decode("ascii").split("\r\n")
+    words = lines[0].split()
+    if len(words) < 2 or not words[1].isdigit(): raise Failed(f"not an HTTP answer: {lines[0]}")
+    payload = data[end + 4:]
+    for h in lines[1:]:
+        if h.lower().replace(" ", "") == "transfer-encoding:chunked":
+            payload = dechunk(payload)
+    event("answer", text(payload), int(words[1]))
+    return int(words[1]), payload
+
+# ---- the tools ----
+
+def clip(s: str) -> str:
+    if len(s) <= CLIP: return s
+    return s[:CLIP // 2] + f"\n[... {len(s) - CLIP} characters left out ...]\n" + s[len(s) - CLIP // 2:]
+
+def show(s: str, diff: bool) -> None:
+    if s.endswith("\n"):
+        s = s[:len(s) - 1]
+    lines = s.split("\n")
+    limit = 3 if tui else SHOW
+    for line in lines[:limit]:
+        say("  " + line[:200], ("minus" if line.startswith("- ") else "plus") if diff else "out")
+    if len(lines) > limit:
+        say(f"  ... ({len(lines) - limit} more lines)", "out")
+
+def run_sh(cmd: str) -> str:
+    global tool_status
+    sys.stdout.flush()
+    r = subprocess.run(["sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, input="")
+    tool_status = r.returncode
+    out = r.stdout
+    if out and not out.endswith("\n"):
+        out += "\n"
+    return out + f"[exit status {r.returncode}]"
+
+def write_file(path: str, content: str) -> str:
+    folder = os.path.dirname(path)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+    return f"wrote {path}: {len(content.split(chr(10)))} lines"
+
+def read_file(path: str, offset: int, limit: int) -> str:
+    with open(path) as f:
+        s = f.read()
+    lines = s.split("\n")
+    if s.endswith("\n"):
+        lines.pop()
+    n = len(lines)
+    if n == 0: return f"{path} is empty"
+    if offset < 1:
+        offset = 1
+    if limit < 1:
+        limit = READ
+    if offset > n: return f"{path} has {n} lines"
+    end = min(n, offset - 1 + limit)
+    out: list[str] = []
+    for k in range(offset - 1, end):
+        line = lines[k]
+        if len(line) > LINE:
+            line = line[:LINE] + f" [... {len(line) - LINE} more characters]"
+        out.append(f"{k + 1}\t{line}")
+    if end < n:
+        out.append(f"[lines {offset}-{end} of {n}; the rest from offset {end + 1}]")
+    return clip("\n".join(out))
+
+def edit_file(path: str, old: str, new: str) -> str:
+    if old == "": return "error: old is empty (use write for a new file)"
+    with open(path) as f:
+        s = f.read()
+    i = s.find(old)
+    if i < 0: return f"error: old does not occur in {path}"
+    if s[i + 1:].find(old) >= 0: return f"error: old occurs more than once in {path}; give more of the text around it"
+    with open(path, "w") as f:
+        f.write(s[:i] + new + s[i + len(old):])
+    return f"edited {path}"
+
+def call_tool(name: str, args: str) -> str:
+    """runs one call, asking first unless -y; what goes back to the model"""
+    global ask, tool_status
+    tool_status = 1
+    try:
+        a = parse(args.encode())
+    except BadJSON as e:
+        return f"error: the arguments are not JSON ({e})"
+    if name == "sh":
+        say(f"$ {sval(a, 'command')}", "tool")
+    elif name == "write":
+        say(f"write {sval(a, 'path')} ({len(sval(a, 'content').split(chr(10)))} lines)", "tool")
+    elif name == "edit":
+        say(f"edit {sval(a, 'path')}", "tool")
+        show("- " + sval(a, "old").replace("\n", "\n- ") + "\n+ " + sval(a, "new").replace("\n", "\n+ "), True)
+    elif name == "read":
+        say(f"read {sval(a, 'path')} from line {ival(a, 'offset', 1)}", "tool")
+    else:
+        return f"error: no tool {name} (there are sh, read, write and edit)"
+    need = ["command"] if name == "sh" else ["path", "content"] if name == "write" else ["path", "old", "new"] if name == "edit" else ["path"]
+    for k in need:
+        if not a.get(k, "").startswith("s"): return f"error: {name} needs {k}, a string"
+    if name == "sh" and sval(a, "command").strip() == "": return "error: sh with an empty command"
+    if name != "sh" and sval(a, "path") == "": return f"error: {name} with an empty path"
+    if ask and name != "read":
+        try:
+            yes = confirm("Run it? [y/n/a]") if tui else input("  run it? [y/n/a] ").strip().lower()
+        except EOFError:
+            if tui: raise
+            yes = "n"
+        if yes == "a":
+            ask = False
+        elif yes != "y":
+            return "the user declined this call"
+    try:
+        if name == "sh":
+            out = run_sh(sval(a, "command"))
+            show(out, False)
+            return clip(out)
+        if name == "read":
+            out = read_file(sval(a, "path"), ival(a, "offset", 1), ival(a, "limit", READ))
+            if tui:
+                show(out, False)
+            else:
+                say(f"  {len(out.split(chr(10)))} lines", "out")
+            tool_status = 0
+            return out
+        if name == "write":
+            out = write_file(sval(a, "path"), sval(a, "content"))
+        else:
+            out = edit_file(sval(a, "path"), sval(a, "old"), sval(a, "new"))
+        tool_status = 1 if out.startswith("error:") else 0
+        say("  " + out, "out")
+        return out
+    except (OSError, ValueError) as e:
+        say(f"  {e}", "error")
+        return f"error: {e}"
+
+# ---- the conversation: msgs, with each one's kind and tool call id ----
+
+def add(kind: str, tid: str, js: str) -> None:
+    msgs.append(js)
+    kinds.append(kind)
+    tids.append(tid)
+
+def chars() -> int:
+    n = len(TOOLS)
+    for m in msgs:
+        n += len(m)
+    return n
+
+def estimate() -> int:
+    """the conversation's tokens: the last answer's usage and a third of
+    the characters added since, or a third of them all"""
+    if used > 0: return max(0, used + (chars() - used_at) // 3)
+    return chars() // 3
+
+def users() -> int:
+    n = 0
+    for k in kinds:
+        if k == "user":
+            n += 1
+    return n
+
+def fit(force: bool) -> None:
+    """past three quarters of the context: drop the output of older tool
+    calls (all but the last KEEP messages; forced, all but the newest
+    output), then whole older tasks"""
+    global msgs, kinds, tids
+    room = context * 3 // 4
+    before = estimate()
+    if not force and before <= room: return
+    last = 0
+    for k in range(len(kinds)):
+        if kinds[k] == "tool":
+            last = k
+    i = 1
+    while i < len(msgs) and (force or estimate() > room):
+        if kinds[i] == "tool" and (i < len(msgs) - KEEP or (force and i != last)):
+            msgs[i] = '{"role":"tool","tool_call_id":' + jstr(tids[i]) + ',"content":' + jstr(DROPPED) + "}"
+            kinds[i] = "dropped"
+        i += 1
+    while (force or estimate() > room) and users() > 1:
+        j = 2
+        while kinds[j] != "user":
+            j += 1
+        msgs = [msgs[0]] + msgs[j:]
+        kinds = [kinds[0]] + kinds[j:]
+        tids = [tids[0]] + tids[j:]
+    say(f"agent: the context was about {before} tokens of {context}: older output dropped, about {estimate()} now", "note")
+
+def event(kind: str, data: str, status: int) -> None:
+    global logfile
+    if not logfile: return
+    try:
+        stamp = subprocess.run(["date", "+%s"], capture_output=True, text=True)
+        if stamp.returncode != 0 or not stamp.stdout.strip().isdigit(): raise OSError("cannot read timestamp")
+        clean = redact(data)
+        with open(logfile, "a") as f:
+            f.write('{"session":' + jstr(session) + ',"timestamp":' + stamp.stdout.strip() +
+                    ',"event":' + jstr(kind) + ',"data":' + jstr(clean) + ',"status":' + str(status) + '}\n')
+    except OSError:
+        logfile = ""
+        raise Failed("cannot append session log")
+
+def request() -> bytes:
+    return ("{" + '"model":' + jstr(model) + ',"messages":[' + ",".join(msgs) +
+            '],"tools":' + TOOLS + "}").encode()
+
+def models() -> list[str]:
+    code, body = http(url, key, b"", True)
+    try:
+        d = parse(body)
+    except BadJSON as e:
+        raise Failed(f"HTTP {code}, models are not JSON ({e})")
+    if code != 200:
+        raise Failed(f"HTTP {code}: {sval(d, 'error.message') if sval(d, 'error.message') else text(body[:300])}")
+    count = d.get("data", "")
+    if not count.startswith("a") or not count[1:].isdigit(): raise Failed("models: missing data array")
+    names: list[str] = []
+    for n in range(int(count[1:])):
+        name = sval(d, f"data.{n}.id")
+        if not name: raise Failed("models: missing model id")
+        names.append(name)
+    return names
+
+def list_models() -> None:
+    global available
+    available = models()
+    for n in range(len(available)):
+        name = available[n]
+        say(f"{n + 1}. {name}" + (" *" if name == model else ""), "note")
+    if not available:
+        say("No models returned by the endpoint", "note")
+
+def too_long(code: int, msg: str) -> bool:
+    m = msg.lower()
+    return (code == 400 or code == 413) and ("context" in m or "too long" in m or "maximum" in m or "tokens" in m)
+
+def turn() -> bool:
+    """one exchange: the answer goes into msgs, tools run; True when the
+    model is done (it called no tool)"""
+    global used, used_at, state
+    if tui:
+        state = "requesting"
+        ui_event(term.key(0))
+        draw()
+    fit(False)
+    for attempt in range(2):
+        payload = request()
+        code, body = http(url, key, payload, False)
+        try:
+            d = parse(body)
+        except BadJSON as e:
+            raise Failed(f"HTTP {code}, an answer that is not JSON ({e}): {text(body[:300])}")
+        if code == 200 and "choices.0.message" in d: break
+        msg = sval(d, "error.message")
+        if attempt == 0 and too_long(code, msg) and len(msgs) > 2:
+            fit(True)
+            continue
+        raise Failed(f"HTTP {code}: {msg if msg else text(body[:300])}")
+    m = "choices.0.message"
+    content = sval(d, m + ".content")
+    if content.strip():
+        say(content.strip(), "model")
+    calls: list[tuple[str, str, str]] = []
+    n = 0
+    while m + f".tool_calls.{n}.function.name" in d:
+        t = m + f".tool_calls.{n}"
+        cid = sval(d, t + ".id")
+        calls.append((cid if cid else f"call_{n}", sval(d, t + ".function.name"), sval(d, t + ".function.arguments")))
+        n += 1
+    out = '{"role":"assistant","content":' + (jstr(content) if content or not calls else "null")
+    if calls:
+        js: list[str] = []
+        for cid, name, args in calls:
+            js.append('{"id":' + jstr(cid) + ',"type":"function","function":{"name":' + jstr(name) +
+                      ',"arguments":' + jstr(args) + "}}")
+        out += ',"tool_calls":[' + ",".join(js) + "]"
+    add("assistant", "", out + "}")
+    used = ival(d, "usage.prompt_tokens", 0) + ival(d, "usage.completion_tokens", 0)
+    used_at = chars()
+    for cid, name, args in calls:
+        if tui:
+            state = "tool " + name
+            ui_event(term.key(0))
+        result = call_tool(name, args)
+        event("tool", '{"id":' + jstr(cid) + ',"name":' + jstr(name) + ',"arguments":' + jstr(args) + ',"result":' + jstr(result) + '}', tool_status)
+        add("tool", cid, '{"role":"tool","tool_call_id":' + jstr(cid) + ',"content":' + jstr(result) + "}")
+    return not calls
+
+def task(what: str) -> int:
+    global msgs, kinds, tids, used, used_at
+    saved_used, saved_at = used, used_at
+    saved_msgs, saved_kinds, saved_tids = msgs.copy(), kinds.copy(), tids.copy()
+    add("user", "", '{"role":"user","content":' + jstr(what) + "}")
+    try:
+        for step in range(STEPS):
+            if turn():
+                if not tui:             # the status line shows it
+                    say(f"[context: about {estimate()} of {context} tokens]", "note")
+                event("outcome", "finished", 0)
+                return 0
+        say(f"agent: stopped after {STEPS} rounds of tools", "error")
+        event("outcome", "rounds_limit", 3)
+        return 3
+    except KeyboardInterrupt:
+        if tui:
+            term.key(0)
+        # Discard the interrupted exchange, including unmatched tool calls.
+        msgs, kinds, tids = saved_msgs, saved_kinds, saved_tids
+        used, used_at = saved_used, saved_at
+        say("Request cancelled", "note")
+        event("outcome", "cancelled", 5)
+        return 5
+    except (Failed, OSError, ValueError) as e:
+        say(f"agent: {e}", "error")
+        event("outcome", "endpoint_failed", 4)
+        return 4
+
+def system_prompt() -> str:
+    s = INSTRUCTIONS.replace("{cwd}", os.getcwd())
+    if os.path.isfile("AGENTS.md"):
+        try:
+            with open("AGENTS.md") as f:
+                s += "\n\nThe project's AGENTS.md:\n\n" + clip(f.read())
+        except (OSError, ValueError) as e:
+            say(f"agent: AGENTS.md: {e}", "error")
+    return s
+
+HELP = """Enter sends a task; PgUp/PgDn scroll; Up/Down recall; Ctrl-C stops a request; Ctrl-D quits.
+/model [NAME|N]      select a model (no word: list endpoint models)
+/url [URL]           the endpoint, as -u
+/context [N]         the context in tokens, as -c
+/auto [on|off]       run tools without asking (as -y), or ask again
+/theme [dark|light]  colors for a dark or a light terminal (no word: switch)
+/save                save url, model, context and theme
+/clear               forget the conversation and clear the screen
+/demo                show every element of this screen (nothing is sent)
+/quit                leave (as Ctrl-D)"""
+
+def hint() -> None:
+    say("Enter sends, PgUp/PgDn scroll, Ctrl-C stops a request, Ctrl-D quits; /help lists the commands.", "note")
+
+def demo() -> None:
+    say("You: a task as you typed it", "you")
+    say("A model's answer: the terminal's own colors.", "model")
+    say("$ make hello", "tool")
+    show("cc -o hello hello.c\n[exit status 0]", False)
+    say("edit hello.c", "tool")
+    show('- \tprintf("hello\\n");\n+ \tprintf("hello, trinix\\n");', True)
+    say("Request cancelled", "note")
+    say("agent: an error", "error")
+    try:
+        a = confirm("A question, as before a tool runs: [y/n/a]")
+    except KeyboardInterrupt:
+        a = "n"
+    say(f"demo: the answer was {a}", "note")
+
+def command(line: str) -> bool:
+    """a /command typed in the full-screen mode; True to quit"""
+    global model, url, context, theme, ask, used, used_at, scroll, tlines, troles, tstyles, available
+    ws = line.split()
+    c = ws[0]
+    arg = " ".join(ws[1:])
+    if c == "/help":
+        say(HELP, "note")
+    elif c == "/quit":
+        return True
+    elif c == "/model":
+        try:
+            if not arg:
+                list_models()
+            elif arg.isdigit():
+                if not available:
+                    list_models()
+                if int(arg) < 1 or int(arg) > len(available): raise Failed("model number is out of range")
+                model = available[int(arg) - 1]
+            else:
+                model = arg
+            say(f"model: {model}", "note")
+        except KeyboardInterrupt:
+            say("Request cancelled", "note")
+            event("outcome", "cancelled", 5)
+        except (Failed, OSError, ValueError) as e:
+            say(f"agent: {e}", "error")
+    elif c == "/url":
+        if arg:
+            try:
+                split_url(arg)
+                url = arg
+                available = []
+            except Failed as e:
+                say(f"agent: {e}", "error")
+                return False
+        say(f"endpoint: {url}", "note")
+    elif c == "/context":
+        if arg and (not arg.isdigit() or int(arg) < 1000):
+            say(f"agent: {arg}: the context is a number of tokens, 1000 or more", "error")
+            return False
+        if arg:
+            context = int(arg)
+        say(f"context: {context} tokens", "note")
+    elif c == "/auto":
+        if arg != "" and arg != "on" and arg != "off":
+            say("agent: /auto takes on or off", "error")
+            return False
+        ask = arg == "off"
+        say("tools run without asking" if not ask else "each tool call asks first", "note")
+    elif c == "/theme":
+        if arg != "" and arg != "dark" and arg != "light":
+            say("agent: /theme takes dark or light", "error")
+            return False
+        theme = arg if arg else ("light" if theme == "dark" else "dark")
+        for k in range(len(troles)):
+            tstyles[k] = look(troles[k])
+        say(f"theme: {theme}", "note")
+    elif c == "/save":
+        try:
+            save_config()
+        except (Failed, OSError, ValueError) as e:
+            say(f"agent: {e}", "error")
+    elif c == "/clear":
+        while len(msgs) > 1:
+            msgs.pop()
+            kinds.pop()
+            tids.pop()
+        used, used_at, scroll = 0, 0, 0
+        tlines, troles, tstyles = [], [], []
+        hint()
+    elif c == "/demo":
+        demo()
+    else:
+        say(f"agent: {c}: no such command; /help lists them", "error")
+    return False
+
+def read_config() -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        with open(config_path) as f:
+            for line in f:
+                words = line.strip().split()
+                if not words or words[0].startswith("#"): continue
+                if len(words) < 2: raise Failed("config: expected key value")
+                name = words[0]
+                if name not in ["url", "model", "context", "key", "theme"]: raise Failed("config: unknown setting")
+                values[name] = " ".join(words[1:])
+        if "key" in values and os.stat(config_path).st_mode & 0o077:
+            raise Failed("config: refusing key in a file readable by others; chmod 600 ~/.config/agent/config")
+    except FileNotFoundError:
+        pass
+    return values
+
+def save_config() -> None:
+    values = read_config()
+    folder = os.path.dirname(config_path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    temp = config_path + "." + str(os.getpid())
+    os.mkdir(temp, 0o700)
+    pending = temp + "/config"
+    try:
+        with open(pending, "w") as f:
+            os.chmod(pending, 0o600)
+            f.write(f"url {url}\nmodel {model}\ncontext {context}\ntheme {theme}\n")
+            if "key" in values:
+                f.write("key " + values["key"] + "\n")
+        os.replace(pending, config_path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+        os.rmdir(temp)
+    say("Configuration saved", "note")
+
+def usage() -> None:
+    say("usage: agent [-y] [-m MODEL] [-u URL] [-c TOKENS] [--log FILE] [TASK ...]", "error")
+    sys.exit(2)
+key, stored_key = "", ""
+tui = False
+question, state = "", "ready"
+scroll = 0
+theme = "dark"
+tlines: list[str] = []          # the full-screen transcript, a line each,
+troles: list[str] = []          # with its role
+tstyles: list[str] = []         # and that role's style in the theme
+config_path = os.path.join(os.environ.get("HOME", "/root"), ".config/agent/config")
+try:
+    config = read_config()
+except (Failed, OSError, ValueError) as e:
+    say(f"agent: {e}", "error")
+    sys.exit(2)
+stored_key = config.get("key", "")
+url = os.environ.get("OPENAI_BASE_URL", config.get("url", "https://api.openai.com/v1"))
+key = os.environ.get("OPENAI_API_KEY", config.get("key", ""))
+model = os.environ.get("OPENAI_MODEL", config.get("model", "gpt-4.1-mini"))
+ctx = os.environ.get("AGENT_CONTEXT", config.get("context", "32768"))
+theme = config.get("theme", "dark")
+if theme != "dark" and theme != "light":
+    say("agent: config: theme must be dark or light", "error")
+    sys.exit(2)
+initial_model = model
+logfile = ""
+session = os.urandom(16).hex()
+tool_status = 0
+ask = True
+used = 0                    # tokens of the conversation at the last answer
+used_at = 0                 # chars() then
+words: list[str] = []
+i = 1
+while i < len(sys.argv):
+    w = sys.argv[i]
+    if w == "-y":
+        ask = False
+    elif (w == "-m" or w == "-u" or w == "-c" or w == "--log") and i + 1 < len(sys.argv):
+        i += 1
+        if w == "-m":
+            model = sys.argv[i]
+        elif w == "-c":
+            ctx = sys.argv[i]
+        elif w == "--log":
+            logfile = sys.argv[i]
+        else:
+            url = sys.argv[i]
+    elif w.startswith("-") and not words:
+        usage()
+    else:
+        words.append(w)
+    i += 1
+if not ctx.isdigit() or int(ctx) < 1000:
+    say(f"agent: {ctx}: the context is a number of tokens, 1000 or more", "error")
+    sys.exit(2)
+context = int(ctx)
+try:
+    split_url(url)
+except Failed as e:
+    say(f"agent: {e}", "error")
+    sys.exit(2)
+msgs: list[str] = []
+kinds: list[str] = []
+tids: list[str] = []
+add("system", "", '{"role":"system","content":' + jstr(system_prompt()) + "}")
+available: list[str] = []
+term.interrupts()
+if model == "list":
+    model = initial_model
+    try:
+        list_models()
+        event("outcome", "finished", 0)
+    except KeyboardInterrupt:
+        event("outcome", "cancelled", 5)
+        sys.exit(5)
+    except (Failed, OSError, ValueError) as e:
+        say(f"agent: {e}", "error")
+        event("outcome", "endpoint_failed", 4)
+        sys.exit(4)
+elif words:
+    sys.exit(task(" ".join(words)))
+elif ask and term.start():
+    tui = True
+    hint()
+    try:
+        state = "ready"
+        draw()
+        while True:
+            k = term.key(-1)
+            if k == "PGUP" or k == "PGDN" or k == "RESIZE":
+                ui_event(k)
+                continue
+            action = term.line(k)
+            if action == "eof": break
+            if action != "submit":
+                draw_input()            # a key in the input line: redraw just that
+                continue
+            line = term.text().strip()
+            if not line: break
+            say("You: " + line, "you")
+            term.line("RESET")
+            try:
+                if line.startswith("/"):
+                    if command(line): break
+                else:
+                    task(line)
+            except EOFError:
+                break
+            state = "ready"
+            draw()
+    finally:
+        term.stop()
+else:
+    outcome = 0
+    try:
+        while True:
+            try:
+                line = input("> ").strip()
+            except EOFError:
+                break
+            if not line: break
+            outcome = task(line)
+            if outcome != 0: break
+    except KeyboardInterrupt:
+        event("outcome", "cancelled", 5)
+        outcome = 5
+    sys.exit(outcome)

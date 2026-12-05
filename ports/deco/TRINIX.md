@@ -76,5 +76,12 @@ below, which keep upstream's meaning elsewhere):
   commands run on the normal one, which keeps their output; ^O shows it
   with a prompt (shellscreen), ^O again brings the panels back, as mc.
 - draw.c: a link's status box shows where it leads, "sbin -> /usr/sbin".
+- main.c: Backspace is DEL (0177) and ^H alike, whatever the
+  terminal's kb says: under screen kb is ^H, while the Mac's Terminal
+  sends DEL, and the command line took neither. Delete, Insert,
+  Home/End, PgUp/PgDn, the keypad-mode arrows and F1-F10 are known in
+  the spellings of xterm, screen, the Linux console and rxvt too, as
+  termcap entries (screen's) lack some. key.c: NKEY 200 (the keymap
+  had grown past the 100 it held).
 - main.c: ^S is a quick search in the panel, as in mc (typed letters
   move to the first name starting with them, ^S the next one).

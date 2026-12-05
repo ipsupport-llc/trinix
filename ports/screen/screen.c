@@ -836,6 +836,11 @@ int main(int ac, char** av)
 #  endif
     debug1("environment says encoding=%d\n", nwin_options.encoding);
 #endif
+#if defined(__trinix__) && defined(UTF8)
+    /* trinix: text on a binary machine is UTF-8, locale or none (TRINIX.md) */
+    if (nwin_options.encoding == -1 || nwin_options.encoding == 0)
+      nwin_options.encoding = UTF8;
+#endif
   }
 
 # ifdef DW_CHARS

@@ -1,0 +1,120 @@
+# tests/agent/server.py OUTDIR - the host side of tests/agent/run.sh: a
+# fake OpenAI chat endpoint on 127.0.0.1 (the guest reaches it as
+# 10.0.2.2) with a scripted model. Each POST /v1/chat/completions is
+# answered by the number of tool results in its messages: a write of
+# hello.c (quotes, a tab, Cyrillic), an edit of it, a sh that builds and
+# runs it, then a closing answer; the second answer goes chunked. Usage
+# counts a token for every 3 bytes of the request. The key "wrong" gets
+# a 401. /big/v1 and /small/v1 have the model run three commands of
+# long output instead; under /small/v1 the context is 2200 tokens, and a
+# longer request gets a 400 that says so. Each request's last message is appended to
+# OUTDIR/log, its system message to OUTDIR/system, and the tool results
+# it carries to OUTDIR/tools. It writes its port to OUTDIR/port and runs
+# until killed.
+import http.server, json, os, select, socketserver, sys
+
+out = sys.argv[1] if __name__ == "__main__" else ""
+if out:
+    os.makedirs(out, exist_ok=True)
+SRC = 'int main(void)\n{\n\tprintf("hello, world: привет\\n");\n\treturn 0;\n}\n'
+STEPS = [
+    ("write", {"path": "src/hello.c", "content": "#include <stdio.h>\n" + SRC}),
+    ("read", {"path": "src/hello.c", "offset": 3, "limit": 2}),
+    ("edit", {"path": "src/hello.c", "old": "world", "new": "trinix"}),
+    ("sh", {"command": "cc -o hello src/hello.c && ./hello"}),
+]
+
+
+# /big/v1 and /small/v1: three commands of some 1000 characters of output each
+BIG = [("sh", {"command": 'i=0; while [ $i -lt 25 ]; do echo "line $i: output that fills the context"; i=$((i+1)); done'})] * 3
+
+
+def call(i, name, args):
+    return {"id": "call_%d" % i, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a): pass
+
+    def do_GET(self):
+        if self.headers.get("Authorization") == "Bearer wrong":
+            return self.send(401, {"error": {"message": "Incorrect API key provided"}})
+        if self.path != "/v1/models":
+            return self.send(404, {"error": {"message": "no such path " + self.path}})
+        self.send(200, {"data": [{"id": name} for name in ("gpt-4.1-mini", "test", "tui")]})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        msgs = body["messages"]
+        with open(os.path.join(out, "log"), "a") as f:
+            f.write(json.dumps(msgs[-1], ensure_ascii=False) + "\n")
+        with open(os.path.join(out, "system"), "a") as f:
+            f.write(json.dumps(msgs[0]["content"], ensure_ascii=False) + "\n")
+        with open(os.path.join(out, "tools"), "a") as f:
+            f.write(json.dumps([m["content"] for m in msgs if m["role"] == "tool"], ensure_ascii=False) + "\n")
+        # Cancellation check: wait for the client to close this request.
+        # A deadline bounds a failed test; no response races Ctrl-C.
+        if body["model"] == "tui" and msgs[-1].get("content") in ("cancel", "plain-cancel"):
+            marker = "plain-cancel-started" if msgs[-1]["content"] == "plain-cancel" else "cancel-started"
+            with open(os.path.join(out, marker), "w") as f:
+                f.write("ready")
+            if select.select([self.connection], [], [], 30)[0]:
+                self.connection.recv(1)
+            self.close_connection = True
+            return
+        tokens = len(raw) // 3
+        if self.path == "/small/v1/chat/completions" and tokens > 2200:
+            return self.send(400, {"error": {"message": "This model's maximum context length is 2200 tokens. "
+                                             "However, your messages resulted in %d tokens." % tokens,
+                                             "code": "context_length_exceeded"}})
+        if self.path not in ("/v1/chat/completions", "/small/v1/chat/completions", "/big/v1/chat/completions"):
+            return self.send(404, {"error": {"message": "no such path " + self.path}})
+        if self.headers.get("Authorization") == "Bearer wrong":
+            return self.send(401, {"error": {"message": "Incorrect API key provided"}})
+        if body["model"] == "badjson":
+            return self.send(200, b"{")
+        if body["model"] == "finish":
+            return self.send(200, {"choices": [{"message": {"content": "finished with finish"}}]})
+        if body["model"] == "loop":
+            return self.send(200, {"choices": [{"message": {"tool_calls": [call(0, "sh", {"command": "true"})]}}]})
+        n = sum(1 for m in msgs if m["role"] == "tool")
+        steps = STEPS if self.path == "/v1/chat/completions" else BIG
+        if n < len(steps):
+            msg = {"role": "assistant", "content": None, "tool_calls": [call(n, *steps[n])]}
+        else:
+            msg = {"role": "assistant", "content": "Готово: hello.c prints a greeting."}
+        self.send(200, {"id": "x", "object": "chat.completion", "model": body["model"],
+                        "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": tokens, "completion_tokens": 20, "total_tokens": tokens + 20}}, n == 1)
+
+    def send(self, code, obj, chunked=False):
+        data = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Connection", "close")
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for i in range(0, len(data), 50):
+                part = data[i:i + 50]
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+            self.wfile.write(b"0\r\n\r\n")
+        else:
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        self.close_connection = True
+
+
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    srv = S(("127.0.0.1", 0), H)
+    with open(os.path.join(out, "port"), "w") as f:
+        f.write(str(srv.server_address[1]))
+    srv.serve_forever()

@@ -46,6 +46,7 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define R_CON_IN    3
 #define R_CON_ROWS  4
 #define R_CON_COLS  5
+#define R_CON_MODE  7
 #define R_BLK_CMD   10
 #define R_BLK_SECT  11
 #define R_BLK_BUF   12
@@ -67,6 +68,7 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define arch_cons_getc()        MMIO(R_CON_IN)          /* 0 none, -1 end of input */
 #define arch_cons_rows()        MMIO(R_CON_ROWS)
 #define arch_cons_cols()        MMIO(R_CON_COLS)
+#define arch_cons_onlcr(on)     (MMIO(R_CON_MODE) = (on))   /* 1: a newline is CR LF on the host */
 #define arch_clock_ms()         MMIO(R_CLOCK)
 #define arch_epoch()            MMIO(R_RTC)
 #define DISK_READ               1
@@ -76,6 +78,10 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define arch_disk_io(op, blk, buf) \
     (MMIO(R_BLK_SECT) = (blk), MMIO(R_BLK_BUF) = (long)(buf), MMIO(R_BLK_CMD) = (op), MMIO(R_BLK_STAT))
 #define arch_disk_blocks()      MMIO(R_BLK_SIZE)
+/* the host writes the disk image to its own disk (command 0,
+ * ISA-RV64.md); the status, 0 when it went well, -1 also from an
+ * emulator without it */
+#define arch_disk_flush()       (MMIO(R_BLK_CMD) = 0, MMIO(R_BLK_STAT))
 #define arch_entropy()          MMIO(R_ENTROPY)
 #define arch_instret()          MMIO(R_INSTRET)
 #define arch_uinstret()         0L                      /* not counted apart */
@@ -149,6 +155,7 @@ void rv_set_frame(long tf);
 #define IRQ_CON     2
 #define IRQ_IPI     3
 #define IRQ_NET     4
+#define IRQ_POWER   5
 #define IRQ_MAX     8
 
 /* ---- memory ---- */
@@ -194,7 +201,7 @@ void rv_set_frame(long tf);
 /* ---- the binary TFS (docs/OS.md "Disk layout"): 4096-byte blocks of
  * 8-byte words, its own magic ---- */
 #define BWORDS      512
-#define FS_MAGIC    0x38534654L         /* "TFS8" in its first bytes on disk */
+#define FS_MAGIC    0x39534654L         /* "TFS9" in its first bytes on disk (TFS8: names of 23) */
 
 /* entry.tas */
 long cas(long *p, long old, long nw);

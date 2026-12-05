@@ -129,6 +129,13 @@ else
         rm -f "$INSTALLED"
         echo "[trinix: $DISK had no kernel slots; it is $DISK.old now, a new one is made]"
     fi
+    # a disk of the file system before names of 255 (TFS8): kept aside too
+    if [ -f "$DISK" ] && ! out/tfs ls "$DISK" / > /dev/null 2>&1; then
+        in_use
+        mv "$DISK" "$DISK.old"
+        rm -f "$INSTALLED"
+        echo "[trinix: $DISK had the old file system layout; it is $DISK.old now, a new one is made]"
+    fi
 fi
 # a disk from before the base trees (a real /bin, no /system/A and B;
 # docs/OS.md "The base: trees A and B"): kept aside as .old, a new one
