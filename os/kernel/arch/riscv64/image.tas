@@ -1,0 +1,35 @@
+; Standard RISC-V Linux Image header (v0.2) and SBI/FDT entry.
+; tld -r includes zeroed BSS. The build fills image_size from the file.
+        .text
+        .global image_start
+        .extern kstack_top, rv_board_boot, s_start
+image_start:
+        J     .Limage
+        .word 0
+        .dword 0x200000              ; text_offset from the base of RAM
+        .dword 0                     ; image_size
+        .dword 0                     ; little endian
+        .word 0x00000002
+        .word 0
+        .dword 0
+        .dword 0x5643534952
+        .word 0x05435352
+        .word 0
+.Limage:
+        CSRWI sie, 0
+        LI    t0, 2
+        CSRC  sstatus, t0            ; SIE stays off while the kernel runs
+        CSRWI sscratch, 0
+        CSRWI satp, 0
+        SFENCE.VMA zero, zero
+        FENCE.I
+        LA    sp, kstack_top
+        LI    tp, 0
+        LA    t0, .Llinked
+        LD    a2, 0(t0)
+        CALL  rv_board_boot          ; a0 = SBI hart ID, a1 = FDT address
+        BEQZ  a0, s_start
+.Lpark: WFI
+        J     .Lpark
+        .align 8
+.Llinked: .dword image_start          ; static link address, even if loaded elsewhere

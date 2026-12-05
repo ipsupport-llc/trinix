@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef double ip4_time;
+
+#define FRAG_COPY(d, s, n) memcpy(d, s, n)
+#define FRAG_ZERO(d, n) memset(d, 0, n)
+#include "../../../os/modules/inet4/frag.h"
+
 static const uint8_t gw_mac[6] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 static const uint8_t guest_mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
 
@@ -70,32 +76,38 @@ static void eth_out(Slirp *s, const uint8_t *dst, int type, const uint8_t *pl, i
     s->out(s->ctx, f, len);
 }
 
-/* the payload's checksum field (ICMP, UDP or TCP) is filled in here */
-void ip_out(Slirp *s, uint32_t src, uint32_t dst, int proto, const uint8_t *pl, int len)
+void ip_out(Slirp *s, uint32_t src, uint32_t dst, int proto, uint8_t *pl, int len)
 {
     uint8_t p[FRAME_MAX - 14];
-    if (len > (int)sizeof p - 20) return;
+    if (len > IP4_MAX - 20) return;
     memset(p, 0, 20);
     p[0] = 0x45;
-    put16(p + 2, (uint32_t)(20 + len));
     put16(p + 4, s->ipid++);
     p[8] = 64;
     p[9] = (uint8_t)proto;
     put32(p + 12, src);
     put32(p + 16, dst);
-    put16(p + 10, csum_fold(csum_add(0, p, 20)));
-    uint8_t *q = p + 20;
-    memcpy(q, pl, (size_t)len);
     if (proto == 1) {
-        put16(q + 2, 0);
-        put16(q + 2, csum_fold(csum_add(0, q, len)));
+        put16(pl + 2, 0);
+        put16(pl + 2, csum_fold(csum_add(0, pl, len)));
     } else {
         int at = proto == 6 ? 16 : 6;
-        put16(q + at, 0);
-        uint16_t c = csum_fold(csum_add(csum_pseudo(src, dst, proto, len), q, len));
-        put16(q + at, proto == 17 && c == 0 ? 0xffff : c);
+        put16(pl + at, 0);
+        uint16_t c = csum_fold(csum_add(csum_pseudo(src, dst, proto, len), pl, len));
+        put16(pl + at, proto == 17 && c == 0 ? 0xffff : c);
     }
-    eth_out(s, s->gmac, 0x0800, p, 20 + len);
+    int step = ((int)sizeof p - 20) / 8 * 8;
+    for (int off = 0; off < len; off += step) {
+        int n = len - off;
+        if (n > (int)sizeof p - 20) n = step;
+        put16(p + 2, (uint32_t)(20 + n));
+        put16(p + 6, (uint32_t)(off / 8 + (off + n < len ? 8192 : 0)));
+        put16(p + 10, 0);
+        put16(p + 10, csum_fold(csum_add(0, p, 20)));
+        memcpy(p + 20, pl + off, (size_t)n);
+        eth_out(s, s->gmac, 0x0800, p, 20 + n);
+        if (off + n == len) break;
+    }
 }
 
 /* ---------- ARP ---------- */
@@ -133,6 +145,17 @@ static Udp *map_get(Slirp *s, int kind, uint16_t gport, int dns)
      * without them (Windows) answers no ping */
     int fd = sock_open(SOCK_DGRAM, kind == K_ICMP ? IPPROTO_ICMP : 0);
     if (fd < 0) return NULL;
+    if (kind == K_UDP) {
+        /* BSD limits each sendto to SO_SNDBUF (9 KiB by default on macOS).
+         * Keep smaller datagrams working if the host refuses a larger buffer. */
+        int size;
+        host_socklen len = sizeof size;
+        if (!getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&size, &len) &&
+            size < IP4_MAX - 28) {
+            size = IP4_MAX - 28;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const void *)&size, sizeof size);
+        }
+    }
     sock_nonblock(fd);
     u = calloc(1, sizeof *u);
     u->fd = fd;
@@ -150,7 +173,7 @@ static void icmp_input(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *m, i
 {
     if (len < 8 || m[0] != 8) return;          /* echo requests only */
     if (dst == GW_IP || dst == DNS_IP) {
-        uint8_t r[FRAME_MAX];
+        uint8_t r[IP4_MAX - 20];
         memcpy(r, m, (size_t)len);
         r[0] = 0;
         ip_out(s, dst, src, 1, r, len);
@@ -179,33 +202,37 @@ static void udp_input(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *d, in
 /* a datagram arrived on a mapping's host socket */
 static void map_event(Slirp *s, Udp *u)
 {
-    uint8_t b[FRAME_MAX + 64], r[FRAME_MAX];
+    uint8_t b[IP4_MAX + IP4_HMAX + 1];
+    uint8_t *data = b + 8;
     struct sockaddr_in a;
     for (int k = 0; k < 16; k++) {
         host_socklen al = sizeof a;
-        ssize_t n = recvfrom(u->fd, (void *)b, sizeof b, 0, (struct sockaddr *)&a, &al);
+        ssize_t n = recvfrom(u->fd, (void *)data, sizeof b - 8, 0, (struct sockaddr *)&a, &al);
         if (n < 0) return;
         uint32_t from = ntohl(a.sin_addr.s_addr);
-        uint8_t *m = b;
+        uint8_t *m = data;
         u->used = slirp_now();
         if (u->kind == K_ICMP) {
             /* macOS hands over the IP header too, Linux does not */
-            if (n >= 20 && (b[0] & 0xf0) == 0x40) { int h = (b[0] & 15) * 4; m += h; n -= h; }
-            if (n < 8 || n > FRAME_MAX - 34 || m[0] != 0) continue;
+            if (n >= 20 && (data[0] & 0xf0) == 0x40) {
+                int h = (data[0] & 15) * 4;
+                if (h < 20 || h > n) continue;
+                m += h;
+                n -= h;
+            }
+            if (n < 8 || n > IP4_MAX - 20 || m[0] != 0) continue;
             put16(m + 4, u->gport);            /* Linux rewrites the id */
             ip_out(s, from, GUEST_IP, 1, m, (int)n);
             continue;
         }
-        if (n > FRAME_MAX - 42) continue;      /* would need fragments */
+        if (n > IP4_MAX - 28) continue;
         uint16_t port = ntohs(a.sin_port);
         if (u->dns) { from = DNS_IP; port = 53; }
         else if (from == LOOP_IP) from = GW_IP;
-        put16(r, port);
-        put16(r + 2, u->gport);
-        put16(r + 4, (uint32_t)(n + 8));
-        put16(r + 6, 0);
-        memcpy(r + 8, b, (size_t)n);
-        ip_out(s, from, GUEST_IP, 17, r, (int)n + 8);
+        put16(b, port);
+        put16(b + 2, u->gport);
+        put16(b + 4, (uint32_t)(n + 8));
+        ip_out(s, from, GUEST_IP, 17, b, (int)n + 8);
     }
 }
 
@@ -217,13 +244,22 @@ static void ip_input(Slirp *s, const uint8_t *p, int len)
     int hl = (p[0] & 15) * 4, tl = get16(p + 2);
     if (hl < 20 || tl < hl || tl > len) return;
     if (csum_fold(csum_add(0, p, hl)) != 0) return;
-    if (get16(p + 6) & 0x3fff) return;         /* fragments: not supported */
+
     uint32_t src = get32(p + 12), dst = get32(p + 16);
-    int proto = p[9], n = tl - hl;
-    const uint8_t *d = p + hl;
+    int proto = p[9];
     /* the subnet has only the gateway and the DNS address in it */
     if ((dst & 0xffffff00) == IP4(10, 0, 2, 0) && dst != GW_IP && dst != DNS_IP) return;
     if (dst == 0xffffffff || (dst >> 28) == 14) return;
+    int f = get16(p + 6);
+    if (f & 0x8000) return;
+    if (f & 0x3fff) {
+        p = ip4_reass(s->reass, slirp_now(), 0, p, hl, tl - hl);
+        if (!p) return;
+        hl = (p[0] & 15) * 4;
+        tl = get16(p + 2);
+    }
+    int n = tl - hl;
+    const uint8_t *d = p + hl;
     switch (proto) {
     case 1:
         if (csum_fold(csum_add(0, d, n)) != 0) return;
@@ -289,7 +325,9 @@ void slirp_poll(Slirp *s, struct pollfd *pfd, int n)
         if (s->pkind[i] == K_UDP || s->pkind[i] == K_ICMP) map_event(s, s->pobj[i]);
         else tcp_event(s, s->pobj[i], s->pkind[i], pfd[i].revents);
     }
-    tcp_timers(s, slirp_now());
+    double now = slirp_now();
+    ip4_expire(s->reass, now);
+    tcp_timers(s, now);
 }
 
 /* ---------- setup ---------- */
@@ -318,6 +356,9 @@ static void find_dns(Slirp *s)
 Slirp *slirp_new(slirp_out_fn out, void *ctx, int *fwd, int nfwd)
 {
     Slirp *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->reass = calloc(IP4_REASS, sizeof *s->reass);
+    if (!s->reass) { free(s); return NULL; }
     s->out = out;
     s->ctx = ctx;
     memcpy(s->gmac, guest_mac, 6);
@@ -340,6 +381,7 @@ void slirp_free(Slirp *s)
 {
     while (s->udp) { Udp *u = s->udp; s->udp = u->next; sock_close(u->fd); free(u); }
     tcp_free_all(s);
+    free(s->reass);
     free(s->pobj);
     free(s->pkind);
     free(s);

@@ -1,0 +1,53 @@
+"""zlib: compress, decompress and the streaming decompressor (the zlib
+of ports/gzip). The output is the host's CPython zlib's."""
+import zlib
+
+data = b"hello trinix, hello trinix, hello trinix" * 20
+for level in [-1, 0, 1, 6, 9]:
+    c = zlib.compress(data, level)
+    print(level, len(c), zlib.decompress(c) == data)
+print(zlib.compress(b"trinix", -1).hex())
+print(zlib.compress(b"", 9).hex(), zlib.decompress(zlib.compress(b"", 9)) == b"")
+
+# the streaming decompressor: the pack case, a stream inside a longer
+# buffer; eof and unused_data tell where it ended
+c1 = zlib.compress(b"first stream", 6)
+c2 = zlib.compress(b"second stream", 6)
+z = zlib.decompressobj()
+print(z.eof, z.decompress(c1 + c2), z.eof, z.unused_data == c2)
+print(zlib.decompressobj().decompress(c1) == b"first stream")
+print(z.decompress(b"after"), z.unused_data == c2 + b"after")
+for n in [2000, 20000]:              # output past zlib's 8192-byte steps
+    big = b"abcde" * n
+    packed = zlib.compress(big, 9)
+    stream = zlib.decompressobj()
+    print(len(big), zlib.decompress(packed) == big,
+          stream.decompress(packed) == big, stream.eof)
+    print(stream.decompress(b"tail"), stream.unused_data)
+    if n == 20000:
+        split = zlib.decompressobj()
+        part = split.decompress(packed[:34])
+        rest = split.decompress(packed[34:])
+        print("boundary", len(part), part + rest == big, split.eof)
+
+finished = [zlib.decompressobj()]
+finished[0].decompress(c1)
+for k in range(242):
+    stream = zlib.decompressobj()
+    stream.decompress(c1)
+    finished.append(stream)
+print("finished", len(finished), finished[242].eof, finished[0].decompress(b"tail"))
+
+# input in pieces
+z = zlib.decompressobj()
+parts = [z.decompress(c1[:5]), z.decompress(c1[5:])]
+print(b"".join(parts) == b"first stream", z.eof)
+
+try:
+    zlib.decompress(b"not zlib")
+except zlib.error as e:
+    print("error:", str(e)[:26])
+try:
+    zlib.compress(b"x", 10)
+except zlib.error as e:
+    print("error:", e)

@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <tryton.h>
+#include <tytext.h>
 
 typedef struct Acc { char *v; long n, cap; } Acc;
 
@@ -60,7 +61,7 @@ static long result(Acc *a, long text)
         s[k++] = (char)c;
     }
     s[k] = 0;
-    return (long)s;
+    return (long)ty_textcheck(s);
 }
 
 static void cloexec(int fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); }
@@ -190,6 +191,7 @@ TyProc *ty_run(TyList *args, long flags, char *cwd, long input)
     signal(SIGPIPE, old);
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+    ty_check_interrupt();
     TyProc *r = ty_gcalloc(sizeof(TyProc));
     r->args = args;
     r->rc = WIFSIGNALED(st) ? -WTERMSIG(st) : WEXITSTATUS(st);

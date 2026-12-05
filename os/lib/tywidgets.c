@@ -1,0 +1,163 @@
+/* tywidgets.c - small terminal widgets; no writes until term.frame(). */
+#include <tryton.h>
+#include <string.h>
+
+/* Text from tools and endpoints cannot inject terminal controls. One code
+ * point is one column, including combining and wide characters by contract. */
+static char *clean(char *s)
+{
+    char *r = ty_gcleaf(strlen(s) + 1);
+    long k = 0;
+    for (long i = 0; s[i]; i++) {
+        long c = s[i];
+#ifndef __trivm__
+        c = (unsigned char)s[i];
+#endif
+        r[k++] = c < 32 || c == 127 ? ' ' : s[i];
+    }
+    r[k] = 0;
+    return r;
+}
+
+char *ty_term_status(char *s, long width)
+{
+    if (width < 0) width = 0;
+    char *r = ty_term_cut(clean(s), 0, width);
+    long n = ty_term_columns(r);
+    char *pad = ty_gcleaf(width - n + 1);
+    memset(pad, ' ', width - n); pad[width - n] = 0;
+    return ty_scat(r, pad);
+}
+
+/* Rows of one physical line, wrapped in code points, each with the line's style. */
+static void wrap(TyList *rows, TyList *marks, char *text, char *style, long width)
+{
+    char *p = text;
+    do {
+        char *end = strchr(p, '\n');
+        long n = end ? end - p : (long)strlen(p);
+        char *line = ty_gcleaf(n + 1);
+        memcpy(line, p, n); line[n] = 0;
+        line = clean(line);
+        long cols = ty_term_columns(line);
+        if (!cols) { ty_lappend(rows, (long)""); ty_lappend(marks, (long)style); }
+        for (long x = 0; x < cols; x += width) {
+            ty_lappend(rows, (long)ty_term_cut(line, x, width));
+            ty_lappend(marks, (long)style);
+        }
+        if (!end) break;
+        p = end + 1;
+    } while (*p);
+}
+
+static char *render(TyList *rows, TyList *marks, long width, long height, long offset)
+{
+    if (offset < 0) offset = 0;
+    long top = rows->len - height - offset;
+    if (top < 0) top = 0;
+    char *out = "";
+    for (long y = 0; y < height; y++) {
+        char *s = top + y < rows->len ? (char *)rows->v[top + y] : "";
+        char *st = top + y < rows->len ? (char *)marks->v[top + y] : "";
+        out = ty_scatn(6, out, ty_term_move(y, 0), st, ty_term_status(s, width), *st ? "\033[0m" : "", "\033[K");
+    }
+    return out;
+}
+
+char *ty_term_view(char *text, long width, long height, long offset)
+{
+    if (width < 1 || height < 1) return "";
+    TyList *rows = ty_lit(0), *marks = ty_lit(0);
+    wrap(rows, marks, text, "", width);
+    return render(rows, marks, width, height, offset);
+}
+
+/* view for a list of lines, line i drawn in styles[i] (a style() string, or
+ * empty for the default); the styles are the caller's, the lines are cleaned. */
+char *ty_term_paint(TyList *lines, TyList *styles, long width, long height, long offset)
+{
+    if (width < 1 || height < 1) return "";
+    TyList *rows = ty_lit(0), *marks = ty_lit(0);
+    /* only the tail that can show: from the end, lines until height +
+     * offset rows (a line without a newline takes ceil(columns / width)
+     * rows, at least one), so a long transcript costs what is visible */
+    long first = lines->len, need = height + (offset > 0 ? offset : 0), have = 0;
+    while (first > 0 && have < need) {
+        char *l = (char *)lines->v[first - 1];
+        if (strchr(l, '\n')) break;             /* wrap() counts those: take the rest whole */
+        long cols = ty_term_columns(l);
+        have += cols ? (cols + width - 1) / width : 1;
+        first--;
+    }
+    if (have < need) first = 0;
+    for (long i = first; i < lines->len; i++)
+        wrap(rows, marks, (char *)lines->v[i], i < styles->len ? (char *)styles->v[i] : "", width);
+    return render(rows, marks, width, height, offset);
+}
+
+static char *line = "", *draft = "";
+static long pos, histpos;
+static TyList *history;
+
+char *ty_term_text(void) { return line; }
+
+char *ty_term_line(char *key)
+{
+    if (!history) history = ty_lit(0);
+    long n = ty_term_columns(line);
+    if (!strcmp(key, "ENTER")) {
+        if (*line) {
+            if (!history->len || strcmp(line, (char *)history->v[history->len - 1])) {
+                if (history->len == 100) ty_lpop(history, 0, 1);
+                ty_lappend(history, (long)line);
+            }
+        }
+        histpos = history->len;
+        return "submit";
+    }
+    if (!strcmp(key, "EOF") || !strcmp(key, "CTRL-D")) return "eof";
+    if (!strcmp(key, "CTRL-C") || !strcmp(key, "RESET")) {
+        line = draft = ""; pos = 0; histpos = history->len;
+        return !strcmp(key, "CTRL-C") ? "cancel" : "";
+    }
+    if (!strcmp(key, "UP")) {
+        if (histpos == history->len) draft = line;
+        if (histpos > 0) line = (char *)history->v[--histpos];
+        pos = ty_term_columns(line);
+    } else if (!strcmp(key, "DOWN")) {
+        if (histpos < history->len) histpos++;
+        line = histpos == history->len ? draft : (char *)history->v[histpos];
+        pos = ty_term_columns(line);
+    } else if (!strcmp(key, "LEFT")) { if (pos > 0) pos--; }
+    else if (!strcmp(key, "RIGHT")) { if (pos < n) pos++; }
+    else if (!strcmp(key, "HOME") || !strcmp(key, "CTRL-A")) pos = 0;
+    else if (!strcmp(key, "END") || !strcmp(key, "CTRL-E")) pos = n;
+    else if (!strcmp(key, "CTRL-U")) { line = ty_term_cut(line, pos, n); pos = 0; }
+    else if (!strcmp(key, "CTRL-K")) line = ty_term_cut(line, 0, pos);
+    else if (!strcmp(key, "BACKSPACE")) {
+        if (pos > 0) { line = ty_scat(ty_term_cut(line, 0, pos - 1), ty_term_cut(line, pos, n)); pos--; }
+    } else if (!strcmp(key, "DELETE")) line = ty_scat(ty_term_cut(line, 0, pos), ty_term_cut(line, pos + 1, n));
+    else if (ty_term_columns(key) == 1 && (unsigned char)*key >= 32 && *key != 127) {
+        line = ty_scatn(3, ty_term_cut(line, 0, pos), key, ty_term_cut(line, pos, n)); pos++;
+    }
+    return "";
+}
+
+char *ty_term_editor(long width)
+{
+    if (width < 1) return "";
+    long start = pos >= width ? pos - width + 1 : 0;
+    char *a = ty_term_cut(line, start, pos - start);
+    char *c = ty_term_cut(line, pos, 1);
+    return ty_scatn(6, a, "\033[7m", *c ? clean(c) : " ", "\033[0m",
+        ty_term_cut(clean(line), pos + 1, width - (pos - start) - 1), "\033[K");
+}
+
+char *ty_term_answer(char *key)
+{
+    if (!strcmp(key, "y") || !strcmp(key, "Y")) return "y";
+    if (!strcmp(key, "a") || !strcmp(key, "A")) return "a";
+    if (!strcmp(key, "n") || !strcmp(key, "N") || !strcmp(key, "ESCAPE") ||
+        !strcmp(key, "CTRL-C") || !strcmp(key, "CTRL-D") || !strcmp(key, "EOF")) return "n";
+    return "";
+}

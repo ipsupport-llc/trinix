@@ -57,6 +57,8 @@ programs through `socket.AF_UNIX` (/usr/share/doc/examples/sockets.ty).
 
 ## Limits
 
-IPv4 only (IPv6 is planned). No IP fragments, no ICMP errors relayed,
-TCP without window scaling, so one connection moves at most 64 KB per
-round trip. The whole stack is in docs/NET.md.
+IPv4 only (IPv6 is planned). The gateway does not relay ICMP errors.
+IPv4 datagrams can be fragmented and reassembled up to 32 KiB,
+including the header. TCP negotiates window scaling with supporting
+peers when the larger buffers are available. See docs/NET.md for the
+buffer and queue limits.

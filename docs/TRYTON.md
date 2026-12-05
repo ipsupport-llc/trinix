@@ -91,7 +91,7 @@ Typing is static. The types are:
 |-----------|------------|-------|
 | `int`     | `long`     | one 27-trit word: ±(3^27−1)/2 = ±3 812 798 742 493 |
 | `bool`    | `long`     | `True`/`False`; prints as Python does; `True + 1` is an int |
-| `str`     | `char *`   | immutable, one code point (0..9841) per tryte |
+| `str`     | `char *`   | immutable, one code point per tryte on trivm, UTF-8 on riscv64 |
 | `list[T]` | `TyList *` | T is any of these types, nested lists too |
 | `bytes`   | `TyBytes *`| immutable, one byte (0..255) per element, NULs too |
 | `tuple[A, B, ...]` | `TyList *` | a fixed shape: `tuple[str, int]`; a TyList of that length |
@@ -180,7 +180,8 @@ and `del xs[i]`,
 - Literals: integers (decimal, `0x`, `0o`, `0b`, `_` separators),
   `True`, `False`, strings in single, double or triple quotes with the
   usual escapes, adjacent literals concatenated, and f-strings with
-  `{expr}` fields (`{{` and `}}` for braces; no format specs in v1).
+  `{expr}` fields (`{{` and `}}` for braces, `!s` and `!r` for conversions,
+  and literal text format specs).
 - Lists: `[a, b, c]`, `xs[i]`, `xs[a:b:c]`, `xs + ys`, `xs * n`,
   `x in xs`, `==`/`!=` (element-wise).
 - bytes: `b"..."` (also `rb`, adjacent literals, `\x`, octal and the
@@ -207,15 +208,39 @@ and `del xs[i]`,
   `index`, `reverse`, `sort`, `copy`.
 - Str methods: `join`, `split()`, `split(sep)`, `strip`, `lstrip`,
   `rstrip`, `upper`, `lower`, `startswith`, `endswith`, `find`,
-  `replace`, `isdigit`, `isalpha`, `isspace`, `index`, `encode`.
+  `replace`, `isdigit`, `isalpha`, `isspace`, `index`, `count`, `encode`
+  and `format`. `find`, `index` and `count` accept optional positional
+  start and end bounds in code points.
   `upper`, `lower`,
   `isdigit` and `isalpha` know only ASCII; given other letters they stop
   with NotImplementedError instead of answering differently from
   Python. White space is Python's (`split()`, `strip()`, `isspace`).
-  Text beyond ASCII is otherwise handled as Python does (length,
-  indexing, comparison by code point), up to code point 9841, the
-  largest a tryte holds. A string cannot contain NUL (C strings end
-  there): `"\0"` is a compile-time error and `chr(0)` a runtime one.
+- Text format specs support a one-character fill, `<`, `>` or `^`
+  alignment, width, precision and optional `s`. Use these with
+  `format(s, spec)`, positional string fields in `str.format()` or
+  f-strings, including fields converted by `!s` or `!r`. The `%`
+  operator supports `%s`, `%r`, `%c` and `%%`, with positional operands,
+  widths, and string precisions. Width and precision count code points.
+
+### String representation
+
+A str is a NUL-terminated `char *`. On trivm each character occupies
+one tryte (code points 1 through 9841), so length and offsets use the
+native representation directly. On riscv64 a str holds UTF-8 and can
+represent all nonzero Unicode scalar values. Keeping UTF-8 lets the
+runtime pass text directly to libc, the filesystem and SQLite and keeps
+ASCII strings one byte per character. Length and search positions count
+UTF-8 leading bytes. Iteration and slicing use sequential cursors
+with a single-byte path for ASCII. No per-string index or extra
+allocation is needed for literals, comparisons or dict keys. A
+well-formed UTF-8 byte sequence sorts in code point order and uniquely
+identifies the string.
+
+A string cannot contain NUL. `"\0"` is a compile-time error and
+`chr(0)` stops with ValueError. On riscv64, malformed UTF-8 from a
+text file, stdin or a socket raises UnicodeDecodeError. Buffered files
+and sockets report a malformed sequence when the read reaches it, with
+offsets relative to that sequence. Use binary mode to work with the original bytes.
 
 ### bytes
 
@@ -226,12 +251,13 @@ cannot hold NUL). Methods: `decode`, `hex`, `find`, `index`, `count`,
 `isalpha`, `isspace`, and `bytes.fromhex(s)`. Arguments are bytes
 (Python also takes a byte value in some of them; v1 does not).
 
-`s.encode()` and `b.decode()` convert between a str, one code point per
-tryte, and UTF-8 (or `"ascii"`). Decoding checks the bytes as CPython
-does and raises UnicodeDecodeError with its message. A decoded
-character above 9841 (or NUL) cannot be held by a str: that stops the
-program (ValueError) where Python would succeed. `print(b)`, `str(b)`
-and f-strings show `b'...'` as Python does.
+`s.encode()` and `b.decode()` convert between str and UTF-8 or ASCII.
+Decoding checks the bytes and raises UnicodeDecodeError for malformed
+input. On trivm decoding a scalar above 9841 raises ValueError.
+Decoding NUL stops with ValueError on both machines. On riscv64 UTF-8
+encoding copies the existing bytes and UTF-8 decoding keeps the
+validated bytes. `print(b)`, `str(b)` and f-strings show `b'...'` as
+Python does.
 
 ### Tuples
 
@@ -516,8 +542,10 @@ They are worked around in the generated C; trc itself is unchanged.
 2. **Code points in sources inside trinix.** trc reads a source
    character from 128 to 247 as the lead byte of a UTF-8 sequence. On
    the host that is right; inside trinix a file holds whole code
-   points, so `"é"` (233) turned into a tab. ty writes every non-ASCII
-   character in a string as an escape (`\351`, `\x436`).
+   points, so `"é"` (233) turned into a tab. ty on trivm writes
+   non-ASCII characters as C escapes (`\351`, `\x436`). On a byte
+   machine ty emits UTF-8 for non-ASCII text so trc can translate that
+   text to the target's representation.
 3. **Argument order.** Arguments are evaluated right to left, which
    C allows but Python does not; see the temporaries above.
 
@@ -528,9 +556,8 @@ other modules, default and
 keyword arguments (except `sep` and `end` of `print` and the
 keywords of the network calls), nested
 functions, lambdas, generators, comprehensions, `while ... else`/`for
-... else`, `del` of a name, `input()`, `bytearray` and format specs in
-f-strings. Each
-one is a compile-time error naming the construct.
+... else`, `del` of a name and `bytearray`. Each one is a compile-time
+error naming the construct.
 
 ## Decided (2026-11-27)
 

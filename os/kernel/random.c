@@ -86,7 +86,7 @@ void random_init(void)
     for (int i = 0; i < 4; i++) if (arch_entropy() != 0) host_entropy = 1;
     rekey();
     kprintf("random: ChaCha20, %s\n", host_entropy ? "seeded from the host's entropy" :
-            "NO host entropy (old emulator): not secure");
+            "no firmware entropy: not secure");
 }
 
 /* 32 random bits for the kernel */

@@ -28,16 +28,18 @@ static u8 ebuf[ETH_MAXFRAME];
  * A frame sent on lo waits in a queue and comes back in through net_rx
  * at the end of the socket call that sent it (or on the timer), never
  * inside the protocol code that sent it. */
-#define NLOOP 16
+#define NLOOP 128                                    /* room for a burst from a scaled TCP window */
+#define NLOOP_MIN 32                                 /* holds one maximum-size IPv4 fragment train */
 static struct netdev lo;
-static struct loframe { long len; u8 data[ETH_MAXFRAME]; } loq[NLOOP];
-static int loh, lon;
+static struct loframe { long len; u8 data[ETH_MAXFRAME]; } lo_min[NLOOP_MIN];
+static struct loframe *loq;
+static int loh, lon, locap;
 static u8 lbuf[ETH_MAXFRAME];
 
 static long lo_xmit(struct netdev *d, u8 *frame, long len)
 {
-    if (lon == NLOOP) return -ENOBUFS;
-    struct loframe *f = &loq[(loh + lon++) % NLOOP];
+    if (lon == locap) return -ENOBUFS;
+    struct loframe *f = &loq[(loh + lon++) % locap];
     f->len = len;
     kmemcpy(f->data, frame, len);
     return len;
@@ -48,7 +50,7 @@ static void lo_drain(void)
     while (lon > 0) {
         long n = loq[loh].len;
         kmemcpy(lbuf, loq[loh].data, n);
-        loh = (loh + 1) % NLOOP;
+        loh = (loh + 1) % locap;
         lon--;
         net_rx(&lo, lbuf, n);                     /* may queue more: the loop takes them too */
     }
@@ -56,6 +58,9 @@ static void lo_drain(void)
 
 void net_init(void)
 {
+    loq = (struct loframe *)frames_alloc((int)((NLOOP * sizeof *loq + PAGE - 1) / PAGE));
+    locap = NLOOP;
+    if (!loq) { loq = lo_min; locap = NLOOP_MIN; }
     safestrcpy(lo.name, "lo", 8);
     lo.mtu = 1500;
     lo.up = 1;
@@ -196,6 +201,7 @@ struct socket *sock_new(int family, int type, int proto)
             s->used = 1;
             s->family = family;
             s->type = type;
+            s->jid = cur->jid;
             s->proto = proto;
             s->ops = ops;
             return s;
@@ -264,16 +270,21 @@ static int putaddr(long va, long alenva, char *a, long alen)
 static long sock_send(struct socket *s, long va, long n, char *addr, long alen)
 {
     if (s->wrshut) { send_sig(cur, SIGPIPE); return -EPIPE; }
+    long cap = PAGE;
+    u8 *buf = sbuf;
+    if (s->type != SOCK_STREAM) {
+        if (s->ops->dgbuf) { buf = s->ops->dgbuf; cap = s->ops->dgmax; }
+        if (n > cap) return -EMSGSIZE;
+    }
     long done = 0;
     while (done < n) {
-        long k = n - done < PAGE ? n - done : PAGE;
-        if (s->type != SOCK_STREAM && n > PAGE) return -EMSGSIZE;
-        if (copyin(cur, (char *)sbuf, va + done, k) < 0) return done ? done : -EFAULT;
+        long k = n - done < cap ? n - done : cap;
+        if (copyin(cur, (char *)buf, va + done, k) < 0) return done ? done : -EFAULT;
         for (long i = 0; i < k && !s->ops->trytes; i++) {   /* bytes: the value mod 256; on trivm a */
-            long b = sbuf[i] % 256;                  /* tryte may hold anything, and u8 does */
-            sbuf[i] = (u8)(b < 0 ? b + 256 : b);     /* not wrap at 256 there (AF_UNIX keeps trytes) */
+            long b = buf[i] % 256;                  /* tryte may hold anything, and u8 does */
+            buf[i] = (u8)(b < 0 ? b + 256 : b);     /* not wrap at 256 there (AF_UNIX keeps trytes) */
         }
-        long r = s->ops->send(s, sbuf, k, addr, alen);
+        long r = s->ops->send(s, buf, k, addr, alen);
         if (r == -EPIPE) send_sig(cur, SIGPIPE);
         if (r == -EAGAIN) {
             if (done) return done;
@@ -291,12 +302,18 @@ static long sock_recv(struct socket *s, long va, long n, long flags, long ava, l
 {
     char addr[SOCKADDR_MAX];
     long alen = 0;
-    if (n > PAGE) n = PAGE;
+    long cap = PAGE;
+    u8 *buf = sbuf;
+    if (s->type != SOCK_STREAM && s->ops->dgbuf) {
+        buf = s->ops->dgbuf;
+        cap = s->ops->dgmax;
+    }
+    if (n > cap) n = cap;
     if (s->rdshut) return 0;
-    long r = s->ops->recv(s, sbuf, n, addr, &alen, flags);
+    long r = s->ops->recv(s, buf, n, addr, &alen, flags);
     if (r == -EAGAIN) return sock_block(s, s->rcvtimeo);
     if (r < 0) return r;
-    if (copyout(cur, va, (char *)sbuf, r) < 0) return -EFAULT;
+    if (copyout(cur, va, (char *)buf, r) < 0) return -EFAULT;
     if (alen && putaddr(ava, alenva, addr, alen) < 0) return -EFAULT;
     return r;
 }
@@ -366,7 +383,7 @@ long sock_ioctl(struct file *f, long req, long va)
         if (req == SIOCGIFINDEX) ifr.v[0] = d->index;
         else if (req == SIOCGIFFLAGS) ifr.v[0] = (d->up ? IFF_UP | IFF_RUNNING : 0) | d->flags;
         else if (req == SIOCSIFFLAGS) {
-            if (cur->uid != 0) return -EPERM;
+            if (cur->uid != 0 || jailed()) return -EPERM;
             d->up = (ifr.v[0] & IFF_UP) != 0;
             return 0;
         } else if (req == SIOCGIFMTU) ifr.v[0] = d->mtu;
@@ -503,7 +520,7 @@ static long socketcall(long call, long va)
 
 /* ---- bytes on the wire ---- */
 
-long get16(u8 *p) { return p[0] * 256 + p[1]; }
+long get16(const u8 *p) { return p[0] * 256 + p[1]; }
 long get32(u8 *p)
 {
     return (((long)p[0] * 256 + p[1]) * 256 + p[2]) * 256 + p[3];
