@@ -1,0 +1,15 @@
+# agent: a small coding agent in Tryton (pkg/src/agent/agent.ty) for
+# OpenAI-compatible endpoints
+name = agent
+version = 1.0
+revision = 4
+summary = a small coding agent: sh, read, write and edit through an OpenAI-compatible endpoint
+license = Apache-2.0
+machines = trivm riscv64
+depends =
+file = bin/agent {build}/pkg/agent/agent.{x}
+link = bin/agent
+file = share/man/man1/agent.md man/man1/agent.md
+link = share/man/man1/agent.md
+file = share/licenses/agent LICENSE
+link = share/licenses/agent

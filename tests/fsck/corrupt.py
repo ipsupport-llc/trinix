@@ -42,17 +42,24 @@ if sys.argv[2] == "dup":
     sys.exit(0)
 inum = int(sys.argv[2])
 
-# 1. the entry of INUM in /etc: find /etc (an entry of the root)
+# 1. the entry of INUM in /etc: find /etc (an entry of the root). A
+# directory entry is ENT words (an inode number, the name); entries run
+# on over the directory's direct blocks
+ENT = 87
+
+def entries(d):
+    """(block, word) of each entry's inode number in directory d"""
+    for e in range(rd(*iword(d, 2)) // (ENT * 3)):
+        p = e * ENT
+        yield rd(*iword(d, 8 + p // BW)), p % BW
+
 etc = None
-root_blk = rd(*iword(1, 8))
-for e in range(BW // 9):
-    n = rd(root_blk, e * 9)
-    name = "".join(chr(rd(root_blk, e * 9 + 1 + k // 3) // 19683 ** (k % 3) % 19683) for k in range(0))
+for b, w in entries(1):
+    n = rd(b, w)
     if n and n != 1:
-        b = rd(*iword(n, 8))
-        for e2 in range(BW // 9):
-            if rd(b, e2 * 9) == inum:
-                wr(b, e2 * 9, 0)
+        for b2, w2 in entries(n):
+            if rd(b2, w2) == inum:
+                wr(b2, w2, 0)
                 etc = n
                 break
     if etc: break

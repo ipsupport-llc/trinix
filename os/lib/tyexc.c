@@ -80,6 +80,7 @@ static char *builtin[] = {
     "InternalError", "DatabaseError",
     "ProgrammingError", "DatabaseError",
     "NotSupportedError", "DatabaseError",
+    "error", "Exception",                   /* zlib's */
     0
 };
 

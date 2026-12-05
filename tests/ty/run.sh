@@ -16,8 +16,14 @@
 # before every allocation, docs/TRYTON-MEMORY.md); gc*.ty instead runs
 # once with TY_GCSTATS=1, and its heap must stay small.
 cd "$(dirname "$0")/../.."
-O=out/test-ty
-D=out/test-ty.img
+M=${1:-trivm}
+case $M in
+trivm) N=ty; emu=""; boot=out/bios.trx ;;
+riscv64) N=rv64ty; emu="-m rv64 --no-host-calls"; boot=out/riscv64/bios.elf ;;
+*) exit 2 ;;
+esac
+O=out/test-$N
+D=$O.img
 rm -rf $O
 mkdir -p $O
 trap 'rm -f $D $D.new' EXIT INT TERM
@@ -58,7 +64,7 @@ for t in tests/ty/reject/*.ty; do
     fi
 done
 
-sh os/mkdisk.sh $D > /dev/null || exit 1
+MACHINE=$M sh os/mkdisk.sh $D > /dev/null || exit 1
 out/tfs put $D tests/lib/autologin /etc/autologin
 out/tfs mkdir $D /t
 {
@@ -75,7 +81,7 @@ out/tfs mkdir $D /t
 out/tfs put $D $O/guest.sh /t/run.sh
 for n in $TESTS; do out/tfs put $D tests/ty/$n.ty /t/$n.ty; done
 for f in tests/ty/*.tnn tests/ty/*.txt tests/ty/*.stdin; do out/tfs put $D $f /t/$(basename $f); done
-timeout 900 out/trivm -q -d $D out/bios.trx > $O/console.log 2>&1 <<'EOS'
+timeout 900 out/trivm $emu -q -d $D $boot > $O/console.log 2>&1 <<'EOS'
 sh /t/run.sh
 shutdown 0
 EOS
@@ -123,5 +129,7 @@ out/tfs cat $D /t/basic.c1 > $O/basic.c1 2> /dev/null
 out/tfs cat $D /t/basic.c2 > $O/basic.c2 2> /dev/null
 cmp -s $O/basic.c1 $O/basic.c && cmp -s $O/basic.c2 $O/basic.c ||
     { echo "FAIL ty self-build: /bin/ty -C, a ty built inside trinix and the host's ty differ"; fail=1; }
-[ $fail -eq 0 ] && echo "ok   ty ($pass programs print what CPython prints, $nstress also when collecting at every allocation, $nrej unsupported ones rejected; ty -c; ty builds itself in trinix$gcinfo)"
+[ $fail -eq 0 ] && echo "ok   $N ($pass programs print what CPython prints, $nstress also when collecting at every allocation, $nrej unsupported ones rejected; ty -c; ty builds itself in trinix$gcinfo)"
+python3 -I tests/ty/hostpty.py || fail=1
+python3 -I tests/ty/pty.py "$M" || fail=1
 exit $fail

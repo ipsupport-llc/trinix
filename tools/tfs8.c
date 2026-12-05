@@ -11,7 +11,7 @@
  *           word 6 the superblock's block, kernel slots A and B
  *   1..     slot A, then slot B: SLOT8 blocks each, the kernel's ELF
  *           file in words (the firmware loads it, os/boot/riscv64)
- *   super   superblock: magic "TFS8", nblocks, ninodes, inodestart,
+ *   super   superblock: magic "TFS9", nblocks, ninodes, inodestart,
  *           ninodeblocks, bmapstart, nbmap, datastart, state (1 clean)
  *   inodes  27 words (216 bytes) each, 18 to a block
  *   bitmap  one byte per block
@@ -44,6 +44,7 @@ static void raw_write8(long b, unsigned char *d)
 #include "tfscore.h"
 #include "tfsck.h"
 #include "tfsgrow.h"
+#include "tfsexport.h"
 
 #define SLOT8 128                      /* blocks per kernel slot: 512 KiB, twice today's kernel */
 
@@ -220,6 +221,7 @@ int tfs8_main(int argc, char **argv)
         if (!t) die("no such base tree", argv[3]);
         clear_dir(t, sys);
     }
+    else if (!strcmp(cmd, "export") && argc == 5) cmd_export(argv[3], argv[4]);
     else if (!strcmp(cmd, "mkdir") && argc == 4) {
         long dir = nameiparent(argv[3], last);
         if (!dirlookup(dir, last)) make_dir(dir, last);
@@ -270,7 +272,7 @@ int tfs8_main(int argc, char **argv)
         bmap_flush();
         fclose(img);
         return r;
-    } else if (!strcmp(cmd, "grow") && argc == 4) cmd_grow(atol(argv[3]));
+    } else if (!strcmp(cmd, "grow") && (argc == 4 || argc == 5)) cmd_grow(atol(argv[3]), argc == 5 ? atol(argv[4]) : 0);
     else die("bad command or arguments for a binary image", cmd);
     bmap_flush();
     fclose(img);

@@ -1,10 +1,10 @@
-# Tryton's library: files, os, subprocess, hashlib, json, sqlite3
+# Tryton's library: files, os, subprocess, hashlib, json, sqlite3, zlib
 
 Part of the Tryton contract (docs/TRYTON.md), split out by topic: the
 modules a program like pkg (docs/PKG.md) needs. As everywhere in
 Tryton, a program prints what CPython prints; what cannot be held to
 that is a compile-time error or stops the program. The tests are
-tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty and sqlites.ty (run by tests/ty/run.sh against the
+tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty, sqlites.ty and zlib.ty (run by tests/ty/run.sh against the
 host's python3).
 
 ## Files: open()
@@ -70,6 +70,8 @@ live side by side, and the mode says which one a program means:
   cannot be seen from the file. A tryte outside 0..255 (text beyond
   Latin-1, a program) stops the program with a ValueError that names
   the way out:
+- `bytes.decode()` on trivm raises `ValueError` for a code point
+  above 9841, which a tryte cannot hold.
 - **The byte view**, `tryton.tbytes_read(path)` and
   `tryton.tbytes_write(path, data)`: the file as `<tbytes.h>` maps it,
   UTF-8 for each code point and four bytes for a negative tryte, as
@@ -341,10 +343,98 @@ SQLite; ty links it when a program imports sqlite3.
   (floats) in TRYTON.md.
 - Text: SQLite works in UTF-8 and a str is code points, so the SQL,
   bound text, column text and messages are converted (characters above
-  9841 in a column stop the program, as decode() does). The database
+  9841 in a column stop the program). The database
   file is SQLite's own format, one byte per tryte, which the host's
   sqlite3 reads (ports/sqlite/TRINIX.md). The path is passed as trinix's
   file names are, one code point per tryte.
 - Not in v1: named parameters (`:name` with a dict), `Row` and
   `row_factory`, `description`, `isolation_level` and `autocommit`,
   `create_function`, `iterdump`, `backup`, `sqlite3.Warning`.
+
+## zlib
+
+`zlib.compress(data, level)` and `zlib.decompress(data)`: the zlib
+stream (RFC 1950) of bytes, and back. `zlib.decompressobj()` is the
+streaming inflater for data in pieces and for a stream that ends inside
+a longer buffer (a packfile's entries, one after another):
+`d.decompress(data)` gives the output this input produces, `d.eof` is
+true when the stream's end was reached, `d.unused_data` what followed
+it in the input. After eof, `decompress(data)` returns `b''` and appends
+its input to `unused_data`. Errors are catchable `zlib.error` with zlib's
+messages (`Error -3 while decompressing data: ...`); a level outside
+-1..9 raises `zlib.error` ("Bad compression level"). A program importing
+zlib cannot define an exception class named `error`: v1's exception
+class names are global, as with sqlite3's classes.
+
+The output is CPython's zlib's for the same input and level, the same
+zlib 1.3.1 the gzip port builds (ports/gzip). It is in /usr/lib/libz.a,
+which ty links into a program that imports zlib. A decompress object
+has no name for annotations in v1 (like hashlib's). Not in v1:
+compressobj(), crc32(), adler32(), compress(data, level, wbits) beyond
+the zlib format (no raw deflate or gzip headers), decompress(data,
+wbits, bufsize).
+
+## term: terminal programs
+
+`import term` provides a full-screen terminal session and small widgets.
+The CPython twin is tests/ty/term.py; tests/ty/pyrun.py loads it for host
+programs. Run the example with `ty tests/ty/term.ty` in the source tree
+(or copy term.ty into trinix and run `ty term.ty`). With redirected input
+or output it runs deterministic widget checks instead. The same source
+is the differential test and the interactive example.
+
+- `start() -> bool`: returns false unless both fd 0 and fd 1 are terminals.
+  Saves termios, enters raw mode with signal-generating Ctrl-C, selects
+  the alternate screen and hides the cursor. Repeated starts are harmless.
+  `stop()` restores the saved modes, attributes, cursor and screen; call
+  it in `finally`. Exit and HUP, TERM, QUIT and TSTP also restore them;
+  those signals then retain their previous action. A suspended program
+  remains in cooked mode on resumption; it may call start again.
+- `size() -> list[int]`: `[rows, columns]`, with 24 by 80 as fallback.
+- `key(milliseconds: int) -> str`: waits at most that long (-1 waits
+  indefinitely). Empty means timeout; `EOF` means closed input. A printable
+  code point is returned as itself. Named keys are `ENTER`, `BACKSPACE`
+  (both BS and DEL), `DELETE`, `TAB`, `ESCAPE`, `UP`, `DOWN`, `LEFT`,
+  `RIGHT`, `HOME`, `END`, `PGUP`, `PGDN`, `CTRL-A` through `CTRL-Z`
+  (Enter, Tab and Backspace take precedence), and `RESIZE` for SIGWINCH.
+  Unknown escape sequences return `UNKNOWN`. Escape has a 60 ms
+  continuation timeout. CSI and SS3 xterm/screen/console spellings are
+  accepted, with termcap key capabilities when available. `decode(str)`
+  decodes a complete sequence without reading; it uses the fixed spellings.
+  Ctrl-C is an event while reading keys; during blocking I/O it interrupts
+  the operation on trinix (InterruptedError); on CPython it queues an event.
+  Use a bounded I/O timeout and poll keys between reads for portable cancellation.
+- `frame(str)`: submits the composed frame with one write in the normal
+  case, completing a short write if necessary. It also works with pipes.
+  All the following output helpers return strings without writing:
+  `move(row, column)` (zero based), `clear()`, `style(fg, bg, bold)`
+  (0..7, -1 default), `inverse()`, `alternate(bool)` and `cursor(bool)`
+  (true shows it).
+- `columns(str)` counts code points; `cut(str, start, count)` slices in
+  code points, clamping negative start/count to zero. On trivm a code
+  point is a tryte; on riscv64 the helpers decode UTF-8. Each code point
+  occupies one column by this module's contract, including combining and
+  East Asian characters; this is not Unicode display-width calculation.
+- `view(text, width, height, offset)` wraps physical lines and renders
+  height rows at row zero. Offset is rows back from the bottom, clamped
+  at the first row. `status(text, width)` clips and pads a single line.
+  Both replace terminal control characters with spaces, so model/tool
+  text cannot inject escapes. Reserve a column to avoid terminal wrapping.
+- `paint(lines, styles, width, height, offset)` is view for a
+  list[str] of lines, each drawn in its style: `styles[i]`, a string from
+  style() or inverse() (empty, or past the end of styles: the default).
+  The lines are cleaned as view's text; the styles are the caller's.
+- One history line editor belongs to the session: `line(key)` updates it
+  and returns `submit`, `eof`, `cancel`, or empty. `text()` gets its text;
+  `editor(width)` renders a horizontally scrolling line with an inverse
+  cursor. Enter submits; Ctrl-D/EOF exits; Ctrl-C cancels and clears;
+  `RESET` clears after submission. Left/Right, Home/End (Ctrl-A/E),
+  Backspace/Delete, Ctrl-U/K and Up/Down history work. History retains
+  100 distinct consecutive submitted lines and a draft while browsing.
+- `answer(key)` is a nonblocking yes/no/all widget: returns `y`, `n`, `a`
+  or empty for another key. It accepts uppercase; Escape, Ctrl-C, Ctrl-D
+  and EOF decline. The caller draws the question and waits for keys.
+
+Compose view, status and editor with move/style, then call frame once.
+Use size again after RESIZE, and stop in a finally block. The library
+has one terminal session and editor per process; start/stop retain history.

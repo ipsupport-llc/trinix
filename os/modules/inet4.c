@@ -303,11 +303,21 @@ static void icmp_unreach(u8 *ip, long code)
 static char *tstates[] = { "CLOSED", "LISTEN", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT1",
                            "FIN_WAIT2", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "TIME_WAIT" };
 
+/* the jail a TCP connection belongs to: its socket's, a not yet
+ * accepted one's listener's, else the host's */
+static int tcb_jid(struct tcb *t)
+{
+    if (t->sock) return t->sock->jid;
+    if (t->parent && t->parent->sock) return t->parent->sock->jid;
+    return 0;
+}
+
 static int socktab(long i, long *v)
 {
     if (i < 0) return -1;
     if (i < ntcb) {
         struct tcb *t = tcb_at(i);
+        if (t && cur->jid && tcb_jid(t) != cur->jid) t = 0;   /* a jail sees its own */
         v[0] = t ? IPPROTO_TCP : 0;
         if (!t) return 0;
         v[1] = t->state;
@@ -318,7 +328,7 @@ static int socktab(long i, long *v)
     i -= ntcb;
     if (i >= NDG) return -1;
     struct dpcb *d = &dgs[i];
-    v[0] = d->used ? (d->raw ? 255 : IPPROTO_UDP) : 0;
+    v[0] = d->used && (!cur->jid || (d->sock && d->sock->jid == cur->jid)) ? (d->raw ? 255 : IPPROTO_UDP) : 0;
     v[1] = 0;
     v[2] = d->laddr; v[3] = d->raw ? d->proto : d->lport; v[4] = d->raddr; v[5] = d->rport;
     v[6] = d->qn; v[7] = 0;
@@ -329,10 +339,13 @@ static int socktab(long i, long *v)
 
 static int in_create(struct socket *s)
 {
+    int j = jail_ip4();                              /* a jail with ip4=disable: no AF_INET */
+    if (j < 0) return j;
     if (s->type == SOCK_STREAM) return s->proto && s->proto != IPPROTO_TCP ? -EPROTONOSUPPORT : tcp_create(s);
-    if (s->type == SOCK_DGRAM && s->proto == IPPROTO_ICMP) return dg_create(s, 1);   /* ping, for anyone */
+    if (s->type == SOCK_DGRAM && s->proto == IPPROTO_ICMP)   /* ping, for anyone but a jail (a raw socket in all but name) */
+        return jailed() ? -EPERM : dg_create(s, 1);
     if (s->type == SOCK_DGRAM) return s->proto && s->proto != IPPROTO_UDP ? -EPROTONOSUPPORT : dg_create(s, 0);
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;   /* raw: root on the host */
     return dg_create(s, 1);
 }
 
@@ -393,7 +406,7 @@ static long in_ioctl(struct socket *s, long req, long va)
     int i;
     if (copyin(cur, (char *)&r, va, sizeof r) < 0) return -EFAULT;
     if (req == SIOCSRTGW || req == SIOCSIFADDR || req == SIOCSIFNETMASK)
-        if (cur->uid != 0) return -EPERM;
+        if (cur->uid != 0 || jailed()) return -EPERM;
     if (req == SIOCSRTGW) { gateway = r.v[0]; return 0; }
     if (req == SIOCGRTGW) r.v[0] = gateway;
     else if (req == SIOCGSOCKTAB) { if (socktab(r.v[0], r.v) < 0) return -ENOENT; }

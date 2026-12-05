@@ -99,6 +99,9 @@ cat > $O/pty.txt <<EOF
 ?command not found
 >echo привет, мир\r
 ?^привет, мир
+>TERM=xterm screen -q sh -c 'echo в скрине: при""вет; sleep 3'\r
+?в скрине: привет
+?# $
 >sh -c 'echo start""ed; sleep 100'\r
 ?^started
 >\x03
@@ -121,6 +124,8 @@ cat > $O/pty.txt <<EOF
 ?# $
 >cat /tmp/v.txt\r
 ?^hello from vi
+>who\r
+?^root +pts/[0-9]+ .*\(.+\)$
 >passwd\r
 ?New password:
 >root-$PW\r
@@ -134,8 +139,13 @@ t0=$(ms)
 timeout 300 python3 -I tests/ssh/ssh_pty.py $O/pty.txt -- $SSH -tt root@127.0.0.1 > $O/pty.log 2>&1
 rc=$?
 t1=$(ms)
-[ $rc -eq 0 ] && ok "interactive shell: size, resize, line editing, UTF-8, ^C, top, vi, passwd ($((t1 - t0)) ms)" \
+[ $rc -eq 0 ] && ok "interactive shell: size, resize, line editing, UTF-8 (also through screen), ^C, top, vi, who, passwd ($((t1 - t0)) ms)" \
     || { bad "interactive shell (log $O/pty.log)"; tail -5 $O/pty.log; }
+# its login record (who showed it above) is dead once it ended: dropbear
+# writes that as the session closes, which may be a moment after ssh exits
+got=$(timeout 120 $SSH root@127.0.0.1 'i=0; while who | grep -q pts/ && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    echo "live $(who | grep -c pts/) dead $(who -d | grep -c pts/)"' 2>&1)
+echo "$got" | grep -Eq "^live 0 dead [1-9]" && ok "who: the ended pty session's record is dead" || bad "who after the pty session: $got"
 
 # password login as root, with the password passwd set in the session above
 cat > $O/pwroot.txt <<EOF

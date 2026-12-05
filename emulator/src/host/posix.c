@@ -43,10 +43,26 @@ int host_in_tty(void) { return isatty(STDIN_FILENO); }
 int host_out_tty(void) { return isatty(STDOUT_FILENO); }
 int host_tty_is_raw(void) { return raw_on; }
 
+/* the output's ONLCR, taken over by host_con_init (host.h) */
+static tcflag_t out_oflag;
+static int out_owned, out_cr;
+
+void host_out_cooked(void)
+{
+    struct termios t;
+    if (!out_owned || tcgetattr(STDOUT_FILENO, &t)) return;
+    fflush(stdout);
+    t.c_oflag = out_oflag;
+    tcsetattr(STDOUT_FILENO, TCSANOW, &t);     /* not TCSADRAIN: a reader that stopped reading would hold us */
+}
+
+int host_out_cr(void) { return out_cr; }
+
 static void tty_restore(void)
 {
     if (before) before();
     if (raw_on) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    host_out_cooked();      /* last: stdin's saved modes may be the same terminal's, taken after */
 }
 
 static void on_sig(int s) { tty_restore(); signal(s, SIG_DFL); raise(s); }
@@ -73,24 +89,45 @@ void host_tty_raw(int vmin0, void (*before_restore)(void))
     tcsetattr(STDIN_FILENO, TCSANOW, &t);
 }
 
-/* stdin non-blocking until the end: its flags are shared with the shell
- * that started us, so they are given back at exit */
-static int in_fl = -1;
-static void con_restore(void) { if (in_fl >= 0) fcntl(STDIN_FILENO, F_SETFL, in_fl); }
+/* stdout a terminal: its own LF -> CR LF off, so a guest's bare LF stays
+ * one; the emulator writes the CR when the guest's console asks for it */
+static void out_init(void)
+{
+    struct termios t;
+    if (out_cr || !isatty(STDOUT_FILENO) || tcgetattr(STDOUT_FILENO, &t)) return;
+    out_oflag = t.c_oflag;
+    if ((t.c_oflag & OPOST) && (t.c_oflag & ONLCR)) {
+        t.c_oflag &= ~ONLCR;
+        if (tcsetattr(STDOUT_FILENO, TCSANOW, &t)) return;
+        out_owned = 1;
+        atexit(host_out_cooked);
+        if (!raw_on) {                  /* host_tty_raw did not: give it back on a signal too */
+            signal(SIGTERM, on_sig);
+            signal(SIGHUP, on_sig);
+            signal(SIGINT, on_sig);
+        }
+    }
+    out_cr = 1;
+}
 
+/* stdin stays blocking: on a terminal it is the same open file as
+ * stdout, and O_NONBLOCK on it made a write to a terminal that was not
+ * reading fast enough fail with EAGAIN, so stdio dropped part of the
+ * guest's output (a full-screen frame lost its end until the next key).
+ * host_con_read asks poll first instead. */
 void host_con_init(void)
 {
-    if (in_fl >= 0) return;
-    in_fl = fcntl(STDIN_FILENO, F_GETFL);
-    if (in_fl < 0) return;
-    fcntl(STDIN_FILENO, F_SETFL, in_fl | O_NONBLOCK);
-    atexit(con_restore);
+    out_init();
 }
 
 int host_con_fd(void) { return STDIN_FILENO; }
 
 long host_con_read(void *buf, long n)
 {
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    int r = poll(&p, 1, 0);
+    if (r == 0 || (r < 0 && errno == EINTR)) return -1;     /* nothing yet */
+    if (r < 0) return 0;
     ssize_t k = read(STDIN_FILENO, buf, (size_t)n);
     if (k > 0) return (long)k;
     if (k == 0) return vmin0_on ? -1 : 0;   /* VMIN 0: a raw terminal with nothing to give */
@@ -255,3 +292,14 @@ int host_dns(uint32_t *ip)
 }
 
 int host_rename(const char *from, const char *to) { return rename(from, to); }
+
+/* macOS's fsync leaves the writes in the drive's own cache; F_FULLFSYNC
+ * flushes that too. A file system without it gets fsync */
+int host_fsync(FILE *f)
+{
+    if (fflush(f) != 0) return 0;
+#ifdef F_FULLFSYNC
+    if (fcntl(fileno(f), F_FULLFSYNC) == 0) return 1;
+#endif
+    return fsync(fileno(f)) == 0;
+}

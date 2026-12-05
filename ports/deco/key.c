@@ -32,7 +32,7 @@ static void (*flush)(void);
 #include <setjmp.h>
 #include <signal.h>
 
-#define NKEY 100
+#define NKEY 200   /* trinix: the keymap has grown past 100 (main.c) */
 
 static jmp_buf wakeup;
 static int keyback;
