@@ -15,6 +15,12 @@ struct sockaddr_in6 { sa_family_t sin6_family; in_port_t sin6_port; long sin6_fl
 #define INADDR_LOOPBACK 2130706433
 #define INADDR_BROADCAST 4294967295
 #define INADDR_NONE (-1)
+#define IN_CLASSA_NET 0xff000000
+#define IN_CLASSB_NET 0xffff0000
+#define IN_CLASSC_NET 0xffffff00
+#define IN_CLASSA(i) (((unsigned long)(i) & 0x80000000) == 0)
+#define IN_CLASSB(i) (((unsigned long)(i) & 0xc0000000) == 0x80000000)
+#define IN_CLASSC(i) (((unsigned long)(i) & 0xe0000000) == 0xc0000000)
 #define IPPROTO_IP 0
 #define IPPROTO_ICMP 1
 #define IPPROTO_TCP 6

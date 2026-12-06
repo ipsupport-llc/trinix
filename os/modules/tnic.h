@@ -13,6 +13,13 @@
 static struct netdev dev;
 static u8 rxbuf[ETH_MAXFRAME];
 
+static void tnic_promisc(struct netdev *d, int on)
+{
+    /* the emulator's user-network NIC already receives every frame */
+    (void)d;
+    (void)on;
+}
+
 static long tnic_xmit(struct netdev *d, u8 *frame, long len)
 {
     NIC(NET_TXADDR) = NIC_DMA(frame);
@@ -42,6 +49,7 @@ static long tnic_init(void)
     dev.mtu = 1500;
     dev.up = 1;
     dev.xmit = tnic_xmit;
+    dev.setpromisc = tnic_promisc;
     long r = irq_register(IRQ_NET, tnic_irq);
     if (r < 0) return r;
     if ((r = netdev_register(&dev)) < 0) { irq_register(IRQ_NET, 0); return r; }

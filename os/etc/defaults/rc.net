@@ -1,0 +1,68 @@
+# Network startup, run by init before services in multi-user mode.
+. /etc/rc.subr
+load_rc_config
+set -f
+
+if [ -f /lib/modules/inet4.o ]; then
+    insmod inet4 >/dev/null 2>&1
+    if grep -q '^ethernet driver *: gmac$' /proc/cpuinfo; then
+        insmod gmac >/dev/null
+    else
+        insmod tnic >/dev/null 2>&1
+    fi
+fi
+
+boot_ip=
+boot_if=
+boot_dns=
+for arg in $(sysctl -n kernel.bootargs); do
+    case "$arg" in
+        ip=*) boot_ip=${arg#ip=} ;;
+        dns=*) boot_dns=${arg#dns=} ;;
+    esac
+done
+
+if [ -n "$boot_ip" ]; then
+    had_ifs=${IFS+x}
+    oldifs=$IFS
+    IFS=:
+    set -- $boot_ip
+    if [ -n "$had_ifs" ]; then IFS=$oldifs; else unset IFS; fi
+    if [ "$#" -eq 7 ] && [ "$7" = off ]; then
+        boot_address=$1 boot_gateway=$3 boot_mask=$4 boot_if=$6
+    else
+        echo 'rc.net: expected ip=client::gateway:netmask::interface:off' >&2
+    fi
+fi
+
+static()
+{
+    # Accept the optional BSD "inet" keyword.
+    [ "$1" != inet ] || shift
+    ifconfig "$iface" "$@"
+}
+
+for iface in $(ifconfig 2>/dev/null | sed -n 's/^\([a-zA-Z0-9_][a-zA-Z0-9_]*\): flags=.*/\1/p'); do
+    [ "$iface" != lo ] || continue
+    eval 'policy=${ifconfig_'"$iface"'-}'
+    if [ "$policy" = NO ]; then
+        continue
+    elif [ "$policy" = DHCP ]; then
+        dhclient "$iface"
+    elif [ "$iface" = "$boot_if" ]; then
+        if static "$boot_address" netmask "$boot_mask" up; then
+            if [ -n "$boot_gateway" ]; then route add default "$boot_gateway"; fi
+            case "$boot_dns" in
+                ''|*[!0-9.]*) : ;;
+                *) printf 'nameserver %s\n' "$boot_dns" > /etc/resolv.conf ;;
+            esac
+        fi
+    else
+        case "$policy" in
+            '') dhclient "$iface" ;;
+            *) if static $policy && [ -n "$defaultrouter" ]; then
+                   route add default "$defaultrouter"
+               fi ;;
+        esac
+    fi
+done

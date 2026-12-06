@@ -1,3 +1,4 @@
 # trinix build of bzip2 1.0.8 (see TRINIX.md)
 bzip2_PROGS = bzip2 bzip2recover
+bzip2_MAN = bzip2.1                     # its manual page, converted (man/troff2md.py)
 bzip2_LIBSRC = blocksort.c huffman.c crctable.c randtable.c compress.c decompress.c bzlib.c

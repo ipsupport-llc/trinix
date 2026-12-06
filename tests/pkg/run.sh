@@ -5,7 +5,8 @@
 # mirror.trinixos.com (a copy of out/mirror served by the host); pkg
 # installs a program and one with data, they run, and remove takes one
 # away; a changed index whose signature does not check is refused; a
-# new revision on the mirror is taken by pkg upgrade; lua, a port that is
+# new revision on the mirror is taken by pkg upgrade (its first download
+# breaks off half way and is tried again); lua, a port that is
 # only a package, runs tests/pkg/lua-check.lua as the host's build of
 # the same sources does. On trivm it first
 # runs tests/pkg/host.sh (dependencies, links, releases, the lock).
@@ -29,7 +30,22 @@ mkdir -p $O
 hostfail=0
 [ $M = trivm ] && { sh tests/pkg/host.sh || hostfail=1; }   # pkg's bookkeeping, once, on the host
 cp -R out/mirror $O/mirror
-MACHINE=$M sh os/mkdisk.sh $D > $O/mkdisk.log 2>&1 || { echo "FAIL $N: mkdisk"; cat $O/mkdisk.log; exit 1; }
+# bigpkg: an 8 MiB high-entropy ASCII file, large enough that holding the
+# package, its tar and its members in memory at once would exceed the
+# heap limit checked below; the package format is unchanged.
+python3 - "$O/bigblob" <<'PYBIG'
+import random, sys
+r = random.Random(123456)
+alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+with open(sys.argv[1], "w") as f:
+    for _ in range(8 * 1024):
+        f.write("".join(r.choice(alpha) for _ in range(1024)))
+PYBIG
+mkdir -p $O/recipes
+cp pkg/recipes/*.recipe $O/recipes/
+sed "s/@N@/$N/g" tests/pkg/bigpkg.recipe > $O/recipes/bigpkg.recipe
+python3 pkg/mkmirror.py --machine $M $O/mirror $O/recipes > $O/bigpkg-mkmirror.log 2>&1 || { echo "FAIL $N: bigpkg mkmirror"; cat $O/bigpkg-mkmirror.log; exit 1; }
+TRINIX_NO_TRILM=1 MACHINE=$M sh os/mkdisk.sh $D > $O/mkdisk.log 2>&1 || { echo "FAIL $N: mkdisk"; cat $O/mkdisk.log; exit 1; }
 out/tfs put $D tests/lib/autologin /etc/autologin
 out/tfs put $D tests/pkg/lua-check.lua /root/lua-check.lua
 python3 -I tests/lib/httpdir.py $O/mirror > $O/port &
@@ -37,7 +53,7 @@ srv=$!
 guest=
 trap 'kill $srv $guest 2>/dev/null; wait $srv 2>/dev/null; rm -f $D $D.new' EXIT
 i=0
-while [ ! -s $O/port ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while [ ! -s $O/port ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 PORT=$(cat $O/port)
 printf 'mirror http://mirror.trinixos.com:%s/\n' $PORT > $O/pkg.conf
 out/tfs put $D $O/pkg.conf /etc/pkg.conf
@@ -56,6 +72,10 @@ pkg install lua && lua -e 'local t = {} for i = 1, 6 do t[i] = i * 7 end print("
 ?^lua status
 lua lua-check.lua > /tmp/lc.txt 2>&1; tail -1 /tmp/lc.txt; echo "lc status \$?"
 ?^lc status
+env TY_GCSTATS=1 pkg install bigpkg 2>/tmp/big.stats; echo "big install status \$?"
+wc -c < /pkg/share/bigpkg/blob 2>/dev/null
+cat /tmp/big.stats
+?^big install status
 pkg remove hello; hello; echo "after remove \$?"
 ?^after remove
 pkg list; echo PHASE1""-DONE
@@ -87,7 +107,10 @@ if wait_for "tampered status"; then
     mkdir -p $O/recipes
     cp pkg/recipes/*.recipe $O/recipes/
     sed 's/^revision = 1$/revision = 2/' pkg/recipes/fortune.recipe > $O/recipes/fortune.recipe
-    python3 pkg/mkmirror.py $O/mirror $O/recipes > $O/mkmirror.log 2>&1 || { echo "FAIL $N: mkmirror"; cat $O/mkmirror.log; }
+    python3 pkg/mkmirror.py --machine $M $O/mirror $O/recipes > $O/mkmirror.log 2>&1 || { echo "FAIL $N: mkmirror"; cat $O/mkmirror.log; }
+    # its first download breaks off half way: pkg tries again (tests/lib/httpdir.py)
+    fh=$(awk '$1 == "package" { p = $2 } p == "fortune" && $1 == "file" { print $2 }' $O/mirror/releases/$R/$M/index)
+    printf '/files/%s.tpk 1\n' "$fh" > $O/mirror/.flaky
     touch $O/mirror/ready3
 fi
 wait $guest
@@ -115,6 +138,11 @@ if ${CC:-cc} -O1 -w -DLUA_USE_POSIX -o $O/hostlua $(ls ports/lua/*.c | grep -v l
 else
     echo "FAIL $N: the host's Lua (ports/lua) did not build: $(head -3 $O/hostlua.err)"; fail=1
 fi
+check "large package installs" '^big install status 0$'
+check "large package contents" "^8388608$"
+peak=$(sed -n 's/^gc: .* peak \([0-9][0-9]*\) trytes.*/\1/p' $L | tail -1)
+[ -n "$peak" ] && [ "$peak" -lt 3000000 ] && echo "ok   $N: bigpkg install peak $peak trytes (< 3000000)" ||
+    { echo "FAIL $N: bigpkg install peak ${peak:-?} trytes"; fail=1; }
 check "remove" '^pkg: removed hello 1.0-1$'
 check "removed means gone" '^after remove 127$'
 check "a tampered index is refused" "the index's signature does not check"
@@ -123,6 +151,7 @@ n1=$(grep -o "packages (serial [0-9]*)" $L | head -1 | tr -dc 0-9)
 n2=$(grep -o "packages (serial [0-9]*)" $L | tail -1 | tr -dc 0-9)
 [ -n "$n1" ] && [ "$n2" = $((n1 + 1)) ] && echo "ok   $N: a new revision: serial $n1 -> $n2" ||
     { echo "FAIL $N: the serial did not grow by one ($n1 -> $n2)"; fail=1; }
+check "a download that breaks off is tried again" 'fortune: .*trying again (2 of 3)$'
 check "upgrade" '^pkg: installed fortune 1.0-2$'
 check "remove and gc" '^ALL-DONE'
 [ $fail -eq 0 ] || tail -40 $L

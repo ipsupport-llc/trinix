@@ -9,16 +9,18 @@
 
 #define NDG  16
 #define NDQ  6
-#define DGMAX 1500
+#define DGSMALL 1500
+#define DG_LARGE_BUDGET (512 * 1024)
 
-struct dgram { long len, addr, port; u8 data[DGMAX]; };
+struct dgram { long len, addr, port; u8 *big, data[DGSMALL]; };
 static struct dpcb {
-    int used, raw;
+    int used, raw, dhcp_if;
     long proto, laddr, lport, raddr, rport;
     struct socket *sock;
     int qh, qn;
     struct dgram q[NDQ];
 } *dgs;                                         /* NDG of them, in frames of their own (mod_init) */
+static long dg_large_used;
 static long next_udp = 49152;
 
 static struct dpcb *dpcb(struct socket *s) { return (struct dpcb *)s->pcb; }
@@ -63,9 +65,23 @@ static int dg_bind(struct socket *s, long addr, long port)
     return 0;
 }
 
+static int dg_dhcp_bind(struct socket *s, int i)
+{
+    if (s->type != SOCK_DGRAM || is_lo(i)) return -EINVAL;
+    struct dpcb *d = dpcb(s);
+    if (d->raw || d->lport || d->raddr) return -EINVAL;
+    for (int k = 0; k < NDG; k++)
+        if (dgs[k].used && !dgs[k].raw && dgs[k].lport == 68 &&
+            (!dgs[k].dhcp_if || dgs[k].dhcp_if == i)) return -EADDRINUSE;
+    d->dhcp_if = i;
+    d->lport = 68;
+    return 0;
+}
+
 static int dg_connect(struct socket *s, long addr, long port)
 {
     struct dpcb *d = dpcb(s);
+    if (d->dhcp_if) return -EINVAL;
     if (!d->lport) dg_bind(s, 0, 0);
     d->raddr = addr;
     d->rport = port;
@@ -82,14 +98,18 @@ static long dg_send(struct socket *s, u8 *buf, long n, int to, long addr, long p
     }
     if (!d->lport) dg_bind(s, 0, 0);
     long src = d->laddr && d->laddr != BCAST ? d->laddr : src_for(addr);
-    if (d->raw) {
-        if (n > 1480) return -EMSGSIZE;
-        kmemcpy(obuf + 20, buf, n);
-        return ip_send(src, addr, d->proto, n);
+    if (d->dhcp_if) {
+        if (port != 67) return -EINVAL;
+        src = ifc[d->dhcp_if].addr;
     }
-    if (n > 1472) return -EMSGSIZE;
+    if (d->raw) {
+        if (n > IP4_MAX - 20) return -EMSGSIZE;
+        kmemcpy(ipmem + 20, buf, n);
+        return ip_send_data(ipmem, src, addr, d->proto, n, 0);
+    }
+    if (n > IP4_MAX - 28) return -EMSGSIZE;
     if (!port) return -EINVAL;
-    u8 *p = obuf + 20;
+    u8 *p = ipmem + 20;
     put16(p, d->lport);
     put16(p + 2, port);
     put16(p + 4, n + 8);
@@ -97,19 +117,49 @@ static long dg_send(struct socket *s, u8 *buf, long n, int to, long addr, long p
     kmemcpy(p + 8, buf, n);
     long c = net_csum_fold(net_csum(p, n + 8, pseudo(src, addr, IPPROTO_UDP, n + 8)));
     put16(p + 6, c ? c : 65535);
-    long r = ip_send(src, addr, IPPROTO_UDP, n + 8);
+    long r;
+    if (d->dhcp_if) {
+        int i = d->dhcp_if;
+        long hop = addr;
+        if (addr != BCAST && netpart(addr, ifc[i].mask) != netpart(src, ifc[i].mask)) {
+            hop = gateway;
+            if (!hop || netpart(hop, ifc[i].mask) != netpart(src, ifc[i].mask)) return -ENETUNREACH;
+        }
+        r = ip_send_on(i, hop, ipmem, src, addr, IPPROTO_UDP, n + 8, 0);
+    } else r = ip_send_data(ipmem, src, addr, IPPROTO_UDP, n + 8, 0);
     return r < 0 ? r : n;
 }
 
 static void dg_queue(struct dpcb *d, u8 *data, long n, long addr, long port)
 {
-    if (d->qn == NDQ || n > DGMAX) return;        /* full: dropped */
-    struct dgram *g = &d->q[(d->qh + d->qn++) % NDQ];
+    if (d->qn == NDQ || n > IP4_MAX) return;
+    struct dgram *g = &d->q[(d->qh + d->qn) % NDQ];
+    if (n > DGSMALL) {
+        long frames = frames_for(n);
+        if (dg_large_used + frames * PAGE > DG_LARGE_BUDGET) return;
+        g->big = (u8 *)frames_alloc((int)frames);
+        if (!g->big) return;
+        dg_large_used += frames * PAGE;
+    }
+    d->qn++;
     g->len = n;
     g->addr = addr;
     g->port = port;
-    kmemcpy(g->data, data, n);
+    kmemcpy(g->big ? g->big : g->data, data, n);
     sock_wakeup(d->sock);
+}
+
+static void dg_pop(struct dpcb *d)
+{
+    struct dgram *g = &d->q[d->qh];
+    if (g->big) {
+        long frames = frames_for(g->len);
+        frames_release(g->big, frames);
+        dg_large_used -= frames * PAGE;
+        g->big = 0;
+    }
+    d->qh = (d->qh + 1) % NDQ;
+    d->qn--;
 }
 
 static long dg_recv(struct socket *s, u8 *buf, long n, char *a, long *alen, long flags)
@@ -118,9 +168,9 @@ static long dg_recv(struct socket *s, u8 *buf, long n, char *a, long *alen, long
     if (!d->qn) return -EAGAIN;
     struct dgram *g = &d->q[d->qh];
     if (n > g->len) n = g->len;                    /* the rest of it is lost */
-    kmemcpy(buf, g->data, n);
+    kmemcpy(buf, g->big ? g->big : g->data, n);
     sin_put(a, alen, g->addr, g->port);
-    if (!(flags & 2)) { d->qh = (d->qh + 1) % NDQ; d->qn--; }   /* MSG_PEEK keeps it */
+    if (!(flags & 2)) dg_pop(d);   /* MSG_PEEK keeps it */
     return n;
 }
 
@@ -129,7 +179,10 @@ static long dg_poll(struct socket *s) { return (dpcb(s)->qn ? POLLIN : 0) | POLL
 static void dg_close(struct socket *s)
 {
     struct dpcb *d = dpcb(s);
-    if (d) d->used = 0;
+    if (d) {
+        while (d->qn) dg_pop(d);
+        d->used = 0;
+    }
     s->pcb = 0;
 }
 
@@ -142,22 +195,27 @@ static int dg_getname(struct socket *s, char *a, long *alen, int peer)
     return 0;
 }
 
-static void udp_input(long src, long dst, u8 *p, long n, u8 *ip)
+static void udp_input(int ifindex, long src, long dst, u8 *p, long n, u8 *ip, int bootstrap)
 {
     if (n < 8) return;
     long len = get16(p + 4), sport = get16(p), dport = get16(p + 2);
-    if (len < 8 || len > n) return;
+    if (len < 8 || len > n || (bootstrap && (sport != 67 || dport != 68))) return;
     if (get16(p + 6) && net_csum_fold(net_csum(p, len, pseudo(src, dst, IPPROTO_UDP, len))) != 0) return;
     struct dpcb *best = 0;
     for (int i = 0; i < NDG; i++) {
         struct dpcb *d = &dgs[i];
         if (!d->used || d->raw || d->lport != dport) continue;
+        if (d->dhcp_if) {
+            if (d->dhcp_if == ifindex && sport == 67) best = d;
+            continue;
+        }
+        if (bootstrap) continue;
         if (d->laddr && d->laddr != dst && dst != BCAST) continue;
         if (d->raddr && (d->raddr != src || d->rport != sport)) continue;
         if (!best || d->raddr) best = d;           /* a connected socket wins */
     }
     if (best) dg_queue(best, p + 8, len - 8, src, sport);
-    else if (dst != BCAST) icmp_unreach(ip, 3);
+    else if (!bootstrap && dst != BCAST) icmp_unreach(ip, 3);
 }
 
 static void raw_input(long proto, u8 *ip, long n)

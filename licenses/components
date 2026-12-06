@@ -1,0 +1,254 @@
+# licenses/components - the software by others that trinix's release
+# files carry, one block per component (README.md says how it is used;
+# check.py is its one reader and checks it). The fields, in this order,
+# one line each:
+#   component  a short name (a-z, 0-9, -): /usr/share/licenses/NAME on a
+#              disk, the site's /license/NAME.txt
+#   name       what it is
+#   authors    whose it is: the holders of its sources' copyright lines
+#   license    an SPDX expression; LicenseRef-NAME where no SPDX id fits
+#              (check.py lists the ids whose texts were compared)
+#   text       its license text in this tree, one path (the upstream
+#              file, or one made here from the sources' headers:
+#              licenses/*.txt)
+#   notice     (may be left out) a notice that goes with the text, as
+#              NAME.NOTICE: what was changed, or the upstream NOTICE
+#   src        where its source is in this tree, paths (none: not in it;
+#              its home has it)
+#   in         where it goes:
+#                base                every disk
+#                package NAME        a disk with the package installed
+#                model MACHINE...    a model the base's programs on
+#                                    those machines' disks offer to
+#                                    download: its text is on every such
+#                                    disk, and beside the model
+#                emulator TOOLCHAIN...  linked into the emulator builds
+#                                    made with those toolchains
+#                                    (check.py's TOOLCHAINS)
+#   url        upstream
+
+component = sbase
+name = sbase, the suckless Unix tools
+authors = Connor Lane Smith, Dimitris Papastamos, Laslo Hunhold and others (its LICENSE); in libutil Todd C. Miller, Ted Unangst, Otto Moerbeek, Pascal Gloor, Rich Felker and J. Mallett; queue.h the University of California
+license = MIT AND ISC AND BSD-3-Clause AND LicenseRef-strnsubst
+text = licenses/sbase.txt
+src = ports/sbase
+in = base
+url = https://core.suckless.org/sbase/
+
+component = deco
+name = Demos Commander
+authors = Serge Vakulenko
+license = MIT
+text = ports/deco/LICENSE.txt
+src = ports/deco
+in = base
+url = https://github.com/sergev/deco
+
+component = neatvi
+name = neatvi
+authors = Ali Gholami Rudi
+license = ISC
+text = licenses/neatvi.txt
+src = ports/neatvi
+in = base
+url = https://github.com/aligrudi/neatvi
+
+component = pdpmake
+name = pdpmake, a POSIX make
+authors = Ron Yorston
+license = Unlicense
+text = ports/pdpmake/LICENSE
+src = ports/pdpmake
+in = base
+url = https://github.com/rmyorston/pdpmake
+
+component = zlib
+name = zlib (gzip)
+authors = Jean-loup Gailly and Mark Adler
+license = Zlib
+text = ports/gzip/LICENSE
+src = ports/gzip
+in = base
+url = https://zlib.net
+
+component = bzip2
+name = bzip2
+authors = Julian Seward
+license = bzip2-1.0.6
+text = ports/bzip2/LICENSE
+src = ports/bzip2
+in = base
+url = https://sourceware.org/bzip2/
+
+component = libtomcrypt
+name = LibTomCrypt
+authors = Tom St Denis and others
+license = LicenseRef-LibTomCrypt-public-domain OR WTFPL
+text = ports/crypto/libtomcrypt/LICENSE
+src = ports/crypto/libtomcrypt
+in = base
+url = https://github.com/libtom/libtomcrypt
+
+component = libtommath
+name = LibTomMath
+authors = Tom St Denis and others
+license = Unlicense
+text = ports/crypto/libtommath/LICENSE
+src = ports/crypto/libtommath
+in = base
+url = https://github.com/libtom/libtommath
+
+component = dropbear
+name = Dropbear SSH
+authors = Matt Johnston, Mihnea Stoenescu, Tatu Ylonen, Theo de Raadt, Markus Friedl, Todd C. Miller, Andre Lucas, Damien Miller, Nils Nordman, the University of California, Cryspen and others
+license = MIT AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-OpenSSH-Ylonen AND LicenseRef-public-domain
+text = licenses/dropbear.txt
+src = ports/dropbear ports/crypto/dropbear
+in = base
+url = https://matt.ucc.asn.au/dropbear/dropbear.html
+
+component = sftp-server
+name = OpenSSH portable sftp-server
+authors = Markus Friedl, Damien Miller, Theo de Raadt, Tatu Ylonen, Todd C. Miller, Otto Moerbeek, Ian F. Darwin, Anil Madhavapeddy, Henning Brauer, the University of California and others
+license = BSD-2-Clause AND BSD-3-Clause AND ISC AND LicenseRef-OpenSSH-Ylonen
+text = licenses/sftp-server.txt
+src = ports/sftp-server
+in = base
+url = https://www.openssh.com/portable.html
+
+component = sqlite
+name = SQLite
+authors = D. Richard Hipp and others
+license = blessing
+text = licenses/sqlite.txt
+src = ports/sqlite
+in = base
+url = https://www.sqlite.org
+
+component = ca-certificates
+name = Mozilla's CA certificates (the data; the TLS client in ports/tls is trinix's own)
+authors = Mozilla, through curl's extract
+license = MPL-2.0
+text = ports/tls/LICENSE.MPL
+src = ports/tls/cacert.pem
+in = base
+url = https://curl.se/docs/caextract.html
+
+component = unicode
+name = case mappings from the Unicode Character Database (os/lib/wctype.c, generated by os/lib/mkwctype.py; the code is trinix's)
+authors = Unicode, Inc.
+license = Unicode-3.0
+text = licenses/unicode.txt
+src = os/lib/wctype.c
+in = base
+url = https://www.unicode.org/ucd/
+
+component = kilo
+name = kilo, a small text editor
+authors = Salvatore Sanfilippo
+license = BSD-2-Clause
+text = ports/kilo/LICENSE
+src = ports/kilo
+in = package kilo
+url = https://github.com/antirez/kilo
+
+component = lua
+name = Lua
+authors = Lua.org, PUC-Rio
+license = MIT
+text = ports/lua/LICENSE
+src = ports/lua
+in = package lua
+url = https://www.lua.org
+
+component = screen
+name = GNU screen
+authors = Oliver Laumann, Juergen Weigert, Michael Schroeder, Micah Cowan, Sadrul Habib Chowdhury, Alexander Naumov, Amadeusz Slawinski and others; its manual the Free Software Foundation
+license = GPL-3.0-or-later
+text = ports/screen/COPYING
+src = ports/screen
+in = package screen
+url = https://www.gnu.org/software/screen/
+
+component = awk
+name = The One True Awk
+authors = Lucent Technologies, Brian Kernighan and others
+license = LicenseRef-awk
+text = ports/awk/LICENSE
+src = ports/awk
+in = package awk
+url = https://github.com/onetrueawk/awk
+
+component = patch
+name = patch from OpenBSD
+authors = Larry Wall, Marc Espie, Tobias Stoeckmann, David MacKenzie, the University of California, the Free Software Foundation
+license = BSD-1-Clause AND ISC AND BSD-3-Clause AND LicenseRef-backupfile
+text = licenses/patch.txt
+src = ports/patch
+in = package patch
+url = https://cvsweb.openbsd.org/src/usr.bin/patch/
+
+component = doas
+name = OpenDoas
+authors = Ted Unangst, Nathan Holstein, Duncan Overbruck, Todd C. Miller, Otto Moerbeek, Matthew Dempsky, the University of California
+license = ISC AND BSD-3-Clause
+text = licenses/doas.txt
+src = ports/doas
+in = package doas
+url = https://github.com/Duncaen/OpenDoas
+
+component = tcpdump
+name = tcpdump and libpcap
+authors = the University of California, the Computer Systems Engineering Group at Lawrence Berkeley Laboratory, the Tcpdump Group and others
+license = BSD-3-Clause
+text = licenses/tcpdump.txt
+src = ports/tcpdump ports/libpcap
+in = package tcpdump
+url = https://www.tcpdump.org
+
+component = trilm
+name = TriLM 99M, a ternary language model (converted by nn/trilm/convert.py; not in the tree: make trilm or the in-guest download)
+authors = Nolano.ai (the Spectra Suite)
+license = Apache-2.0
+text = nn/trilm/LICENSE
+notice = nn/trilm/NOTICE
+src = none
+in = model trivm riscv64
+url = https://huggingface.co/SpectraSuite/TriLM_99M_Unpacked
+
+component = musl
+name = musl 1.2.5, the C library of the Linux builds (zig 0.17.1's copy, linked statically)
+authors = Rich Felker and others
+license = MIT
+text = licenses/musl.txt
+src = none
+in = emulator zig-linux
+url = https://musl.libc.org
+
+component = zig-compiler-rt
+name = zig's compiler_rt (zig 0.17.1), the runtime routines zig cc links into every program (128-bit division and the like)
+authors = Zig contributors
+license = MIT
+text = licenses/zig.txt
+src = none
+in = emulator zig-linux zig-macos
+url = https://ziglang.org
+
+component = mingw-w64-runtime
+name = the MinGW-w64 runtime of the Windows builds (LLVM MinGW 20261117, linked statically)
+authors = the mingw-w64 project and others
+license = LicenseRef-mingw-w64-runtime
+text = licenses/mingw-w64-runtime.txt
+src = none
+in = emulator llvm-mingw
+url = https://www.mingw-w64.org
+
+component = winpthreads
+name = winpthreads, MinGW-w64's POSIX threads for the Windows builds (linked statically)
+authors = the mingw-w64 project, Lockless Inc.
+license = MIT AND BSD-3-Clause
+text = licenses/winpthreads.txt
+src = none
+in = emulator llvm-mingw
+url = https://www.mingw-w64.org

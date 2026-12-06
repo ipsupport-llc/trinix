@@ -197,3 +197,150 @@ long ty_lsum(TyList *l)
     for (long i = 0; i < l->len; i++) s += l->v[i];
     return s;
 }
+
+/* range() as a list, for the iterators that take one as input. The
+ * for-loop form compiles to a counting loop instead. */
+TyList *ty_range(long start, long stop, long step)
+{
+    ty_checkstep(step);
+    long n = 0;
+    if (step > 0) {
+        if (start < stop) n = (stop - start - 1) / step + 1;
+    } else if (stop < start) n = (start - stop - 1) / -step + 1;
+    TyList *l = ty_lnew(n);
+    for (long i = 0, v = start; i < n; i++, v += step) l->v[l->len++] = v;
+    return l;
+}
+
+/* ---- enumerate(), zip() and reversed() ---- */
+enum { IT_ENUM = 1, IT_ZIP2, IT_ZIP3, IT_REV };
+
+struct TyIter {
+    long kind;
+    long index;             /* enumerate: the number; reversed: the position */
+    long a, b, c;           /* inputs: TyList, or TyIter when the flag is 1 */
+    long aiter, biter, citer;
+    long pa, pb, pc;        /* a list input's next position */
+};
+
+static TyIter *itnew(long kind)
+{
+    TyIter *it = ty_gcalloc(sizeof(TyIter));
+    it->kind = kind;
+    return it;
+}
+
+TyIter *ty_enumerate(long obj, long isiter, long start)
+{
+    TyIter *it = itnew(IT_ENUM);
+    it->a = obj;
+    it->aiter = isiter;
+    it->index = start;
+    return it;
+}
+
+TyIter *ty_zip2(long a, long aiter, long b, long biter)
+{
+    TyIter *it = itnew(IT_ZIP2);
+    it->a = a; it->aiter = aiter;
+    it->b = b; it->biter = biter;
+    return it;
+}
+
+TyIter *ty_zip3(long a, long aiter, long b, long biter, long c, long citer)
+{
+    TyIter *it = ty_zip2(a, aiter, b, biter);
+    it->kind = IT_ZIP3;
+    it->c = c;
+    it->citer = citer;
+    return it;
+}
+
+TyIter *ty_revlist(TyList *l)
+{
+    TyIter *it = itnew(IT_REV);
+    it->a = (long)l;
+    it->index = l->len - 1;
+    return it;
+}
+
+TyIter *ty_revrange(long start, long stop, long step)
+{
+    return ty_revlist(ty_range(start, stop, step));
+}
+
+/* the next element of one input of an iterator. A list input keeps its
+ * position in the iterator; an iterator input keeps its own state. */
+static long inext(TyIter *it, long which, long *out)
+{
+    long obj = which == 0 ? it->a : which == 1 ? it->b : it->c;
+    long isiter = which == 0 ? it->aiter : which == 1 ? it->biter : it->citer;
+    if (isiter) return ty_itnext((TyIter *)obj, out);
+    long *pos = which == 0 ? &it->pa : which == 1 ? &it->pb : &it->pc;
+    TyList *l = (TyList *)obj;
+    if (*pos >= l->len) return 0;
+    *out = l->v[(*pos)++];
+    return 1;
+}
+
+long ty_itnext(TyIter *it, long *out)
+{
+    long x, y, z;
+    if (it->kind == IT_ENUM) {
+        if (!inext(it, 0, &x)) return 0;
+        *out = (long)ty_lit(2, it->index, x);
+        it->index++;
+        return 1;
+    }
+    if (it->kind == IT_ZIP2) {
+        if (!inext(it, 0, &x)) return 0;
+        if (!inext(it, 1, &y)) return 0;
+        *out = (long)ty_lit(2, x, y);
+        return 1;
+    }
+    if (it->kind == IT_ZIP3) {
+        if (!inext(it, 0, &x)) return 0;
+        if (!inext(it, 1, &y)) return 0;
+        if (!inext(it, 2, &z)) return 0;
+        *out = (long)ty_lit(3, x, y, z);
+        return 1;
+    }
+    /* reversed(): the input list itself is held in a, never copied */
+    if (it->index < 0) return 0;
+    TyList *l = (TyList *)it->a;
+    if (it->index >= l->len) it->index = l->len - 1;
+    if (it->index < 0) return 0;
+    *out = l->v[it->index--];
+    return 1;
+}
+
+TyList *ty_itlist(TyIter *it)
+{
+    TyList *l = ty_lnew(0);
+    long v;
+    while (ty_itnext(it, &v)) ty_lappend(l, v);
+    return l;
+}
+
+long ty_isum(TyIter *it)
+{
+    long s = 0, v;
+    while (ty_itnext(it, &v)) s += v;
+    return s;
+}
+
+TyList *ty_isorted(TyIter *it, char *tc)
+{
+    TyList *l = ty_itlist(it);
+    ty_lsort(l, tc);
+    return l;
+}
+
+long ty_iext(TyIter *it, long max, char *tc)
+{
+    long v;
+    if (!ty_itnext(it, &v)) ty_fail("ValueError", max ? "max() iterable argument is empty" : "min() iterable argument is empty");
+    long best = v;
+    while (ty_itnext(it, &v)) best = ty_minmax(best, v, tc, max);
+    return best;
+}

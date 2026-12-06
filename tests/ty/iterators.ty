@@ -1,0 +1,41 @@
+# enumerate, zip and reversed: lazy one-shot iterators, nesting and unpacking
+
+xs = [1, 2, 3]
+ys = ["a", "b"]
+zs = [True, False, True, True]
+print(list(enumerate(xs)))
+print(list(enumerate(xs, 4)))
+print(list(enumerate(xs, start=7)))
+print(list(zip(xs, ys)))
+print(list(zip(xs, ys, zs)))
+print(list(zip("ab", [1, 2, 3])))
+
+for i, x in enumerate(xs):
+    print("e", i, x)
+for i, (a, b) in enumerate(zip(xs, ys), 1):
+    print("ez", i, a, b)
+for a, b, c in zip(xs, ys, zs):
+    print("z3", a, b, c)
+
+print([i * x for i, x in enumerate(xs)])
+print([(i, a, b) for i, (a, b) in enumerate(zip(xs, ys))])
+print([c + b for a, b, c in zip(xs, [10, 20], [100, 200, 300])])
+
+print(list(reversed(xs)), list(reversed("abc")), list(reversed(range(5, 0, -2))))
+print(list(reversed(range(3))), list(reversed(range(2, 8, 2))))
+print(sum(reversed(xs)), min(reversed(xs)), max(reversed(xs)))
+print(sorted(zip(xs, ys)), sorted(reversed(xs)))
+print(list(reversed([x for x in xs if x != 2])))
+
+# an iterator is consumed once
+e = enumerate(xs)
+print(list(e), list(e))
+z = zip(xs, ys)
+for p in z:
+    print("once", p)
+print(list(z))
+
+# iteration sees the end of the shortest input, without asking beyond it
+short = [1]
+print(list(zip(short, xs, zs)))
+print(list(enumerate(zip(xs, ys))))

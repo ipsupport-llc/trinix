@@ -219,7 +219,7 @@ static int dns_query(long ns, const char *name, long *addr)
     q[n++] = 0;
     q[n++] = 0; q[n++] = 1;                    /* type A */
     q[n++] = 0; q[n++] = 1;                    /* class IN */
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
@@ -232,7 +232,8 @@ static int dns_query(long ns, const char *name, long *addr)
         struct pollfd pf;
         pf.fd = fd;
         pf.events = POLLIN;
-        while (poll(&pf, 1, 1000) > 0) {
+        long started = uptime(), left;
+        while ((left = 1000 - (uptime() - started)) > 0 && poll(&pf, 1, (int)left) > 0) {
             long m = recv(fd, r, sizeof r, 0);
             if (m < 12 || (r[0] & 255) * 256 + (r[1] & 255) != id) continue;
             int rcode = r[3] % 16, qd = r[4] * 256 + r[5], an = r[6] * 256 + r[7];
@@ -280,6 +281,13 @@ static int resolve(const char *name, long *addr)
         if (r < 0) again = 1;
     }
     return again ? EAI_AGAIN : EAI_NONAME;
+}
+
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int family)
+{
+    (void)addr; (void)len; (void)family;
+    h_errno = HOST_NOT_FOUND;
+    return 0;
 }
 
 struct hostent *gethostbyname(const char *name)

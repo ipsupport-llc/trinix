@@ -15,7 +15,7 @@ firmware, which boots the kernel from slot A or B of that disk
 | machine | kind | the emulated hardware | text | harts | network | neural networks |
 |---|---|---|---|---|---|---|
 | trivm | ternary | trivm's balanced-ternary RISC machine: 27-trit words, 9-trit trytes, TDOT (docs/ISA.md) | a code point per `char` | up to 8 | yes | yes |
-| riscv64 | binary | trivm's RISC-V core: RV64G, Sv39 (docs/ISA-RV64.md) | UTF-8 | up to 8 | yes | not yet |
+| riscv64 | binary | trivm's RISC-V core: RV64G, Sv39 (docs/ISA-RV64.md) | UTF-8 | up to 8 | yes | yes, emulated (slow) |
 
 ## What every machine has
 
@@ -52,8 +52,9 @@ through SBI, as OpenSBI does on a RISC-V board, so `./trinix.sh --arch
 riscv64` runs on 4 harts like trivm. IPv4 and the NIC's driver are
 loadable kernel modules, as on trivm (`lsmod`, `insmod`, `rmmod`).
 Port forwarding works with `./trinix.sh --arch riscv64 -N 2222:22`
-once dropbear is enabled. Not there yet: the neural networks' models
-(their files are trivm's format; libtnn and the programs build).
+once dropbear is enabled. The neural networks run there too: the
+models are installed in their byte form and libtnn emulates TDOT
+exactly, far more slowly (chapter 8; the suites rv64trilm and rv64tlz).
 
 ## Another machine
 

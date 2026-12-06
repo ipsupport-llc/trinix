@@ -22,7 +22,9 @@ out/tas -o $O/halt.o tests/boot/halt.tas && out/tld -r -b 2187 -e _start -o $O/h
 timeout 300 out/trivm -q -d $D out/bios.trx > $O/1.log 2>&1 <<'EOS'
 sysctl kernel.bootslot
 kinstall /boot/kernel /boot/kernel.map
+echo U1 $(cat /proc/uptime)
 reboot
+dmesg | head -1 | sed 's/^/D2 /'
 sysctl kernel.bootslot
 cat /proc/bootinfo
 dmesg | grep 'good start'
@@ -37,6 +39,12 @@ has $O/1.log "tries *: 1 of 3" "/proc/bootinfo shows no try"
 has $O/1.log "harts *: 1" "/proc/bootinfo shows no harts"
 has $O/1.log "slot B reached a good start" "slot B was not confirmed"
 has $O/1.log "kernel.B.map" "kinstall did not copy the map for slot B"
+# the clock starts again at a reboot: the new kernel's first log line
+# is stamped near 0, below the uptime the old one had (with the clock
+# carried over it would be at least that); no timing involved
+u1=$(grep -a '^U1 ' $O/1.log | awk '{print int($2 * 1000)}')
+d2=$(grep -a '^D2 ' $O/1.log | sed 's/^D2 \[ *\([0-9.]*\)\].*/\1/' | awk '{print int($1 * 1000)}')
+[ -n "$u1" ] && [ -n "$d2" ] && [ "$d2" -lt "$u1" ] || bad "the first log line after a reboot ($d2 ms) is not below the uptime before it ($u1 ms)"
 out/tfs boot $D > $O/1.boot
 has $O/1.boot "active B, tries 0" "slot B is not the active slot after a good start"
 has $O/1.boot "slot B: .*good.*checksum ok" "slot B is not good"
@@ -104,8 +112,10 @@ has $O/4.log "fallback *: from slot B: it never reached a good start" "/proc/boo
 out/tfs fsck $D > $O/4.fsck || bad "fsck after the boots"
 
 # 5. a disk of the first format (one kernel; here the broken one) with
-#    files on it is upgraded in place, then gets the system and boots
-out/tfs mkfs $U 19683 2187 $O/halt.trx old > /dev/null || bad "mkfs old"
+#    files on it is upgraded in place, then gets the system and boots.
+#    26244 blocks: the system and the default packages take some 18800,
+#    and TriLM (20750, when `make trilm` made it) does not fit, as in CI
+out/tfs mkfs $U 26244 2187 $O/halt.trx old > /dev/null || bad "mkfs old"
 out/tfs putb $U out/kernel.trx /big
 out/tfs put $U os/etc/profile /profile
 out/tfs mkdir $U /boot

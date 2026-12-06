@@ -109,13 +109,21 @@ int main(int argc, char **argv)
     snprintf(trx, sizeof trx, "/tmp/insmod.%d.trx", (int)getpid());
     snprintf(map, sizeof map, "/tmp/insmod.%d.map", (int)getpid());
     if (access(obj, R_OK) < 0) { perror(obj); return 1; }
+    int slot = '-';
     FILE *bs = fopen("/proc/sys/kernel/bootslot", "r");   /* the running kernel's own map */
     if (bs) {
-        int c = fgetc(bs);
+        slot = fgetc(bs);
         fclose(bs);
         char m[64];
-        snprintf(m, sizeof m, "/boot/kernel.%c.map", c);
-        if ((c == 'A' || c == 'B') && access(m, R_OK) == 0) snprintf(kmap, sizeof kmap, "%s", m);
+        snprintf(m, sizeof m, "/boot/kernel.%c.map", slot);
+        if ((slot == 'A' || slot == 'B') && access(m, R_OK) == 0) snprintf(kmap, sizeof kmap, "%s", m);
+    }
+    if (access("/usr/lib/visionfive2.map", R_OK) == 0) {
+        if (slot != 'A' && slot != 'B') {
+            fprintf(stderr, "insmod: boot the VisionFive 2 Image matching the SD root\n");
+            return 1;
+        }
+        snprintf(kmap, sizeof kmap, "/usr/lib/visionfive2.map");
     }
     if (link_at(FIRST_BASE) < 0 || header(&entry, &len) < 0) {
         fprintf(stderr, "insmod: cannot link %s against %s\n", obj, kmap);

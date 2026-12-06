@@ -245,9 +245,10 @@ int main(int argc, char **argv)
     check(dup2(nul, 15) < 0 && errno == EBADF, "dup2 to a fd at or above the soft limit: EBADF");
     close(20);
     close(nul);
-    check(setnofile(256, 5000) < 0 && errno == EPERM, "the hard limit stops at fs.nr_open");
+    check(sysset("/proc/sys/fs/nr_open", 4096) == 0 && setnofile(256, 5000) < 0 && errno == EPERM,
+          "the hard limit stops at fs.nr_open");
     check(sysset("/proc/sys/fs/nr_open", 8000) == 0 && setnofile(256, 5000) == 0, "fs.nr_open raised");
-    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 4096) == 0, "restored");
+    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 65536) == 0, "restored (65536 by default)");
     setnofile(100, 4096);
     check(in_child(c_fork) == 0, "fork inherits the limits");
     fflush(stdout);

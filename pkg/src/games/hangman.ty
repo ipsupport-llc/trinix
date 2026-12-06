@@ -1,0 +1,73 @@
+#!/usr/bin/ty
+# hangman - guess the word a letter at a time, six misses allowed (games(6))
+import os
+import random
+import sys
+
+WORDS = ["python", "trinix", "ternary", "balanced", "snake", "computer", "program",
+         "keyboard", "monitor", "kernel", "compiler", "terminal", "trit", "tryte",
+         "register", "memory", "network", "package"]
+MISSES = 6
+
+# the gallows after 0..6 misses
+STAGES = [
+    ["  +---+", "  |   |", "      |", "      |", "      |", "=======",],
+    ["  +---+", "  |   |", "  O   |", "      |", "      |", "=======",],
+    ["  +---+", "  |   |", "  O   |", "  |   |", "      |", "=======",],
+    ["  +---+", "  |   |", "  O   |", " /|   |", "      |", "=======",],
+    ["  +---+", "  |   |", "  O   |", " /|\\  |", "      |", "=======",],
+    ["  +---+", "  |   |", "  O   |", " /|\\  |", " /    |", "=======",],
+    ["  +---+", "  |   |", "  O   |", " /|\\  |", " / \\  |", "=======",],
+]
+
+
+def seed_from_env() -> None:
+    s = os.getenv("GAMES_SEED", "")
+    if s.isdigit():
+        random.seed(int(s))
+
+
+def show(word: str, guessed: list[str], misses: int) -> None:
+    for line in STAGES[misses]:
+        print(line)
+    print("Word:   " + " ".join([c if c in guessed else "_" for c in word]))
+    print(f"Misses: {misses}/{MISSES}   tried: {' '.join(sorted(guessed))}")
+
+
+def main() -> int:
+    seed_from_env()
+    word = random.choice(WORDS)
+    guessed: list[str] = []
+    misses = 0
+    print(f"Hangman: guess the word, {MISSES} misses allowed; q quits.")
+    while misses < MISSES:
+        show(word, guessed, misses)
+        try:
+            text = input("Letter: ").strip().lower()
+        except EOFError:
+            print()
+            return 1
+        if text == "q":
+            print(f"The word was {word}.")
+            return 1
+        if len(text) != 1 or not text.isalpha():
+            print("One letter, please.")
+            continue
+        if text in guessed:
+            print(f"'{text}' was tried already.")
+            continue
+        guessed.append(text)
+        if text not in word:
+            misses += 1
+            print(f"No '{text}'.")
+        elif all(c in guessed for c in word):
+            show(word, guessed, misses)
+            print(f"You got it: {word}!")
+            return 0
+    show(word, guessed, misses)
+    print(f"Hanged! The word was {word}.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
