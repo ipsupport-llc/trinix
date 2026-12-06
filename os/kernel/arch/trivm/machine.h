@@ -8,6 +8,7 @@
 /* ---- the data model ---- */
 #define WORD        3               /* sizeof(long): trytes in a word */
 typedef char refcnt_t;              /* a frame's reference count: a tryte holds 9841 */
+#define MAXFRAMES 531441            /* frames of RAM at most: 3^12, 3^19 trytes (trivm -m) */
 
 /* ---- names: what the kernel calls things here (the boot log, /proc;
  * mdev.c has the longer texts) ---- */
@@ -43,6 +44,7 @@ typedef char refcnt_t;              /* a frame's reference count: a tryte holds 
 #define R_PTLEN    -51
 #define R_CON_ROWS -4
 #define R_CON_COLS -5
+#define R_CON_MODE -7
 #define R_MON_FREE -70
 #define R_MON_NPROC -71
 #define R_TMR      -60
@@ -69,6 +71,7 @@ typedef char refcnt_t;              /* a frame's reference count: a tryte holds 
 #define arch_cons_getc()        MMIO(R_CON_IN)          /* < 0: no input */
 #define arch_cons_rows()        MMIO(R_CON_ROWS)
 #define arch_cons_cols()        MMIO(R_CON_COLS)
+#define arch_cons_onlcr(on)     (MMIO(R_CON_MODE) = (on))   /* 1: a newline is CR LF on the host */
 #define arch_clock_ms()         MMIO(R_CLOCK)           /* ms since power-on */
 #define arch_epoch()            MMIO(R_RTC)             /* seconds since 1970 */
 #define arch_timer_start(ms)    (MMIO(R_TMR) = (ms))    /* this hart's periodic timer */
@@ -81,6 +84,9 @@ typedef char refcnt_t;              /* a frame's reference count: a tryte holds 
 #define arch_disk_io(op, blk, buf) \
     (MMIO(R_BLK_SECT) = (blk), MMIO(R_BLK_BUF) = (long)(buf), MMIO(R_BLK_CMD) = (op), MMIO(R_BLK_STAT))
 #define arch_disk_blocks()      MMIO(R_BLK_SIZE)
+/* the host writes the disk image to its own disk (command 0, ISA.md);
+ * the status, 0 when it went well, -1 also from an emulator without it */
+#define arch_disk_flush()       (MMIO(R_BLK_CMD) = 0, MMIO(R_BLK_STAT))
 #define arch_entropy()          MMIO(R_ENTROPY)         /* 0: none */
 #define arch_instret()          MMIO(R_INSTRET)         /* thousands of instructions */
 #define arch_uinstret()         MMIO(R_UINSTRET)        /* of them in user mode */
@@ -131,6 +137,7 @@ typedef char refcnt_t;              /* a frame's reference count: a tryte holds 
 #define IRQ_CON     2
 #define IRQ_IPI     3
 #define IRQ_NET     4
+#define IRQ_POWER   5
 #define IRQ_MAX     8
 
 /* ---- memory ---- */
@@ -183,4 +190,8 @@ void halt_machine(long code);
 void ap_entry(void);                /* where a started hart begins */
 extern long kstack_tops[NCPU];      /* entry.tas reads it by HARTID */
 
+/* no SD boot partition on this machine (/dev/mmcblk1p1, dev.c) */
+#define arch_boot_sectors()             0L
+#define arch_panic_reboot()             0L
+#define arch_boot_sector(op, s, buf)    (-1L)
 #endif

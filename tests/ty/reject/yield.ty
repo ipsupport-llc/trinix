@@ -1,0 +1,3 @@
+# error: 'yield' is not in Tryton v1
+def gen() -> int:
+    yield 1

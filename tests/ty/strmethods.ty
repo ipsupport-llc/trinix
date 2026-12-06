@@ -1,0 +1,16 @@
+# padding, case, partition, splitlines and prefix/suffix methods
+
+print("[" + "x".ljust(3) + "]", "[" + "x".rjust(3, "-") + "]", "[" + "x".center(4, "*") + "]")
+print("[" + "ab".center(5, "*") + "]", "[" + "ab".center(6, "*") + "]", "[" + "éx".ljust(4, "-") + "]")
+print("abc".zfill(2), "abc".zfill(5), "-abc".zfill(6), "+12".zfill(5))
+print("they're bill's".title(), "a1b2 foo_bar".title(), "hELLO".capitalize(), "Hello123".swapcase())
+print("ABC".isupper(), "ABC123".isupper(), "ABc".isupper(), "abc".islower(), "abc123".islower(), "aBc".islower())
+print("abc123".isalnum(), "abc!".isalnum(), "123".isalnum(), "".isalnum())
+print("abc".partition("b"), "abc".partition("x"), "abc".rpartition("b"), "abc".rpartition("x"))
+print("a-b-c".partition("-"), "a-b-c".rpartition("-"), "aaa".rpartition("aa"))
+print("a\nb\r\nc\rd".splitlines())
+print("a\nb\r\nc\rd".splitlines(True))
+print("a\n".splitlines(), "\n".splitlines(), "".splitlines())
+print(("a\u2028b\u0085c").splitlines())
+print("abc".removeprefix("a"), "abc".removeprefix("x"), "abc".removesuffix("c"), "abc".removesuffix("x"))
+print("ab" * 3, 2 * "xy")

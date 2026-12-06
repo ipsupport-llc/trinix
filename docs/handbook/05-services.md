@@ -1,8 +1,8 @@
 # Services
 
 Long-running programs (the web server, the ssh server) are services,
-started and stopped by scripts in /etc/rc.d, as in BSD. Every service
-is off until you enable it.
+started and stopped by scripts in /etc/rc.d, as in BSD. Network clock
+setup on boards without a wall clock is enabled automatically.
 
 ## Using them
 
@@ -39,6 +39,13 @@ what each means.
 |---|---|---|
 | httpd | a small web server: files from /var/www, `GET /health` | binds port 80 as root, then serves as the user httpd. From the host: `./trinix.sh -N 8080:80`, then http://127.0.0.1:8080/ |
 | dropbear | the ssh server | its host key is made on the first start; set passwords first (chapter 6) |
+| ntpdate | set the clock from an SNTP server | runs once when the machine has no wall clock and writes to syslog |
+
+Set `ntpdate_servers` in /etc/rc.conf to choose servers. It defaults
+to `pool.ntp.org`. Run `ntpdate -q pool.ntp.org` to check the offset
+without setting the clock, or remove `-q` to set it as root. Root
+can also set UTC manually with `date -s "YYYY-MM-DD HH:MM:SS"`. For network setup
+on the VisionFive 2, see the [Ethernet procedure](../BOARDS.md#ethernet).
 
 ## At boot and shutdown
 

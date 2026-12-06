@@ -36,16 +36,16 @@ static long tfs_now(void)
 #define BT 4096                /* bytes per block */
 #define WU 8                   /* units (bytes) per word */
 #define IPB 18                 /* inodes per block */
-#define DIRENT 32              /* units per directory entry: an inode number, the name */
-#define FS_MAGIC 0x38534654L   /* "TFS8" (the kernel's riscv64 machine.h) */
+#define DIRENT 264             /* units per directory entry: an inode number, the name (33 words) */
+#define FS_MAGIC 0x39534654L   /* "TFS9" (the kernel's riscv64 machine.h); TFS8 had names of 23 */
 #define UNITS "bytes"
 #else
 #define BW 729                 /* words per block */
 #define BT 2187                /* trytes per block */
 #define WU 3                   /* units (trytes) per word */
 #define IPB 27                 /* inodes per block */
-#define DIRENT 27
-#define FS_MAGIC 1594324L      /* the second inode layout (block trees) */
+#define DIRENT 261             /* 87 words: an inode number, 258 of name */
+#define FS_MAGIC 1594325L      /* the third layout: names of 255 (1594324 had 23) */
 #define UNITS "trytes"
 #endif
 #define BOOT_MAGIC 4782969L
@@ -63,7 +63,9 @@ static long tfs_now(void)
 #define NDIRECT 16
 #define I_IND   24             /* + level - 1 */
 #define NLEVELS 3
-#define NAMELEN 24
+#define NAMELEN (DIRENT - WU)  /* a name of up to NAMEMAX, its NUL, padded to a word */
+#define NAMEMAX 255
+#define TFS_PATH 1024          /* PATH_MAX: a path, a link's target, with the NUL */
 #define SB_STATE 8             /* superblock word: 1 = clean */
 
 static long sb[9];             /* superblock words */
@@ -220,7 +222,6 @@ static long balloc(void)
             return b;
         }
     }
-    die("disk full", 0);
     return 0;
 }
 
@@ -251,7 +252,7 @@ static void iwrite(long inum, long *ino)
     bwrite(sb[3] + inum / IPB, w);
 }
 
-static long ialloc(int type)
+static long ialloc_try(int type)
 {
     long ino[27];
     for (long i = 1; i < sb[2]; i++) {
@@ -265,8 +266,14 @@ static long ialloc(int type)
             return i;
         }
     }
-    die("out of inodes", 0);
     return 0;
+}
+
+static long ialloc(int type)
+{
+    long i = ialloc_try(type);
+    if (!i) die("out of inodes", 0);
+    return i;
 }
 
 /* ---- block trees ----
@@ -291,27 +298,28 @@ static long bmap(long inum, long *ino, long n, int alloc)
     else {
         n -= NDIRECT;
         for (level = 1; level <= NLEVELS && n >= span(level); level++) n -= span(level);
-        if (level > NLEVELS) die("file too large", 0);
+        if (level > NLEVELS) return 0;
         slot = &ino[I_IND + level - 1];
     }
     if (!*slot) {
         if (!alloc) return 0;
-        *slot = balloc();
+        if (!(*slot = balloc())) return 0;
         iwrite(inum, ino);
     }
     long b = *slot, w[BW];
     for (; level > 0; level--) {
+        if (b < sb[7] || b >= sb[1]) return 0;
         long i = n / span(level - 1);
         n %= span(level - 1);
         bread(b, w);
         if (!w[i]) {
             if (!alloc) return 0;
-            w[i] = balloc();
+            if (!(w[i] = balloc())) return 0;
             bwrite(b, w);
         }
         b = w[i];
     }
-    return b;
+    return b >= sb[7] && b < sb[1] ? b : 0;
 }
 
 static void free_tree(long b, int level)
@@ -335,12 +343,13 @@ static void itrunc(long inum, long *ino)
     iwrite(inum, ino);
 }
 
-static void writei(long inum, long off, long *src, long n)
+static int writei_try(long inum, long off, long *src, long n)
 {
     long ino[27], t[BT];
     iread(inum, ino);
     for (long done = 0; done < n;) {
         long b = bmap(inum, ino, (off + done) / BT, 1);
+        if (!b) return 0;
         long o = (off + done) % BT, k = BT - o;
         if (k > n - done) k = n - done;
         if (k < BT) tread(b, t);              /* a whole block needs no read */
@@ -350,6 +359,12 @@ static void writei(long inum, long off, long *src, long n)
         iread(inum, ino);
     }
     if (off + n > ino[2]) { ino[2] = off + n; iwrite(inum, ino); }
+    return 1;
+}
+
+static void writei(long inum, long off, long *src, long n)
+{
+    if (!writei_try(inum, off, src, n)) die("disk full", 0);
 }
 
 static long readi(long inum, long off, long *dst, long n)
@@ -387,10 +402,10 @@ static long dirlookup(long dir, const char *name)
     return 0;
 }
 
-static void dirlink(long dir, const char *name, long inum)
+static long dirlink_try(long dir, const char *name, long inum)
 {
     long ino[27], e[DIRENT], off;
-    if (strlen(name) > NAMELEN - 1) die("name too long", name);
+    if (strlen(name) > NAMEMAX) die("name too long", name);
     iread(dir, ino);
     for (off = 0; off < ino[2]; off += DIRENT) {
         readi(dir, off, e, DIRENT);
@@ -399,7 +414,13 @@ static void dirlink(long dir, const char *name, long inum)
     memset(e, 0, sizeof e);
     DENT_SET(e, inum);
     for (int k = 0; name[k]; k++) e[WU + k] = (unsigned char)name[k];
-    writei(dir, off, e, DIRENT);
+    if (!writei_try(dir, off, e, DIRENT)) return -1;
+    return off;
+}
+
+static void dirlink(long dir, const char *name, long inum)
+{
+    if (dirlink_try(dir, name, inum) < 0) die("disk full", 0);
 }
 
 /* ---- paths, as the kernel resolves them: symbolic links are followed,
@@ -434,9 +455,9 @@ static long step(long dir, const char *name, int depth)
     if (!inum) return 0;
     iread(inum, ino);
     if (ino[I_TYPE] != T_SYMLINK) return inum;
-    if (depth >= 8 || ino[I_SIZE] <= 0 || ino[I_SIZE] >= 511) die("bad symbolic link", name);
-    long t[512];
-    char buf[512];
+    if (depth >= 8 || ino[I_SIZE] <= 0 || ino[I_SIZE] >= TFS_PATH) die("bad symbolic link", name);
+    long t[TFS_PATH];
+    char buf[TFS_PATH];
     readi(inum, 0, t, ino[I_SIZE]);
     for (long i = 0; i < ino[I_SIZE]; i++) buf[i] = (char)t[i];
     buf[ino[I_SIZE]] = 0;
@@ -460,8 +481,9 @@ static long walk(long dir, const char *path, int depth)
 /* walk to the parent of path; returns parent inum, copies last name */
 static long nameiparent(const char *path, char *last)
 {
-    char buf[512];
+    char buf[TFS_PATH];
     if (path[0] != '/') die("path must be absolute", path);
+    if (strlen(path) >= sizeof buf) die("path too long", path);
     snprintf(buf, sizeof buf, "%s", path);
     char *slash = strrchr(buf, '/');
     strcpy(last, slash + 1);
@@ -511,7 +533,8 @@ static void clear_dir(long dir, long parent)
 static void make_symlink(const char *target, const char *path)
 {
     char last[256];
-    long dir = nameiparent(path, last), ino[27], t[512], n = (long)strlen(target);
+    long dir = nameiparent(path, last), ino[27], t[TFS_PATH], n = (long)strlen(target);
+    if (n <= 0 || n >= TFS_PATH) die("link target too long", target);
     if (dirlookup(dir, last)) return;              /* there already */
     long inum = ialloc(T_SYMLINK);
     for (long i = 0; i < n; i++) t[i] = (unsigned char)target[i];

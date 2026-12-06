@@ -1,6 +1,5 @@
 /* localoptions.h - trinix overrides of dropbear's default_options.h
- * (ports/dropbear/TRINIX.md). The algorithms are dropbear's defaults
- * less the two below. */
+ * (ports/dropbear/TRINIX.md). */
 
 /* The server's privilege dropping (the whole connection running as the
  * user after authentication) is off: the connection would then open
@@ -13,9 +12,9 @@
 #define DROPBEAR_SVR_REMOTESTREAMFWD 0
 
 /* The post-quantum hybrid key exchanges (sntrup761x25519-sha512,
- * mlkem768x25519-sha256) are not ported: their sources are not here. */
-#define DROPBEAR_SNTRUP761 0
-#define DROPBEAR_MLKEM768 0
+ * mlkem768x25519-sha256) for both the server and client. */
+#define DROPBEAR_SNTRUP761 1
+#define DROPBEAR_MLKEM768 1
 
 /* Agent forwarding uses Unix-domain sockets, which trinix lacks. */
 #define DROPBEAR_SVR_AGENTFWD 0

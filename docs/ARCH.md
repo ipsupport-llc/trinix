@@ -68,7 +68,8 @@ space" at the end of step C point to what is still missing.
     - the MMIO registers (kernel.h:9-43 at the audit, os/kernel/arch/trivm/machine.h
       since B2, and tnic.c's −80..−87);
     - the TRX and TOB3 formats (exec, insmod);
-    - the signal frame (a raw copy of `tf`);
+    - the signal frame (a raw copy of `tf`; since then with the
+      signal mask above it, for sigreturn);
     - the core-dump register dump.
 - **(b) The data model** is the real work. clang parses the kernel with
   2 errors and libc with 34, but meaning breaks in four places:
@@ -289,6 +290,7 @@ void  arch_set_frame(long tf);            /* SCRATCH1 / sscratch, for the trap e
 long  arch_clock_ms(void);  long arch_epoch(void);   void arch_timer_start(long ms);
 int   arch_irq_next(void);                /* pending IRQ, acknowledged; 0 none */
 void  arch_cons_putc(int c);  long arch_cons_getc(void);  void arch_cons_winsize(long *ws);
+void  arch_cons_onlcr(long on);           /* CON_MODE: the console's newline is CR LF on the host */
 int   arch_disk_rw(long blk, void *buf, int write);  long arch_disk_blocks(void);
 unsigned arch_entropy32(void);            /* ENTROPY / virtio-rng, Zkr seed */
 long  arch_instret(int user);  long arch_idle_ms(void);

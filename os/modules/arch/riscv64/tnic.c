@@ -4,11 +4,12 @@
 #include "net.h"
 
 #define NIC(k) MMIO(k)
-#define NIC_DMA(p) (RAM_BASE + V2P(p))
+#define NIC_DMA(p) ((long)(p))
 #include "../../tnic.h"
 
 long mod_init(void)
 {
+    if (rv_board) return -ENODEV;
     long r = tnic_init();
     if (r == -ENODEV) kprintf("tnic: no NIC (start trivm with -n)\n");
     return r;

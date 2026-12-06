@@ -33,6 +33,15 @@ static void show(int i)
     printf("'\n");
 }
 
+/* command -v: an alias as alias(1) shows it; 0 when there is none */
+int alias_show(char *name)
+{
+    int i = find(name);
+    if (i < 0) return 0;
+    show(i);
+    return 1;
+}
+
 int b_alias(int argc, char **argv)
 {
     int st = 0;

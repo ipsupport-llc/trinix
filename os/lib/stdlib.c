@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <math.h>
+#include <limits.h>
 #include "fpconv.h"
 
 /* ---- threads: the calling thread's block, errno, lock words ---- */
@@ -283,26 +284,88 @@ void *realloc(void *ptr, size_t n)
     return q;
 }
 
+/* ---- strtol and its kin ---- */
+
+static int digit(long c)               /* its value in bases up to 36, else 99 */
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A' + 10);
+    return 99;
+}
+
+/* past the blanks, the sign and the base's prefix ("0x" only when a
+ * hex digit follows); *base becomes 8, 10 or 16 when it was 0 */
+static char *num_start(char *s, int *neg, int *base)
+{
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    *neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    if ((*base == 0 || *base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digit(s[2]) < 16) {
+        *base = 16;
+        s += 2;
+    } else if (*base == 0) *base = s[0] == '0' ? 8 : 10;
+    return s;
+}
+
+/* strtol and strtoll as C says: out of range is ERANGE and the nearest
+ * limit; no digits leave *end at s. The digits are summed as a negative
+ * number, which reaches LONG_MIN on a two's complement machine too, and
+ * the limit is checked before each step, so nothing overflows */
 long strtol(char *s, char **end, int base)
 {
+    int neg, d, any = 0, over = 0;
+    char *p;
+    long v = 0, lim, cut, cutd;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    lim = neg ? LONG_MIN : -LONG_MAX;
+    cut = lim / base;
+    cutd = -(lim % base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
+        if (over || v < cut || (v == cut && d > cutd)) { over = 1; continue; }
+        v = v * base - d;
+    }
+    if (end) *end = any ? p : s;
+    if (over) { errno = ERANGE; return neg ? LONG_MIN : LONG_MAX; }
+    return neg ? v : -v;
+}
+
+long long strtoll(char *s, char **end, int base)
+{
+    int neg, d, any = 0, over = 0;
+    char *p;
+    long long v = 0, lim, cut, cutd;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    lim = neg ? LLONG_MIN : -LLONG_MAX;
+    cut = lim / base;
+    cutd = -(lim % base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
+        if (over || v < cut || (v == cut && d > cutd)) { over = 1; continue; }
+        v = v * base - d;
+    }
+    if (end) *end = any ? p : s;
+    if (over) { errno = ERANGE; return neg ? LLONG_MIN : LLONG_MAX; }
+    return neg ? v : -v;
+}
+
+/* strtoul: the digits modulo the word, as before (no ERANGE) */
+unsigned long strtoul(char *s, char **end, int base)
+{
+    int neg, d, any = 0;
+    char *p;
     long v = 0;
-    int neg = 0;
-    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
-    if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
-    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-    else if (base == 0 && s[0] == '0') base = 8;
-    else if (base == 0) base = 10;
-    for (;; s++) {
-        int d;
-        if (*s >= '0' && *s <= '9') d = *s - '0';
-        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
-        else break;
-        if (d >= base) break;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
         v = v * base + d;
     }
-    if (end) *end = s;
-    return neg ? -v : v;
+    if (end) *end = any ? p : s;
+    return (unsigned long)(neg ? -v : v);
 }
 
 int atoi(char *s) { return (int)strtol(s, 0, 10); }
@@ -323,8 +386,7 @@ int atexit(void (*f)(void))
 void exit(int code)
 {
     while (nexit > 0) exit_fns[--nexit]();
-    fflush(stdout);
-    fflush(stderr);
+    fflush(0);                          /* every open stream, as C says, not only stdout and stderr */
     _exit(code);
 }
 
@@ -367,13 +429,6 @@ void srand(int s) { seed = s; }
 /* 64-bit conversions (rt64.c does the arithmetic) */
 void __parse64(long long *d, char *s, char **end, long base);
 
-long long strtoll(char *s, char **end, int base)
-{
-    long long v;
-    __parse64(&v, s, end, base);
-    return v;
-}
-
 unsigned long long strtoull(char *s, char **end, int base)
 {
     long long v;
@@ -383,7 +438,6 @@ unsigned long long strtoull(char *s, char **end, int base)
 
 long long atoll(char *s) { return strtoll(s, 0, 10); }
 long long llabs(long long v) { return v < 0 ? -v : v; }
-unsigned long strtoul(char *s, char **end, int base) { return (unsigned long)strtol(s, end, base); }
 long long strtoimax(char *s, char **end, int base) { return strtoll(s, end, base); }
 unsigned long long strtoumax(char *s, char **end, int base) { return strtoull(s, end, base); }
 

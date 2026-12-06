@@ -20,7 +20,7 @@ expect() {   # expect FILE REGEX: a line of the log matches
 }
 
 # 1. the banner, with no disk
-timeout 60 out/trivm -m rv64 --no-host-calls $K < /dev/null > $O/banner.log 2>&1
+timeout -k 5 60 out/trivm -m rv64 --no-host-calls $K < /dev/null > $O/banner.log 2>&1
 rc=$?
 expect $O/banner.log "^trinix $(sed 's/[.]/[.]/g' os/release) - a Unix-like OS [(]riscv64[)]"
 expect $O/banner.log 'firmware: trivm-rv64 .*134217728 bytes, 1 hart'
@@ -44,10 +44,10 @@ rm -f $D; MACHINE=riscv64 sh os/mkdisk.sh $D > $O/disk.log 2>&1 || { echo "FAIL 
 $T put $D tests/lib/autologin /etc/autologin     # login lets root in at once
 printf 'from the host\n' > $O/hostfile
 $T put $D $O/hostfile /etc/hostfile
-boot() { timeout 120 out/trivm -m rv64 --no-host-calls -B single -d $D $K; }
+boot() { timeout -k 5 120 out/trivm -m rv64 --no-host-calls -B single -d $D $K; }
 printf 'cat /etc/hostfile\necho written by trinix > /root/note\nls /bin\nshutdown 0\n' | boot > $O/disk.log 2>&1
 rc=$?
-expect $O/disk.log 'root fs: 32768 blocks, 4104 inodes, clean'
+expect $O/disk.log 'root fs: 49152 blocks, 16398 inodes, clean'
 expect $O/disk.log '^from the host'
 expect $O/disk.log '^shutdown$'
 expect $O/disk.log 'trinix: shutdown'
@@ -65,7 +65,7 @@ expect $O/disk.log 'trinix: shutdown'
 # fpswitch (two processes in a floating-point loop while the timer
 # switches between them and a third sends signals whose handler uses
 # floating point: each result bit-identical to the loop run alone).
-timeout 300 out/trivm -m rv64 --no-host-calls -B vmcheck -d $D $K < tests/rv64/os/session.txt > $O/session.raw 2>&1
+timeout -k 5 300 out/trivm -m rv64 --no-host-calls -B vmcheck -d $D $K < tests/rv64/os/session.txt > $O/session.raw 2>&1
 rc=$?
 # the console without ANSI codes and carriage returns
 sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' $O/session.raw > $O/session.log
@@ -74,7 +74,7 @@ for want in '^hello riscv64$' '^one two$' '^three$' '^2 3 14 /tmp/f.txt$' '^shut
     '^f.txt$' '^2$' '^i=3$' '^x=42$' '^big=1099511000000$' '^14$' '  PID  PPID  UID STATE' \
     ' -sh$' '^isa *: rv64imafd' '^script args: one two$' '^kernel.elf$' '^sh: nosuchcmd: command not found$' '^status=127$' \
     'vmcheck: free frames poisoned' 'trinix: shutdown' \
-    '^/dev/disk  *[0-9.]*MB  *[0-9.]*MB  *[0-9.]*MB  *[0-9]*% /$' '^0.50$' '^1.75$' '^2.00$' \
+    '^/dev/disk  *[0-9.]*MB  *[0-9.]*MB  *[0-9.]*MB  *[0-9]*% /$' '^top in bytes$' '^0.50$' '^1.75$' '^2.00$' \
     '^2.500 0.1 1.234500e+03$' '^1.25 3.5 10 2e1 $' '^fptest ok$' '^scantest ok$' \
     '^signals handled: yes$' '^fpswitch ok$' 'inet 127.0.0.1  netmask 255.0.0.0' '^no-ethernet$' \
     '^screen ok stuffed$' 'hello: loaded; ' '^hello  *4096 ' 'hello: goodbye'; do
@@ -83,15 +83,18 @@ done
 [ $rc -eq 0 ] || { echo "FAIL session: exit $rc"; fail=1; }
 [ $fail -eq 0 ] || { echo "--- console"; cat $L; }
 
+sh tests/lib/host-power.sh "$D" out/trivm -m rv64 --no-host-calls -c 4 out/riscv64/bios.elf || fail=1
+
 # 5. power loss: a killed emulator leaves the disk not clean; at the next
 # boot init runs /sbin/fsck -p before / is made writable (docs/OS.md
 # "Boot"), and the file written before the loss is there
 plain() { sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1" > "$2"; }
-run() { timeout 300 out/trivm -m rv64 --no-host-calls -d $1 $K; }
-drive() { timeout 300 python3 -I tests/lib/drive.py -- out/trivm -m rv64 --no-host-calls -d $1 $K; }
+# the boot after the loss runs fsck: minutes on a busy CI host
+run() { timeout -k 5 600 out/trivm -m rv64 --no-host-calls -d $1 $K; }
+drive() { timeout -k 5 600 python3 -I tests/lib/drive.py -t 500 -- out/trivm -m rv64 --no-host-calls -d $1 $K; }
 f0=$fail
-printf 'echo survived > /root/powerloss; echo written-now\n?^written-now\n!kill\n' | drive $D > $O/kill.raw 2>&1
-printf 'cat /root/powerloss\nshutdown 0\n' | run $D > $O/powerloss.raw 2>&1
+printf 'mkdir -p /tmp/power-src/child /tmp/power-dst && echo survived > /tmp/power-dst/note && mv /tmp/power-src/child /tmp/power-dst/child && rmdir /tmp/power-src && echo written-now\n?^written-now\n!kill\n' | drive $D > $O/kill.raw 2>&1
+printf 'cat /tmp/power-dst/child/../note\nshutdown 0\n' | run $D > $O/powerloss.raw 2>&1
 plain $O/powerloss.raw $O/powerloss.log
 for want in 'NOT CLEAN (needs fsck), mounted read-only' '^init: / was not cleanly unmounted; checking it' \
     '^marked clean$' '^survived$' 'trinix: shutdown'; do
@@ -114,6 +117,7 @@ for i in 1 2 3 4 5 6 7 8 9; do
     $T put $F $O/f$i /home/f$i
 done
 python3 -I tests/fsck/corrupt8.py $F unlinked free dup entry nlink inode pointer dotdot size lost unclean
+sh tests/fsck/dirs.sh "$F" riscv64 prepare || exit 1
 cp $F $O/host.img
 $T fsck $O/host.img -y > $O/host.rep
 rc=$?
@@ -128,12 +132,15 @@ else
     echo "FAIL the reports differ"; diff $O/host.rep $O/guest.rep; fail=1
 fi
 for want in 'NOT CLEAN (needs fsck)' '^init: the file system was repaired; rebooting' '\[trivm: reboot\]' \
-    'root fs: 32768 blocks, 4104 inodes, clean, mounted read-only' '^from the host$' 'trinix: shutdown'; do
+    'root fs: 49152 blocks, 16398 inodes, clean, mounted read-only' '^from the host$' 'trinix: shutdown'; do
     expect $O/repair.log "$want"
 done
 [ $rc -eq 0 ] || { echo "FAIL repair boot: exit $rc"; fail=1; }
 $T fsck $F > $O/repair.fsck && grep -q 'in use; clean$' $O/repair.fsck &&
     echo "ok   the repaired disk is clean on the host" || { echo "FAIL: the repaired disk"; cat $O/repair.fsck; fail=1; }
+sh tests/fsck/dirs.sh "$F" riscv64 verify &&
+    echo "ok   guest fsck -p restores .. and reconnects an orphan subtree" ||
+    { echo "FAIL guest directory repair"; fail=1; }
 [ $fail -eq $f0 ] || { echo "--- console"; cat $O/repair.log; }
 
 # 7. sqlite3 (ports/sqlite) runs tests/sqlite's scripts as the host's
@@ -149,7 +156,7 @@ if [ -x $HSQ ]; then
         $HSQ $O/sq-host.db < tests/sqlite/$s.sql > $O/sq-$s.want 2>&1
     done
     printf 'sqlite3 /tmp/t.db < /tmp/1-create.sql > /tmp/1-create.out 2>&1\nsqlite3 /tmp/t.db < /tmp/2-reopen.sql > /tmp/2-reopen.out 2>&1\nshutdown 0\n' |
-        timeout 300 out/trivm -m rv64 --no-host-calls -B single -d $Q $K > $O/sqlite.log 2>&1
+        timeout -k 5 300 out/trivm -m rv64 --no-host-calls -B single -d $Q $K > $O/sqlite.log 2>&1
     for s in 1-create 2-reopen; do
         $T cat $Q /tmp/$s.out > $O/sq-$s.got
         if cmp -s $O/sq-$s.got $O/sq-$s.want; then echo "ok   sqlite $s as the host's sqlite3"

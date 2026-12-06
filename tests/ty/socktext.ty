@@ -1,0 +1,23 @@
+"""Code point reads and write counts over a socket pair."""
+import socket
+
+a, b = socket.socketpair()
+w = a.makefile("w")
+print(w.write("é€\r\nα\rж"))
+w.close()
+a.close()
+r = b.makefile("r")
+print(repr(r.read(0)), repr(r.read(1)), repr(r.readline()), repr(r.read(2)), repr(r.read()))
+r.close()
+b.close()
+
+x, y = socket.socketpair()
+x.sendall(b"\xff")
+x.close()
+t = y.makefile("r")
+try:
+    t.read(1)
+except UnicodeDecodeError as e:
+    print(type(e).__name__, e)
+t.close()
+y.close()

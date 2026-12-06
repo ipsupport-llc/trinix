@@ -1,0 +1,10 @@
+# error: name 'x' is nonlocal and global
+x = 0
+def outer() -> int:
+    x = 1
+    def inner() -> int:
+        global x
+        nonlocal x
+        return x
+    return inner()
+print(outer())

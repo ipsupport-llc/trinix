@@ -2,6 +2,9 @@
  *
  *   major 1 console   2 null   3 zero   4 random (random.c)   5 disk (raw sectors)
  *         6 pty master   7 pty slave (pty.c)   8 /dev/tty, the controlling terminal
+ *         9 bpf, the packet capture device
+ *        10 mmcblk1p1, a board's SD boot partition (the FAT U-Boot loads
+ *           Image from), raw, by bytes, for root only (bootfat(8))
  * The raw disk device addresses the disk in
  * trytes (block b starts at b * 2187); it is how a kernel built inside
  * trinix installs itself into the boot area (kinstall).
@@ -22,9 +25,14 @@ struct tty *file_tty(struct file *f)
 long dev_open(struct file *f, long flags)
 {
     long r = 0;
+    if (jailed() && (f->ip->major == DEV_DISK || f->ip->major == DEV_CONSOLE || f->ip->major == DEV_SDBOOT))
+        return -EPERM;                  /* the host's */
+    if (f->ip->major == DEV_SDBOOT && (cur->uid != 0 || arch_boot_sectors() == 0))
+        return cur->uid != 0 ? -EACCES : -ENXIO;
     switch (f->ip->major) {
     case DEV_CONSOLE: f->tty = 0; break;
     case DEV_PTM: case DEV_PTS: r = pty_open(f, flags); break;
+    case DEV_BPF: r = bpf_open(f); break;
     case DEV_TTY:
         if (cur->ctty < 0) return -ENXIO;
         f->tty = cur->ctty;
@@ -43,6 +51,31 @@ void dev_close(struct file *f)
     if (!f->devopen) return;
     long m = f->ip->major;
     if (m == DEV_PTM || m == DEV_PTS || (m == DEV_TTY && f->tty > 0)) pty_close(f);
+    if (m == DEV_BPF) bpf_close(f);
+}
+
+
+/* /dev/mmcblk1p1: bytes of the boot partition, through one 512-byte sector
+ * at a time (a partial sector is read, changed and written back) */
+#define SDB_SECTOR 512
+static long sdboot_io(struct file *f, long va, long n, int write)
+{
+    char sec[SDB_SECTOR];
+    long done = 0, end = arch_boot_sectors() * SDB_SECTOR, err = 0;
+    while (done < n && f->off + done < end) {
+        long off = f->off + done, s = off / SDB_SECTOR, o = off % SDB_SECTOR, k = SDB_SECTOR - o;
+        if (k > n - done) k = n - done;
+        if (k > end - off) k = end - off;
+        if ((!write || k < SDB_SECTOR) && arch_boot_sector(DISK_READ, s, sec) != 0) { err = -EIO; break; }
+        if (write) {
+            if (copyin(cur, sec + o, va + done, k) < 0) { err = -EFAULT; break; }
+            if (arch_boot_sector(DISK_WRITE, s, sec) != 0) { err = -EIO; break; }
+        } else if (copyout(cur, va + done, sec + o, k) < 0) { err = -EFAULT; break; }
+        done += k;
+    }
+    f->off += done;                     /* also before an error: what moved stays counted */
+    if (done) return done;
+    return err ? err : write && n ? -ENOSPC : 0;
 }
 
 long dev_read(struct file *f, long va, long n)
@@ -55,6 +88,8 @@ long dev_read(struct file *f, long va, long n)
     case DEV_PTM: return pty_read(f, va, n);
     case DEV_NULL: return 0;
     case DEV_RANDOM: return random_read(va, n);
+    case DEV_BPF: return bpf_read(f, va, n);
+    case DEV_SDBOOT: return sdboot_io(f, va, n, 0);
     case DEV_ZERO:
         while (done < n) {
             long k = n - done < 243 ? n - done : 243;
@@ -89,6 +124,8 @@ long dev_write(struct file *f, long va, long n)
     case DEV_CONSOLE: case DEV_PTS: case DEV_TTY: return tty_write(&ttys[f->tty], f, va, n);
     case DEV_PTM: return pty_write(f, va, n);
     case DEV_NULL: case DEV_ZERO: case DEV_RANDOM: return n;
+    case DEV_BPF: return bpf_write(f, va, n);
+    case DEV_SDBOOT: return sdboot_io(f, va, n, 1);
     case DEV_DISK:
         if (cur->uid != 0) return -EACCES;
         while (done < n) {
@@ -120,21 +157,15 @@ static long ready(long fd, long events)
     if (!f) return POLLNVAL;
     struct tty *t = file_tty(f);
     if (f->type == FD_PIPE) {
-        struct pipe *p = f->pipe;
-        if (f->readable) {
-            if (p->nwrite > p->nread) r += POLLIN;
-            if (!p->writeopen) r += POLLHUP;
-        }
-        if (f->writable) {
-            if (!p->readopen) r += POLLERR;
-            else if (p->nwrite - p->nread < PIPESZ) r += POLLOUT;
-        }
+        r = pipe_poll(f);
     } else if (f->type == FD_SOCKET) {
         r = sock_poll(f, events);
     } else if (t) {
         r = tty_poll(t);
     } else if (f->ip->type == T_DEV && f->ip->major == DEV_PTM) {
         r = pty_poll(f);
+    } else if (f->ip->type == T_DEV && f->ip->major == DEV_BPF) {
+        r = bpf_poll(f);
     } else r = POLLIN + POLLOUT;
     /* report only what was asked for, plus the error conditions */
     long out = 0;

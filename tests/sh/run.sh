@@ -2,7 +2,7 @@
 # Compare a portable script with dash, then run it on both machines.
 cd "$(dirname "$0")/../.." || exit 1
 root=$PWD
-O=out/test-sh
+O=out/test-sh${SUITE_MACHINES:+-$(echo $SUITE_MACHINES | tr " " -)}
 mkdir -p "$O/ref"
 suite=$root/tests/sh/cases.sh
 # tests/sh/want.txt is dash's output, kept so that the suite runs
@@ -19,7 +19,7 @@ else
     cp tests/sh/want.txt "$O/want"
 fi
 r=0
-for machine in trivm riscv64; do
+for machine in ${SUITE_MACHINES:-trivm riscv64}; do   # run-all: sh and rv64sh
     case $machine in
     trivm) flags=; bios=out/bios.trx ;;
     riscv64) flags="-m rv64 --no-host-calls"; bios=out/riscv64/bios.elf ;;
