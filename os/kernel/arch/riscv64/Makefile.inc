@@ -6,6 +6,7 @@
 KERNEL        = $(OSO)/kernel.elf
 KERN_LDFLAGS  =
 KERN_BUILTIN  =
+KERN_ARCH_C   = board fdt entropy dwmmc sdroot power dma gmacclk
 KERN_MORE     =
 # the firmware (os/boot/riscv64, around os/boot/boot.c): an ELF at
 # FW_BASE (bios.c), 64 MiB into RAM, which boots the kernel from the
@@ -23,3 +24,29 @@ EMU_ARGS      = -m rv64 -d $(DISK) $(BOOT)
 HARTS_MAX     = 8
 EMU_NET       = yes
 
+
+# Linux Image entry plus the same kernel objects. tld's static links
+# contain absolute pointers, so the two RAM bases need separate links.
+RV_VIRT_DIR = $(OSO)/virt
+RV_VF2_DIR  = $(OSO)/visionfive2
+$(RV_VIRT_DIR)/Image: IMAGE_BASE = 0x80200000
+$(RV_VF2_DIR)/Image: IMAGE_BASE = 0x40200000
+.SECONDEXPANSION:
+$(RV_VIRT_DIR)/Image $(RV_VF2_DIR)/Image: $(OSO)/kernel/image.o $$(KERN_OBJ) $(OUT)/tld
+	@mkdir -p $(dir $@)
+	$(TLD) -r -b $(IMAGE_BASE) -e image_start -M $(dir $@)kernel.map -o $@.new $(filter %.o,$^)
+	python3 -c 'import pathlib, struct, sys; p = pathlib.Path(sys.argv[1]); f = p.open("r+b"); f.seek(16); f.write(struct.pack("<Q", p.stat().st_size)); f.close()' $@.new
+	mv $@.new $@
+
+$(OSO)/kernel/image.o: os/kernel/arch/riscv64/image.tas $(OUT)/tas
+	@mkdir -p $(dir $@)
+	$(TAS) -o $@ $<
+
+.PHONY: rv64virt-files visionfive2-files
+rv64virt-files: $(RV_VIRT_DIR)/root.img
+visionfive2-files: $(RV_VF2_DIR)/root.img
+
+$(RV_VIRT_DIR)/root.img $(RV_VF2_DIR)/root.img: %/root.img: %/Image buildkernel buildworld $(OUT)/tfs
+	MACHINE=riscv64 sh os/mkdisk.sh $@.work
+	$(OUT)/tfs put $@.work $(dir $@)kernel.map /boot/kernel.map
+	mv $@.work $@

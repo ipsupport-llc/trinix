@@ -18,6 +18,18 @@ static HANDLE hin, hout;
 static DWORD in_mode0, out_mode0;
 static int in_console, out_console, out_saved;
 static UINT in_cp0, out_cp0;
+static LONG power;
+static BOOL WINAPI on_ctrl(DWORD type);
+
+void host_rearm_power(void)
+{
+    InterlockedCompareExchange(&power, 1, 2);
+}
+
+int host_take_power(void)
+{
+    return InterlockedCompareExchange(&power, 2, 1) == 1;
+}
 
 static void restore_out(void)
 {
@@ -28,6 +40,7 @@ static void restore_out(void)
 
 void host_init(void)
 {
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
     WSADATA wd;
     WSAStartup(MAKEWORD(2, 2), &wd);
     _setmode(_fileno(stdin), _O_BINARY);
@@ -88,7 +101,11 @@ static void tty_restore(void)
 
 static BOOL WINAPI on_ctrl(DWORD type)
 {
-    (void)type;
+    if (type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT || type == CTRL_LOGOFF_EVENT) {
+        if (InterlockedCompareExchange(&power, 1, 0) == 0)
+            Sleep(INFINITE);         /* wait for guest exit, subject to the Windows timeout */
+        return FALSE;
+    }
     tty_restore();
     restore_out();
     return FALSE;                    /* and the default: the process ends */
@@ -107,7 +124,6 @@ void host_tty_raw(int vmin0, void (*before_restore)(void))
     SetConsoleCP(CP_UTF8);
     raw_on = 1;
     atexit(tty_restore);
-    SetConsoleCtrlHandler(on_ctrl, TRUE);
 }
 
 static int con_pair[2] = { -1, -1 };
@@ -179,8 +195,31 @@ static void *con_reader(void *arg)
     return NULL;
 }
 
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+static int out_cr;
+
+/* the console's own LF -> CR LF off (host.h): the guest's bare LF stays one */
+static void out_init(void)
+{
+    DWORD m;
+    if (out_cr || !out_saved || !GetConsoleMode(hout, &m)) return;
+    fflush(stdout);
+    if (SetConsoleMode(hout, m | DISABLE_NEWLINE_AUTO_RETURN)) out_cr = 1;
+}
+
+int host_out_cr(void) { return out_cr; }
+
+void host_out_cooked(void)
+{
+    fflush(stdout);
+    if (out_cr) SetConsoleMode(hout, out_mode0 | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
 void host_con_init(void)
 {
+    out_init();
     if (con_pair[0] >= 0 || !host_pair(con_pair)) return;
     u_long blocking = 0;             /* the thread's end may wait */
     ioctlsocket((SOCKET)con_pair[1], FIONBIO, &blocking);
@@ -399,4 +438,9 @@ int host_dns(uint32_t *ip)
 int host_rename(const char *from, const char *to)
 {
     return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+}
+
+int host_fsync(FILE *f)
+{
+    return fflush(f) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(f)));
 }

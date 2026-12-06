@@ -19,6 +19,7 @@ its output is copied to our stdout as it comes. Script lines:
                 counts too
     ^C          types Ctrl-C (any ^X: that control character)
     !kill       kills COMMAND at once (a power loss)
+    !term       sends SIGTERM to COMMAND
     !close      ends COMMAND's input
     \\TEXT       TEXT typed as is (for lines that start with ? ! ^ \\)
 
@@ -118,6 +119,8 @@ def main():
                 sys.exit(124)
         elif line == "!kill":
             p.kill()
+        elif line == "!term":
+            p.send_signal(signal.SIGTERM)
         elif line == "!close":
             p.stdin.close()
         elif len(line) == 2 and line[0] == "^" and "@" <= line[1].upper() <= "_":

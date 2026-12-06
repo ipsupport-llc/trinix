@@ -1,8 +1,11 @@
 # /etc/rc.net - the network, run by init before /etc/rc (docs/NET.md).
-# IPv4 and the NIC driver are built in on RV64 and modules on trivm.
+# IPv4 and the NIC drivers are modules.
 if [ -f /lib/modules/inet4.o ]; then
     insmod inet4 >/dev/null
-    insmod tnic >/dev/null 2>&1 || exit 0
+    if ! insmod tnic >/dev/null 2>&1; then
+        if [ -f /lib/modules/gmac.o ]; then insmod gmac >/dev/null 2>&1; fi
+        exit 0
+    fi
 fi
 # Without an emulated NIC only the loopback device is available.
 if ifconfig eth0 >/dev/null 2>&1; then

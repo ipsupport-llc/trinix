@@ -143,6 +143,9 @@ void cstr(Buf *o, char *s)
         long c = (unsigned char)*s;
         if (c == '"' || c == '\\') { bputc(o, '\\'); bputc(o, c); }
         else if (c >= 32 && c < 127 && c != '?') bputc(o, c);
+#ifndef __trivm__
+        else if (c >= 128) bputc(o, c);   /* trc translates UTF-8 to the target's text */
+#endif
         else if (c < 512) {
             /* octal: trc inside trinix would read a raw 128..247 as UTF-8 */
             bputc(o, '\\');
@@ -276,7 +279,10 @@ Type *binary(Node *n, char *op, Op *ops, Buf *o)
         if (a->k == TY_BYTES && intlike(b)) { callf(o, "ty_brep(%0, %1)", ops, 2); return a; }
         if (intlike(a) && b->k == TY_BYTES) { callf(o, "ty_brep(%1, %0)", ops, 2); return b; }
     }
-    if (!strcmp(op, "%") && a->k == TY_STR) err(n->line, "'%%' string formatting is not in Tryton v1 (use an f-string)%s", "");
+    if (!strcmp(op, "%") && a->k == TY_STR) {
+        callf(o, "ty_spercent(%0, %b1, %t1)", ops, 2);
+        return T_STR;
+    }
     {
         Buf *m = newbuf();
         bput(m, "unsupported operand types for ");
@@ -294,8 +300,11 @@ static void compare(Node *n, char *op, Op *x, Op *y, Buf *o)
     if (!strcmp(op, "in") || !strcmp(op, "not in")) {
         int neg = op[0] == 'n';
         if (b->k == TY_STR && a->k == TY_STR) {
-            bput(o, neg ? "(ty_sfind(" : "(ty_sfind(") ; bput(o, bstr(y->b)); bput(o, ", "); bput(o, bstr(x->b));
-            bput(o, neg ? ") < 0)" : ") >= 0)");
+            bput(o, neg ? "(!ty_scontains(" : "(ty_scontains(");
+            bput(o, bstr(y->b));
+            bput(o, ", ");
+            bput(o, bstr(x->b));
+            bput(o, "))");
             return;
         }
         if (b->k == TY_BYTES && (a->k == TY_BYTES || intlike(a))) {

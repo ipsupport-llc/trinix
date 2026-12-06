@@ -111,6 +111,10 @@ for pos in range(len(ids) + 16):
 | `logit(m, i) -> int` | logit i of the last head(), in units of 3^-9 |
 | `set_logit(m, i, v)` | changes logit i before `sample()` (repetition penalties are written in Tryton with it) |
 | `sample(m, temp, r) -> int` | a token drawn from the last logits at temperature temp/1000 with the random number r >= 0 (temp <= 0: the largest) |
+| `cdf(m, tok) -> list[int]` | `[cum, freq, total]` of tok under the last head(): the integer softmax below, for arithmetic coding |
+| `findcdf(m, cum) -> list[int]` | `[tok, cum, freq, total]`: the token whose interval holds cum (0 to `totalfreq(m) - 1`) |
+| `totalfreq(m) -> int` | the total of the frequencies cdf() gives under the last head() |
+| `modelid(m) -> int` | a fingerprint of the loaded model (below), 0 to 3^20 - 1 |
 | `slots(m, n, ctx)` | the KV cache becomes n slots (sequences of their own) of ctx positions each, all empty, slot 0 in use; `m.ctx` becomes ctx (1 to the file's context) |
 | `use_slot(m, i)` | `attn` reads and writes slot i's keys and values, and `piece` continues slot i's partial UTF-8 character |
 | `m.ctx`, `m.dim`, `m.vocab`, `m.eos` | context length (of a slot), width, vocabulary rows, the end-of-text token |
@@ -125,9 +129,46 @@ for pos in range(len(ids) + 16):
   is one slot of the whole context. The slots that fit go into the
   cache `load()` made; the others take memory of their own (16K words
   a position for TriLM 99M).
+- **The CDF (for tlz).** `cdf`, `findcdf` and `totalfreq` give the
+  cumulative distribution of the last head()'s logits as integers, so
+  an arithmetic coder in Tryton (pkg/src/tlz/tlz.ty) spends about
+  -log2 p bits per token and its decoder, running the same model,
+  finds the token back with findcdf. The frequencies are an integer
+  softmax, with the exp tables of `sample` at temperature 1:
+  `e[i] = exp(-round((lmax - l[i]) / 3^3))` in units of 3^-12 (the
+  logits are in units of 3^-9, the table's argument in 3^-6), S the
+  sum of the e[i], and `freq[i] = 1 + e[i] * 3^14 // S`. Every token
+  keeps freq >= 1, so any token stays codable, and the total lies
+  between vocab and vocab + 3^14 (at most 4833273 for TriLM 99M) --
+  the floor of 1 per token is about 1% of the total's mass. The
+  functions are in C (os/lib/tlm.c: tlm_cdf, tlm_findcdf,
+  tlm_totalfreq) because 50304 logit() calls per token in Tryton
+  would dwarf the coder; nn/trilm/tlm.py computes the same integers
+  with numpy. A `set_logit` after head() is seen, as with sample().
+  `modelid` fingerprints what load() read from the file -- the
+  header, the exp tables, the final norm, the head's
+  row scales, the layers' scales, the tokenizer's sizes -- mixed
+  `h = (h * 257 + v mod 3^20 + 1) mod 3^20` value after value. The
+  embeddings (read a row at a time) and the matrices' trits are not
+  in it: it names a conversion of a model, which is what a packed
+  file must match (tlz stores it and refuses another model). It is
+  not a cryptographic hash.
 - The TNN1 functions (`forward`, `dense`, `shape`) on a language model,
   and these on a TNN1 model, raise TypeError.
 - The CPython side is nn/trilm/tlm.py (numpy), which tnn.py loads when
   `load()` meets a TLM1 file; it computes the same integers.
   tests/ty/pyrun.py finds the model in out/trilm/. The trilm suite
   (tests/trilm/run.sh) runs trilm.ty both ways.
+- **On a byte machine (riscv64)** the same TLM1 file loads and gives
+  the same tokens and logits: the file there holds each 27-trit word
+  as 8 bytes of BCT (the form convert.py writes on the host; a trivm
+  file holds the word's 3 trytes -- <tnn.h>'s TLM_WBYTES and
+  tlm_rdw), the tokenizer decodes the string's UTF-8 to the code
+  points it works on and encodes pieces back, and the arithmetic is
+  <tern.h>'s exact emulation. The dense sums there run over weights
+  the loader unpacks from the BCT bytes to one signed char each, a
+  plain multiply-add giving the same sum as the TDOT planes; that is
+  still far slower than TDOT (nn/README.md reports the speeds). The
+  suites rv64trilm and rv64tlz check the tokens, logits and CDFs
+  against CPython's there, `cdf`/`findcdf`/`totalfreq`/`modelid`
+  included, so tlz packs and unpacks across the machines.

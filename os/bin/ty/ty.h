@@ -74,7 +74,8 @@ enum { TY_INT, TY_BOOL, TY_STR, TY_LIST, TY_NONE, TY_MODEL, TY_BYTES, TY_TUPLE, 
        TY_STAT,                       /* os.stat_result */
        TY_PROC,                       /* subprocess.CompletedProcess */
        TY_HASH,                       /* hashlib's hash objects */
-       TY_QCON, TY_QCUR };            /* sqlite3.Connection, sqlite3.Cursor */
+       TY_QCON, TY_QCUR,             /* sqlite3.Connection, sqlite3.Cursor */
+       TY_ZOBJ };                    /* what zlib.decompressobj() gives */
 struct Type {
     int k;
     Type *e;            /* list, set: the element type; dict: the value type; view: the dict */
@@ -222,12 +223,18 @@ extern Type t_hash;
 #define T_HASH (&t_hash)
 extern int uses_crypto;                 /* hashlib imported: link libtls.a */
 extern Type *call_want;                 /* the type a call's result should have (json.loads) */
-extern char *hashlib_names[], *json_names[], *tryton_names[];
+extern char *hashlib_names[], *json_names[], *tryton_names[], *zlib_names[];
 Type *hash_call(char *f, Node *n, Buf *o);
 Type *hash_method(Node *n, Op *ops, Buf *o);
 Type *hash_attr(Node *n, Op *ops, Buf *o);
 Type *tryton_call(char *f, Node *n, Buf *o);
 Type *json_call(char *f, Node *n, Buf *o);
+extern Type t_zobj;
+#define T_ZOBJ (&t_zobj)
+extern int uses_zlib;                   /* zlib imported: link libz.a */
+Type *z_call(char *f, Node *n, Buf *o);
+Type *z_method(Node *n, Op *ops, Buf *o);
+Type *z_attr(Node *n, Op *ops, Buf *o);
 
 /* ---- sqlite3 (sql.c) ---- */
 extern Type t_qcon, t_qcur;
@@ -290,3 +297,6 @@ void assign_stmt(Node *n, Buf *o);
 void aug_stmt(Node *n, Buf *o);
 void aug_value(Node *n, char *op, char *g, Type *e, Op *v, Buf *o);
 void for_stmt(Node *n, Buf *o);
+
+Type *term_call(char *f, Node *n, Buf *o);
+Type *time_call(char *f, Node *n, Buf *o);

@@ -1,5 +1,5 @@
-/* machine.h - what the generic kernel knows about trivm's RV64 machine
- * (`trivm -m rv64`, docs/ISA-RV64.md; docs/ARCH-PORT.md). Only kernel.h
+/* machine.h - the RV64 kernel interface (docs/ARCH-PORT.md and
+ * docs/BOARDS.md). Only kernel.h
  * includes it, chosen by the compiler's machine macro (__riscv).
  *
  * The boot path (entry.tas): the firmware (os/boot/riscv64) starts the
@@ -7,7 +7,8 @@
  * calls, as OpenSBI does on a board; the kernel starts the other harts
  * through it (mtrap.c). Booted by the emulator itself (no firmware) it
  * starts in M mode, delegates the traps and the supervisor interrupts,
- * turns on Sstc and drops into S mode, with one hart. Sv39 paging. */
+ * turns on Sstc and drops into S mode, with one hart. The standard SBI
+ * Image enters S mode at image.tas and reads the FDT. Both use Sv39. */
 #ifndef MACHINE_H
 #define MACHINE_H
 
@@ -19,6 +20,7 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define MACHINE_NAME "riscv64"
 #define CPU_MODEL   "RV64IMAFD (trivm's RV64 core)"
 #define FIRMWARE    "trivm-rv64"
+#define arch_firmware()         (rv_board ? "SBI" : FIRMWARE)
 #define UNITS       "bytes"
 #define UNIT_ABBR   "B"
 #define OS_KIND     "a Unix-like OS on RISC-V"   /* the boot logo */
@@ -27,11 +29,11 @@ typedef short refcnt_t;             /* a frame's reference count */
 /* ---- addresses ----
  * RAM starts at RAM_BASE. The kernel's "physical" addresses (frame
  * numbers times PAGE, page table handles, va2pa) count from there, so
- * frame 0 is the first page of RAM, as on trivm. The kernel sees all of
- * RAM at its real address (one 1 GiB page, pmap.c), so P2V adds the
- * base; only page table entries and the disk's buffer register need the
- * real address, which is the kernel's pointer. */
-#define RAM_BASE    0x80000000L
+ * frame 0 is the first page of RAM, as on trivm. RAM is identity-mapped
+ * in Sv39 (pmap.c), so P2V adds the physical base to a frame offset. */
+extern long rv_ram_base;
+extern int rv_board;
+#define RAM_BASE    rv_ram_base
 #define P2V(pa)     ((char *)((pa) + RAM_BASE))
 #define V2P(va)     ((long)(va) - RAM_BASE)
 
@@ -46,6 +48,7 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define R_CON_IN    3
 #define R_CON_ROWS  4
 #define R_CON_COLS  5
+#define R_CON_MODE  7
 #define R_BLK_CMD   10
 #define R_BLK_SECT  11
 #define R_BLK_BUF   12
@@ -63,23 +66,32 @@ typedef short refcnt_t;             /* a frame's reference count */
 #define R_ENTROPY   68
 #define R_POWER     90
 
-#define arch_cons_putc(c)       (MMIO(R_CON_OUT) = (c))
-#define arch_cons_getc()        MMIO(R_CON_IN)          /* 0 none, -1 end of input */
-#define arch_cons_rows()        MMIO(R_CON_ROWS)
-#define arch_cons_cols()        MMIO(R_CON_COLS)
-#define arch_clock_ms()         MMIO(R_CLOCK)
-#define arch_epoch()            MMIO(R_RTC)
+void arch_cons_putc(int c);
+long arch_cons_getc(void);                     /* 0 none, -1 end of input */
+void arch_cons_onlcr(int on);
+#define arch_cons_rows()        (rv_board ? 0L : MMIO(R_CON_ROWS))
+#define arch_cons_cols()        (rv_board ? 0L : MMIO(R_CON_COLS))
+long arch_clock_ms(void);
+#define arch_epoch()            (rv_board ? 0L : MMIO(R_RTC))
 #define DISK_READ               1
 #define DISK_WRITE              (-1)
-/* a block is one 4096-byte sector; buf is a kernel pointer, which is
- * the buffer's real address */
-#define arch_disk_io(op, blk, buf) \
-    (MMIO(R_BLK_SECT) = (blk), MMIO(R_BLK_BUF) = (long)(buf), MMIO(R_BLK_CMD) = (op), MMIO(R_BLK_STAT))
-#define arch_disk_blocks()      MMIO(R_BLK_SIZE)
-#define arch_entropy()          MMIO(R_ENTROPY)
-#define arch_instret()          MMIO(R_INSTRET)
+long arch_disk_io(long op, long blk, void *buf);
+long arch_disk_blocks(void);
+long arch_disk_flush(void);
+#define arch_entropy()          (rv_board ? 0L : MMIO(R_ENTROPY))
+const char *rv_random_seed(unsigned int *key);
+int rv_random_mix(unsigned int *key);
+#define arch_random_seed(key)   rv_random_seed(key)
+#define arch_random_mix(key)    rv_random_mix(key)
+long arch_instret(void);
+int rv_instret_available(void);
+void rv_cpuinfo_hart(int h);
+#define arch_cpuinfo_per_hart() rv_board
+#define arch_cpuinfo_hart(h)    rv_cpuinfo_hart(h)
+#define arch_instret_available() (!rv_board || rv_instret_available())
+#define arch_uinstret_available() (!rv_board)
 #define arch_uinstret()         0L                      /* not counted apart */
-#define arch_idle_ms()          MMIO(R_IDLEMS)
+#define arch_idle_ms()          (rv_board ? 0L : MMIO(R_IDLEMS))
 #define arch_mon_hint(nproc, nfree) ((void)(nproc), (void)(nfree))
 #define arch_hostinfo_rewind()  (MMIO(R_HOSTINFO) = 0)
 #define arch_hostinfo_getc()    MMIO(R_HOSTINFO)
@@ -90,8 +102,10 @@ typedef short refcnt_t;             /* a frame's reference count */
  * entry.tas keeps the address it got in a1 */
 extern long rv_bootinfo;
 #define arch_bootinfo()         ((struct bootinfo *)rv_bootinfo)
+#define arch_mem_reserve()      rv_mem_reserve()
+void rv_mem_reserve(void);
 
-/* the timer (Sstc's stimecmp) and the device IRQ: mtrap.c */
+/* the timer (Sstc or SBI TIME) and device IRQs: mtrap.c */
 void arch_timer_start(long ms);
 long arch_irq_pending(void);
 void arch_irq_ack(long n);
@@ -106,6 +120,8 @@ void arch_pt_load(long pt);                             /* satp; flushes the TLB
 #define arch_pt_switch(pt)      arch_pt_load(pt)
 long arch_pt_current(void);
 #define arch_tlb_flush()        rv_sfence()
+#define arch_tlb_remote(mask)   rv_tlb_remote(mask)
+int rv_tlb_remote(long mask);
 /* an idle hart runs on the kernel's own table: the kernel works through
  * paging here, and the last process's table may be freed meanwhile */
 #define arch_pt_idle()          rv_vm_ap()
@@ -130,7 +146,10 @@ void rv_vm_ap(void);
 #define arch_start_hart(h, top) rv_start_hart(h, top)
 #define arch_cas(p, old, nw)    cas(p, old, nw)         /* LR/SC */
 #define arch_wfi()              wfi()
-#define arch_halt(code)         (MMIO(R_POWER) = (code))
+void arch_halt(long code);
+void arch_heartbeat_tick(long now, long load);
+void arch_heartbeat_set(void);
+void rv_park_check(long hart);
 #define arch_set_frame(tf)      rv_set_frame(tf)        /* the frame trap_entry saves into, and the hart */
 void rv_ipi(long h);
 void rv_start_hart(long h, long top);
@@ -149,6 +168,7 @@ void rv_set_frame(long tf);
 #define IRQ_CON     2
 #define IRQ_IPI     3
 #define IRQ_NET     4
+#define IRQ_POWER   5
 #define IRQ_MAX     8
 
 /* ---- memory ---- */
@@ -194,7 +214,7 @@ void rv_set_frame(long tf);
 /* ---- the binary TFS (docs/OS.md "Disk layout"): 4096-byte blocks of
  * 8-byte words, its own magic ---- */
 #define BWORDS      512
-#define FS_MAGIC    0x38534654L         /* "TFS8" in its first bytes on disk */
+#define FS_MAGIC    0x39534654L         /* "TFS9" in its first bytes on disk (TFS8: names of 23) */
 
 /* entry.tas */
 long cas(long *p, long old, long nw);

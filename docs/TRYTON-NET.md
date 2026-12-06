@@ -148,7 +148,8 @@ b'220 ready\r\n'
   length and buffers until `flush()`, `close()` or 8 KB, as CPython's
   buffered writers do. `close()`; `with s.makefile("rb") as f:`.
 - Text files read with universal newlines: `"\r\n"` and `"\r"` come in
-  as `"\n"`, as CPython's TextIOWrapper does.
+  as `"\n"`, as CPython's TextIOWrapper does. Text reads and write
+  counts measure code points. Invalid UTF-8 raises UnicodeDecodeError.
 - Reading a file opened for writing raises UnsupportedOperation
   (`read`; `not readable` for text), a closed file ValueError (`read of
   closed file`; `I/O operation on closed file.` for text).

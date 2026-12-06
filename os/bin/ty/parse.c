@@ -101,10 +101,17 @@ static Node *fstr_parts(char *s, int raw, int ln, Node **tail)
             f->a = parse_expr_src(e, ln);
             if (s[j] == '!') {
                 if (s[j + 1] == 'r') f->n = 1;
-                else if (s[j + 1] != 's') err(ln, "f-string conversion !%s is not in Tryton v1", "a");
+                else if (s[j + 1] == 's') f->n = 2;
+                else err(ln, "f-string conversions are !s and !r%s", "");
                 j += 2;
             }
-            if (s[j] == ':') err(ln, "f-string format specs are not in Tryton v1%s", "");
+            if (s[j] == ':') {
+                long start = ++j;
+                while (j < n && s[j] != '}' && s[j] != '{') j++;
+                if (j == n || s[j] != '}') err(ln, "f-string needs a literal format specification%s", "");
+                f->s = xalloc(j - start + 1);
+                unescape(s + start, j - start, f->s, raw, ln);
+            }
             if (s[j] != '}') err(ln, "f-string: expecting '}'%s", "");
             if (*tail) (*tail)->next = f; else head = f;
             *tail = f;

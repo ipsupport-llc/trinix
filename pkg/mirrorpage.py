@@ -109,6 +109,14 @@ def write(out, pubkey):
             base = e(f"releases/{r}/{m}/")
             body.append(f'<h3>{e(m)}<span class="meta">serial {e(head.get("serial", "?"))} · '
                         f'<a href="{base}index">index</a> · <a href="{base}index.sig">signature</a></span></h3>')
+            bpath = os.path.join(rels, r, m, "base")
+            if os.path.exists(bpath):       # the base set sysupdate installs (mkbase.py)
+                b, _ = parse(open(bpath, encoding="utf-8").read())
+                h, n = (b.get("file", "") + " 0").split()[:2]
+                body.append(f'<p>The base: trinix {e(b.get("version", "?"))} ({e(b.get("codename", "?"))}), '
+                            f'<a href="files/{e(h)}.tbase" title="{e(h)}">{size(n)}</a> · serial '
+                            f'{e(b.get("serial", "?"))} · <a href="{base}base">index</a> · '
+                            f'<a href="{base}base.sig">signature</a> · <code>sysupdate</code></p>')
             rows = []
             for p in pkgs:
                 h, n = (p.get("file", "") + " 0").split()[:2]
@@ -149,7 +157,8 @@ Every index is signed; every file is named by its hash.</p>
 </header>
 <pre class="cmd">pkg update
 pkg search
-pkg install fortune</pre>
+pkg install fortune
+sysupdate</pre>
 {"".join(body)}
 <footer>
 <p>pkg checks each index against the keys in <code>/usr/share/pkg/keys</code> (Ed25519), each file

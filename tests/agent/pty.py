@@ -1,0 +1,181 @@
+"""agent's terminal interface against server.py, on either machine."""
+import os
+import json
+import importlib.util
+import select
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.abspath('tests/lib'))
+from tuipty import Guest, put
+
+m = sys.argv[1] if len(sys.argv) > 1 else 'trivm'
+offline = '--guest' in sys.argv
+# under the suite's own name: run-all removes out/test-agent-*.img when
+# the trivm suite ends, while rv64agent may still be running
+out = f'out/test-{"agent" if m == "trivm" else "rv64agent"}-pty-{m}' + ('-guest' if offline else '') + '-' + str(os.getpid())
+os.makedirs(out, exist_ok=True)
+for name in ('port', 'cancel-started'):
+    path = os.path.join(out, name)
+    if os.path.exists(path): os.unlink(path)
+image = out + '.img'
+srv = None if offline else subprocess.Popen([sys.executable, '-I', 'tests/agent/server.py', out])
+g = None
+
+
+def file_ready(name):
+    end = time.monotonic() + 30
+    path = os.path.join(out, name)
+    while time.monotonic() < end:
+        if os.path.exists(path) and os.path.getsize(path): return
+        if srv.poll() is not None: raise AssertionError('endpoint exited')
+        if g: g.pump(.02)                   # keep reading the console meanwhile
+        else: select.select([], [], [], .02)
+    raise AssertionError('endpoint did not write ' + name)
+
+
+try:
+    if not offline:
+        file_ready('port')
+    port = '8080' if offline else open(os.path.join(out, 'port')).read()
+    env = dict(os.environ, MACHINE=m, TRINIX_NO_TRILM='1')
+    subprocess.run(['sh', 'os/mkdisk.sh', image], env=env, check=True, stdout=subprocess.DEVNULL)
+    put(image, 'tests/lib/autologin', '/etc/autologin')
+    build = 'out/os' if m == 'trivm' else 'out/riscv64'
+    x = 'trx' if m == 'trivm' else 'elf'
+    put(image, build + '/pkg/agent/agent.' + x, '/tmp/agent')
+    if offline:
+        put(image, 'tests/agent/fixture.c', '/tmp/fixture.c')
+        spec = importlib.util.spec_from_file_location('endpoint', 'tests/agent/server.py')
+        endpoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(endpoint)
+        for n in range(5):
+            msg = ({'role': 'assistant', 'content': None,
+                    'tool_calls': [endpoint.call(n, *endpoint.STEPS[n])]}
+                   if n < 4 else {'role': 'assistant', 'content': 'Готово: hello.c prints a greeting.'})
+            path = out + '/reply' + str(n)
+            # tfs put decodes host text to trytes on trivm, so keep HTTP
+            # payload ASCII with JSON escapes; the socket carries bytes.
+            payload = json.dumps({'choices': [{'message': msg}],
+                                  'usage': {'prompt_tokens': 2000, 'completion_tokens': 20}}).encode()
+            response = b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(payload) + payload
+            open(path, 'wb').write(response)
+            put(image, path, '/tmp/reply' + str(n))
+    g = Guest(m, image, out + '/console.log', network=not offline)
+    g.step('', "Type 'help'")
+    if offline:
+        g.step('cc -o /tmp/fixture /tmp/fixture.c && /tmp/fixture &\r', 'fixture ready')
+    host = '127.0.0.1' if offline else '10.0.2.2'
+    g.step('export HOME=/tmp/agent-home; mkdir -p $HOME/.config/agent; echo "key stored-secret" > $HOME/.config/agent/config; chmod 600 $HOME/.config/agent/config; echo config-ready\r', '\nconfig-ready')
+    g.step(f'mkdir /work; cd /work; before=$(stty -g); /tmp/agent --log /tmp/agent-tui.jsonl -m tui -u http://{host}:{port}/v1; test "$(stty -g)" = "$before"; echo restored=$?\r', 'ready')
+    g.step('cancel\r', 'fixture cancel waiting' if offline else 'requesting')
+    if not offline:
+        file_ready('cancel-started')
+    g.step('\x03', 'Request cancelled')
+    g.step('make hello\r', r'Run it\? \[y/n/a\]')
+    g.step('y', r'edit src/hello.c')
+    g.step('a', 'prints a greeting')
+    g.step('\x1b[5~', 'You: cancel')
+    g.step('\x1b[6~', 'prints a greeting')
+    g.step('\x1b[A', 'make hello')
+    g.step('\x15', '> ')
+    g.resize(28, 95)
+    g.step('', 'ready')
+    g.step('/theme light\r', 'theme: light')
+    if not offline:
+        g.step('/model\r', r'3\. tui \*')
+        g.step('/model 2\r', 'model: test')
+        g.step('/model 99\r', 'model number is out of range')
+        g.step(f'/url http://{host}:{port}/missing\r', 'endpoint:')
+        g.step('/model\r', 'HTTP 404: no such path /missing/models')
+        g.step(f'/url http://{host}:{port}/v1\r', 'endpoint:')
+        g.step('/model\r', r'2\. test \*')
+    g.step('/model other\r', 'model: other')
+    g.step('/model tui\r', 'model: tui')
+    g.step('/api\r', 'api: chat')
+    g.step('/api bad\r', 'api must be chat or responses')
+    g.step('/api responses\r', 'api: responses')
+    g.step('/api chat\r', 'api: chat')
+    g.step('/effort\r', 'effort: unset')
+    g.step('/effort bad\r', 'effort must be')
+    g.step('/effort low\r', 'effort: low')
+    g.step('/effort none\r', 'effort: none')
+    g.step('/context 8192\r', 'context: 8192 tokens')
+    g.step('/save\r', 'Configuration saved')
+    g.step('/demo\r', r'A question, as before a tool runs')
+    g.step('n', 'the answer was n')
+    g.step('/nope\r', 'no such command')
+    g.step('/sessions\r', r'1\. .* /work .* make hello')
+    g.step('/new\r', 'Enter sends')
+    g.step('/resume 99\r', 'session number is out of range')
+    g.step('/resume 1\r', 'Resumed session')
+    assert b'You: make hello' in g.buf
+    if not offline:
+        g.step('/new\r', 'Enter sends')
+        g.step('/api responses\r', 'api: responses')
+        g.step('/effort high\r', 'effort: high')
+        os.unlink(os.path.join(out, 'cancel-started'))
+        g.step('cancel\r', 'requesting')
+        file_ready('cancel-started')
+        g.step('\x03', 'Request cancelled')
+        g.step('make hello\r', 'prints a greeting')
+        g.step('/sessions\r', r'1\. .* /work .* make hello')
+        g.step('/clear\r', 'Enter sends')
+        g.step('/resume 1\r', 'Resumed session')
+    assert b'[context: ' not in g.buf      # the status line has it
+    assert b'\x1b[0;7m' in g.buf          # an inverse status line
+    g.step('\x04', 'restored=0\n')
+    g.step('grep -v "^key " ~/.config/agent/config; grep -q "^key stored-secret$" ~/.config/agent/config; echo key-kept=$?; ls -l ~/.config/agent/config | grep "^-rw-------"; echo config-mode=$?\r', '\nconfig-mode=0')
+    assert b'key-kept=0' in g.buf
+    assert b'theme light' in g.buf and b'context 8192' in g.buf and b'effort none' in g.buf
+    g.step('cat src/hello.c; ./hello; echo result=$?\r', '\nresult=0')
+    assert 'hello, trinix: привет'.encode() in g.buf
+    assert b'\x1b[?1049l' in g.buf
+    # The same replies also check the unchanged task/-y and redirected modes.
+    for directory, options in (('plain', '-y make hello'), ('piped', '< /tmp/in')):
+        if offline:
+            g.step('/tmp/fixture plain &\r', 'fixture ready')
+        if directory == 'piped':
+            g.step("printf 'make hello\\ny\\na\\n\\n' > /tmp/in; echo input-ready\r", '\ninput-ready')
+        mark = len(g.buf)
+        g.step(f'mkdir /{directory}; cd /{directory}; /tmp/agent -m tui -u http://{host}:{port}/v1 {options}; echo {directory}-work=$?\r', f'{directory}-work=0\n')
+        assert b'\x1b[?1049h' not in g.buf[mark:]
+    if offline:
+        g.step('/tmp/fixture plain & fixture_pid=$!\r', 'fixture ready')
+    g.step(f'mkdir /quit; cd /quit; /tmp/agent -m tui -u http://{host}:{port}/v1; test "$(stty -g)" = "$before"; echo prompt-quit=$?\r', 'ready')
+    g.step('/theme\r', 'theme: dark')
+    g.step('ask\r', r'Run it\? \[y/n/a\]')
+    g.step('\x04', 'prompt-quit=0\n')
+    if offline:
+        g.step('kill $fixture_pid; wait $fixture_pid; echo fixture-stopped\r', '\nfixture-stopped')
+    if not offline:
+        g.step(f'/tmp/agent --log /tmp/agent-tui.jsonl -y -m tui -u http://{host}:{port}/v1 plain-cancel; echo cancelled=$?\r', 'plain-cancel')
+        file_ready('plain-cancel-started')
+        g.step('\x03', '\ncancelled=5')
+        g.step('/tmp/agent -y; echo input-cancelled=$?\r', '> ')
+        g.step('\x03', '\ninput-cancelled=5')
+    g.step('/tmp/agent -y -u ftp://bad hi; echo plain=$?\r', '\nplain=2')
+    g.step('shutdown 0\r', 'trinix: shutdown')
+    g.close()
+    g = None
+    with open(out + '/agent.jsonl', 'w') as f:
+        got = subprocess.run(['out/tfs', 'cat', image, '/tmp/agent-tui.jsonl'], stdout=f)
+    if got.returncode:
+        # written by two agent runs and the system shut down cleanly, yet
+        # not on the disk: say what the disk holds (seen on CI's riscv64)
+        for args in (['ls', image, '/tmp'], ['fsck', image]):
+            r = subprocess.run(['out/tfs', *args], capture_output=True, text=True)
+            print(f'tfs {args[0]}:', r.stdout[-2000:], r.stderr[-500:])
+        raise AssertionError('/tmp/agent-tui.jsonl is not on the disk after a clean shutdown')
+    subprocess.run([sys.executable, '-I', 'tests/agent/logcheck.py', out + '/agent.jsonl', '0', '5'], check=True)
+    print(f'ok   agent-pty {m}' + (' guest fixture' if offline else '') + f' (request cancellation, tool confirmation/all, folded results, history, scrolling, resize, /commands, cooked restore; task/-y/pipes plain)')
+finally:
+    if g: g.close()
+    if srv:
+        srv.terminate()
+        try: srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+    if os.path.exists(image): os.unlink(image)

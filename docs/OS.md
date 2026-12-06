@@ -53,23 +53,34 @@ local settings), /home, /var (the networks' weights in /var/db/nn),
 /usr/share/nn) are the base's and live in the tree.
 `sysctl kernel.basetree` says which tree runs.
 
-- **An update** (`os/install.sh --update IMG` from the host today; a
-  `sysupdate` later) clears the idle tree, writes the
-  whole base into it, and puts the kernel into the other slot bound to
-  that tree, on trial: one write of the boot block switches both. If
-  the new kernel never reaches a good start, the firmware's fallback
-  (below) brings the old kernel back and with it the old tree.
+- **An update** (`sysupdate` inside trinix, from the signed base set
+  of its release line on the mirrors, docs/PKG.md "The base set"; or
+  `os/install.sh --update IMG` from the host) clears the idle tree,
+  writes the whole base into it, and puts the kernel into the other
+  slot bound to that tree, on trial (`kinstall -t TREE`): one write of
+  the boot block switches both. If the new kernel never reaches a good
+  start, the firmware's fallback (below) brings the old kernel back
+  and with it the old tree. sysupdate refuses while the boot block's
+  active slot is not the one running (an install waiting for its
+  reboot, or a slot the boot menu picked): `kinstall -l` reads the boot
+  block as it is now.
 - **A kernel alone** (`kinstall`, `make installkernel`, `tfs kernel`)
   keeps the running tree: the new slot is bound to it.
+- **Its version**: /usr/lib/os-release in each tree says which release
+  of the line it holds (`TRINIX_VERSION`, docs/PKG.md "Releases"), so
+  `sysupdate status` can name the running base and the idle one.
 - **The host's tfs** resolves paths as the kernel does (links followed,
   /usr the active slot's tree; `$TFS_TREE=A|B` picks one), so
   install.sh, the ports' install.trinix and the suites name /bin, /usr
   and the rest as usual. `tfs cleartree IMG A|B` empties a tree;
-  `tfs boot` shows each slot's tree.
+  `tfs boot` shows each slot's tree; `tfs export IMG /usr DIR` copies a
+  tree out (in the byte view, with a line per entry: type, mode, owner,
+  size), which is how pkg/mkbase.py makes the base set.
 - **/usr/obj** (builds inside trinix) is in the tree: a cache, gone
   from the idle tree when an update writes it.
 - The suite baseab checks an update that switches both and a failed one
-  that falls back to both. A disk from before the trees (a real /bin)
+  that falls back to both; the suites sysupdate and rv64sysupdate the
+  same from inside trinix, from a mirror. A disk from before the trees (a real /bin)
   is set aside by trinix.sh and made anew.
 
 ### Kernel slots A and B
@@ -90,6 +101,10 @@ keeps a tries counter.
   *trial*, tries 0. MAP goes to `/boot/kernel.<slot>.map`, which
   insmod links modules against (the running kernel's own symbols).
   `tfs kernel` writes nothing when the active slot holds that kernel.
+  The slot is bound to the running tree, or with `kinstall -t A|B` (and
+  `$TFS_TREE` for tfs) to the tree named: an update's. `kinstall -l`
+  prints the boot block as it is on the disk now: the running and the
+  active slot, the tries, and each slot's state, tree and build id.
 - **Checksum.** Fletcher's sum over the kernel's words, each reduced
   modulo the prime 1594301 (< 3^13), so it is the same on trivm and on
   a 64-bit host. The BIOS loads the slot and sums it; a mismatch marks
@@ -145,6 +160,13 @@ NHARTS, BOOTARGS). It shows it in the boot log, `/proc/bootinfo`,
 `kernel.bootslot` (A, B, or - for an old disk) and `kernel.bootok` (1
 once init confirmed the start).
 
+A RISC-V Image under standard SBI builds the same information from
+the device tree. The `/chosen/bootargs` property supplies boot
+arguments. The initrd is the default live root disk. On VisionFive 2,
+`root=mmcblk1p2`, for example, chooses the second primary MBR partition
+on the SD card and uses it as the whole kernel disk. `kernel.bootslot`
+shows `-` on this path. See [RISC-V boards](BOARDS.md).
+
 ### Runlevels and shutdown
 
 | level | meaning |
@@ -163,10 +185,24 @@ one. Leaving a level ends its session.
 `halt`, `poweroff`, `reboot` and `shutdown [-r] [code]` ask init. Init
 stops the services (`service -A stop`), runs `/etc/rc.shutdown`, sends SIGTERM to every process, waits up to 3
 seconds, sends SIGKILL to what is left, and powers off (the code
-becomes the emulator's exit status). The kernel's shutdown marks the
-disk clean: the buffer cache is write-through and every system call
-completes, so the disk is consistent there. Quitting the emulator
-(Ctrl-]) is a power loss: the next boot runs fsck.
+becomes the emulator's exit status). The kernel flushes the disk before
+marking it clean and flushes the clean flag before powering off.
+On VisionFive 2, OpenSBI handles power-off. If the board stays powered,
+the console gives instructions for unplugging it. The reboot path has
+a SoC watchdog fallback (docs/BOARDS.md).
+
+On macOS and Linux the first SIGTERM or SIGHUP sent to the emulator
+acts as a power button. SIGHUP covers terminals and sessions that
+signal the emulator when they close. The device raises IRQ 5 on hart 0
+and the kernel sends SIGUSR1 to init once its handler is ready. The
+firmware leaves its boot menu to pass the request to the kernel. Init
+enters level 0 and the emulator normally exits with status 0. The
+emulator delivers an outstanding request again if the guest reboots
+during shutdown or boot-time repair. A further SIGTERM or SIGHUP,
+SIGKILL, or Ctrl-] forces an exit. The next boot checks a disk left
+unclean. On Windows the console handler requests shutdown on close,
+logoff or system shutdown events it receives, within the time Windows
+allows the process to run.
 
 ### Services
 
@@ -225,7 +261,11 @@ linking, chmod, chown, utime. Devices stay writable.
 code as `tfs fsck` on the host (`tools/tfsck.h` over
 `tools/tfscore.h`): inodes and block pointers (a block claimed twice
 stays with the first claim, every later one gets a copy), the directory
-tree, the block bitmap, orphans (to /lost+found), link counts. A clean disk is
+tree, the block bitmap, unreferenced inodes, and link counts. Repair
+recreates a missing `..` from the directory's unique parent. It
+reconnects an orphan directory and its descendants under /lost+found,
+creating that directory as needed. It leaves directories with
+ambiguous parentage or cycles for manual repair. A clean disk is
 skipped unless `-f`; repairs need `/` read-only; a successful repair
 marks the disk clean. The same source checks trivm's TFS on trivm and
 the binary TFS on riscv64 (tfscore.h's layout is chosen when it is
@@ -254,18 +294,70 @@ from user mode, or through polling while idle (`WFI`, then `IPEND`).
  page 0                unmapped: catches null pointers
  2187                  text  (read-only pages)
  next page             data, bss
- brk                   heap, grows up with sbrk()
+ brk                   heap, grows up with sbrk() (up to a page below mmap_lo)
  ...                   gap
- USTACK_TOP-…          stack, grows down on demand (page faults)
+ mmap_lo               memory mappings (mmap), placed from MM_TOP down
+ MM_TOP                USTACK_TOP - USTACK_MAX - one page
+ USTACK_TOP-…          stack, grows down on demand (page faults), USTACK_MAX at most
  USTACK_TOP = 43046721 (3^16; PTLEN = 19683 pages, page table = 27 frames)
 ```
 
 3^16 is as far as a 17-trit MOVI immediate reaches, so every user
 address can be loaded in one instruction. fork, exit and the page
-counts walk only the pages below the break and in the stack.
+counts walk only the pages below the break and from the lowest
+mapping (or, without one, the stack) up: the gap is not looked at.
+On riscv64 USTACK_TOP is 0x10000000 and USTACK_MAX 2048 pages of 4096
+bytes.
 
 Text pages are mapped read-only. A store there, an access to page 0 or
 to the gap kills the process with a fault message on the console.
+
+## Memory mappings
+
+mmap, munmap and mprotect (os/kernel/mmap.c, `<sys/mman.h>`) map
+pages in the gap. A process has at most 64 mappings, kept sorted in a
+frame of their own (`struct tgroup`'s vma, nvma, and mmap_lo, the
+lowest start, which bounds sbrk). Without MAP_FIXED a mapping goes in
+the highest free range below MM_TOP; MAP_FIXED takes a page-aligned
+address between a page above the break and MM_TOP (EINVAL elsewhere)
+and first removes what is mapped there.
+
+- **Pages.** A mapping has an array with a frame per page (0: not
+  touched yet); the array holds a reference to each frame, and a PTE
+  another. A page is mapped when it is first touched, by a page fault or
+  by the kernel's own access (va2pa: read() into a mapping), with the
+  mapping's protection; a new anonymous page is zero.
+- **Protection.** PROT_WRITE maps the page read-write, any other
+  nonzero protection read-only (PROT_WRITE implies PROT_READ; PROT_EXEC
+  is not enforced: trivm's PTEs have no execute bit, riscv64's user
+  pages are all executable). PROT_NONE removes the PTEs and keeps the
+  frames, so the contents come back with the next mprotect. mprotect
+  works on mapped pages only (ENOMEM for a page in no mapping) and
+  splits mappings at its boundaries.
+- **munmap** removes whole pages of mappings in its range (none is not
+  an error), splitting at the boundaries; their PTEs and frames go,
+  then a TLB shootdown (as for sbrk shrinking). munmap and mprotect
+  take an address in the gap only, from a page above the break (EINVAL
+  below it, as for MAP_FIXED).
+- **fork** copies a private mapping's touched frames and shares a
+  MAP_SHARED one's (untouched pages get frames first, so both sides see
+  the same ones); the threads of a process share everything. exec and
+  exit free the mappings after the page table (uvm_free, then mm_free).
+- **Files.** MAP_PRIVATE reads the file's pages into fresh frames at
+  mmap time (pages past the end are zero, writes stay in the process).
+  MAP_SHARED of a file uses one object for the file (struct shobj, 32
+  at once system-wide) whose frames hold the file from its first page:
+  every mapping of the file, in any process, maps those frames, so an
+  offset whose pages up to the mapping's end outnumber all frames is
+  ENOMEM. A writable one needs the file opened for reading and writing
+  (EACCES), and the object is written back to the file, up to its size
+  then, when its last mapping goes; a mapping made writable by mprotect
+  counts as writable. Not coherent with read() and write() of the
+  file in between; there is no msync write-back (libc's msync only
+  checks its arguments). /dev/zero mapped is anonymous memory; other
+  devices, pipes and sockets give ENODEV.
+- Arguments: lengths are rounded up to pages, addresses and file
+  offsets must be page aligned (EINVAL), an unknown descriptor is EBADF.
 
 Initial stack at process start (`exec`):
 
@@ -300,7 +392,9 @@ executes `RFE`.
 Blocking system calls use restart semantics: when a call must wait, the
 kernel marks the process sleeping and moves its EPC back to the `TRAP`
 instruction. When the process is woken it simply executes the call again.
-A call therefore only blocks before it has changed any state.
+A call therefore only blocks before it has changed any state, or keeps
+what it changed in the thread and finds it on the next run (a named
+pipe's open: "Named pipes").
 
 ### Floating point
 
@@ -322,6 +416,18 @@ The contract, for any machine with its own floating-point registers:
 - A signal handler starts with fresh ones (zero, FS Initial); the
   interrupted values are part of the frame pushed on the user stack,
   and sigreturn takes them back from there.
+
+The signal frame (mtrap.c `arch_sig_push`, `arch_sig_pop`) is the trap
+frame copied onto the user stack, then a word with the thread's signal
+mask from before the handler, which sigreturn (36) puts back ("Signal
+masks and timers"), a word with the call to make again after the
+handler (its number, 0 none: the thread's restart state, which the
+frame keeps while the handler runs and sigreturn puts back), then the
+signal's siginfo_t. The handler's
+arguments are the signal, the siginfo's address and a null context:
+on trivm three words at sp, below the frame (which starts three words
+above sp; also in r1..r3); on riscv64 the frame is 16-aligned at sp
+and they are in a0..a2. The trampoline only makes the call 36.
 - A core dump has them after the integer registers (riscv64:
   `CORE_NREGS` 65, x0..x31, f0..f31, fcsr).
 
@@ -361,7 +467,11 @@ trivm -m rv64 -c N; ./trinix.sh starts 4).
   alarms, timeouts. The console IRQ (and the NIC's) goes to hart 0.
 - **Seen from user space.** /proc/cpuinfo has a `processor` entry per
   hart and a `harts` line, /proc/stat has a cpuN line per hart, and
-  `nproc` prints the count.
+  `nproc` prints the count. With SBI/FDT, processor entries are in
+  logical order and identify the hardware hart, compatible string, ISA
+  and timer from its CPU node. Instruction and cycle counts are for
+  the hart serving the read, in thousands since it joined the kernel.
+  A count is unavailable if firmware denies access to its CSR.
 
 - **Work without the lock.** Zeroing and copying whole pages runs with
   the big lock let go (smp.c `unlocked_begin`/`unlocked_end`): the frame
@@ -420,7 +530,7 @@ hart's, as for any process). NPROC (64) counts threads.
 - **fork** copies the calling thread only (POSIX).
 - **Signals** sent to a process go to one thread: the leader while it
   runs, else the first remaining thread; signals pending on a thread
-  that ends move to another. Handlers are shared. A fault kills the
+  that ends, blocked ones too, move to another. Handlers are shared. A fault kills the
   process.
 - **wait()** belongs to the process: any thread may wait for its
   children (it sleeps on the group).
@@ -435,7 +545,8 @@ hart's, as for any process). NPROC (64) counts threads.
   val waiters and returns how many.
 - **gettid()** (74). **guard(va, on)** (75) unmaps (on) or maps again,
   zeroed (off), the heap page at va: libc's stack guard pages.
-- **TLB shootdown.** Removing mappings (sbrk shrinking, a guard page)
+- **TLB shootdown.** Removing mappings (sbrk shrinking, a guard page,
+  munmap, mprotect)
   while threads of the process run on other harts: the caller asks each
   such hart (a word per hart, by CAS) and sends it an IPI. The hart
   enters the kernel and, while it waits for the big lock, rewrites PTBR
@@ -464,6 +575,9 @@ libc's side (os/lib/pthread.c, stdlib.c):
   (detach state, stack size up to the fixed one), mutexes (normal,
   recursive, error-checking), conditions (with timedwait), barriers,
   once, keys, pthread_atfork; `sysconf(_SC_NPROCESSORS_ONLN)` = the harts.
+- Semaphores (`<semaphore.h>`, os/lib/sem.c): a count that is a futex
+  word, so one in a MAP_SHARED mapping works between processes; named
+  ones are files /tmp/sem.NAME mapped shared ("Memory mappings").
 
 ## Modules
 
@@ -519,7 +633,7 @@ negative result is `-errno`. The C library wraps each call and sets
 | 7  | wait(&status) → pid          | 22 | getcwd(buf, n)                |
 | 8  | exec(path, argv)             | 23 | procinfo(slot, info)          |
 | 9  | getpid()                     | 24 | setpgid(pid, pgid)            |
-| 10 | sbrk(n) → old break          | 25 | tcsetpgrp(pgid)               |
+| 10 | sbrk(n) → old break          | 25 | tcsetpgrp(pgid, fd)           |
 | 11 | sleep(ms)                    | 26 | dup2(old, new)                |
 | 12 | dup(fd)                      | 27 | getppid()                     |
 | 13 | pipe(fds)                    | 28 | rename(old, new)              |
@@ -551,6 +665,8 @@ uid, gid` (size in trytes, mtime in seconds since 1970). Types: 1 directory, 2 f
   | chdir                              | x on the directory          |
   | chmod                              | owner or root               |
   | chown, shutdown, writing /dev/disk | root                        |
+  | chroot, mknod of a device, klog    | root                        |
+  | lowering a nice value              | root                        |
   | kill                               | the target's real uid, or root |
 
 - **New files** get `mode & ~umask` (umask 022 by default). `access`
@@ -571,6 +687,7 @@ uid, gid` (size in trytes, mtime in seconds since 1970). Types: 1 directory, 2 f
   |----|-------------------------|----|------------------------------|
   | 50 | ftruncate(fd, len)      | 54 | fchmod(fd, mode)             |
   | 51 | truncate(path, len)     | 55 | wait4-style wait(&st, nohang)|
+  |    |                         | 85 | waitpid(pid, &st, options) ("Job control") |
   | 52 | utime(path, mtime)      | 56 | getpgid(pid)                 |
   | 53 | futimens(fd, mtime)     | 57 | atbase(fd): the next path lookup starts at fd's directory (for the *at calls) |
 
@@ -597,8 +714,28 @@ uid, gid` (size in trytes, mtime in seconds since 1970). Types: 1 directory, 2 f
     `help` lists them.
 - **Logging in.** init runs `/sbin/login`. Writing a user name to
   `/etc/autologin` skips the prompt; the tests use this.
+- **Login records.** `who` reads who is logged in from
+  `/var/run/utmpx`, which libc's `<utmpx.h>` reads and writes
+  (os/lib/utmpx.c: `setutxent`, `getutxent`, `getutxid`, `getutxline`,
+  `pututxline`, `endutxent`). The file is an array of `struct utmpx`
+  as the machine lays it out in memory, one record per terminal line;
+  `pututxline` replaces the record with the same `ut_id` (the line's
+  last four characters) or appends one, so the file stays small. It
+  finds the record and writes it under `flock(LOCK_EX)`, so two
+  sessions that start at once do not both append at the same place.
+  Who writes:
+  - init, at boot, after / is read-write: a new file with one
+    `BOOT_TIME` record (`who -b`);
+  - login, before it becomes the user's shell: `USER_PROCESS` for its
+    terminal (`console`), the user and its pid;
+  - init, when that session's process ends: the record becomes
+    `DEAD_PROCESS` (`who -d`);
+  - dropbear, for a session with a pty: `USER_PROCESS` for `pts/N` with
+    the client's host when it starts, `DEAD_PROCESS` when it ends
+    (ports/crypto/dropbear/config.h turns its utmpx code on).
+  An exec session without a pty (`ssh host cmd`) gets no record.
 - **Commands.** `su` and `passwd` are setuid root. Also available: `id`,
-  `whoami`, `chmod`, `chown`, `chgrp`, `adduser`, `uname`, `hostname`.
+  `whoami`, `who`, `chmod`, `chown`, `chgrp`, `adduser`, `uname`, `hostname`.
 
 Exit status from `wait`: `code` for a normal exit, `-signal` style
 negative values for a killed process (`-9` kill, `-11` fault).
@@ -611,15 +748,19 @@ tryte first. Reading a directory returns its raw 27-tryte entries.
 
 Devices: `/dev/console` (major 1) is the terminal. In canonical mode it
 has a line discipline: echo, backspace, `^U` kills the line, `^D` ends
-input, and `^C` interrupts the foreground process group (set with
-`tcsetpgrp`).
+input, `^C` interrupts the foreground process group (set with
+`tcsetpgrp`) and `^Z` stops it ("Job control").
 
 `ioctl` supports `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`,
 `TIOCGWINSZ`, `TIOCSWINSZ`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGPGRP`,
 `TIOCSPGRP` and `FIONREAD` on terminals, with Linux numbering and flag
 values (`<termios.h>`, `<sys/ioctl.h>`), and `FIONBIO` on any file.
 The kernel honours `ISIG`, `ICANON`, `ECHO`, `ICRNL`, `VMIN`/`VTIME`
-and, on ptys, `OPOST`/`ONLCR`. A `VTIME` read times out through the
+and `OPOST`/`ONLCR`: on a pty it adds the CR itself; on the console it
+tells the machine (CON_MODE, ISA.md), which writes a newline to the
+host's terminal as CR LF while both are on and as a bare line feed when
+either is off (screen and other full-screen programs move the cursor
+down with it). A `VTIME` read times out through the
 process's sleep deadline. `/dev/null` is major 2. `/dev/log` is not a
 device but syslogd's AF_UNIX datagram socket (mode 666), there only
 while syslogd runs ("Kernel log, sysctl, statfs").
@@ -670,8 +811,8 @@ l_pid; }` (`<fcntl.h>`).
   merge.
 - `F_SETLK` fails with EAGAIN on a conflict; `F_SETLKW` sleeps until
   the conflicting lock goes and the call restarts ("Blocking =
-  restart": a signal does not end the wait, the call restarts after
-  the handler), or fails with EDEADLK when the holder is itself waiting
+  restart": a signal handler ends the wait with EINTR unless it has
+  SA_RESTART, sigaction(2)), or fails with EDEADLK when the holder is itself waiting
   for a lock the caller holds. `F_GETLK` reports the first conflicting
   lock (`l_whence` `SEEK_SET`, the holder in `l_pid`), or sets `l_type`
   to `F_UNLCK`.
@@ -682,8 +823,120 @@ l_pid; }` (`<fcntl.h>`).
 - The locks are a table growing in chunks (ktab.c), up to
   `kernel.maxlocks` (sysctl, default 4096; ENOLCK beyond);
   `kernel.nlocks` counts them.
-- Not done: mandatory locks, `flock()`, open file description locks
+- Not done: mandatory locks, open file description locks
   (`F_OFD_*`), a timeout for `F_SETLKW`.
+
+### flock
+
+81 `flock(fd, op)` (os/kernel/flock.c, `<sys/file.h>`): BSD's whole-file
+locks, `LOCK_SH` 1, `LOCK_EX` 2, `LOCK_NB` 4, `LOCK_UN` 8.
+
+- A lock belongs to an open file (struct file): dup and fork share it,
+  a second open of the same file is another owner, and the open file's
+  last close releases it. The descriptor's mode does not matter.
+- Shared locks of several open files may be held together; an
+  exclusive one conflicts with every other. A conflict sleeps on the
+  record locks' channel and the call restarts, or fails with EAGAIN
+  (EWOULDBLOCK) under `LOCK_NB`. Changing the type of a held lock when
+  it must wait releases the old one first (as on Linux).
+- They live in the record locks' table (an entry with its open file
+  set) and meet only each other: fcntl's locks and flock's are apart.
+  Pipes and sockets: EINVAL.
+
+### Named pipes
+
+80 `mknod(path, mode, dev)` (os/kernel/fifo.c): mode's `S_IFMT` bits
+pick a FIFO (`S_IFIFO`, anyone) or a character device (`S_IFCHR`, root;
+dev `major * 256 + minor` as `<sys/sysmacros.h>` makes it, minor below
+81); the permissions are mode's less the umask; any other type is
+EINVAL. libc's `mkfifo` is mknod with `S_IFIFO`.
+
+- A FIFO is an inode of type 4 with no blocks. Opening it gives an end
+  of one pipe (file.c's, a frame of buffer) that the in-core inode
+  points to while anyone has it open or waits to; when the last one
+  goes, the pipe and its data go. The pipe counts its readers and
+  writers, and the openers of each side ever (`ropens`, `wopens`).
+- Open waits as POSIX says: `O_RDONLY` until a writer has the FIFO
+  open, `O_WRONLY` until a reader has. `O_RDWR` never waits and is both
+  a reader and a writer (as on Linux; POSIX leaves it undefined). With
+  `O_NONBLOCK` a reader opens at once and a writer with no reader fails
+  with ENXIO.
+- A waiting opener counts as a reader or writer from the start, so two
+  openers that wait for each other meet, and an `O_NONBLOCK` writer
+  succeeds while a reader waits. Its thread keeps a record ("Blocking =
+  restart"): the inode, with a reference of its own, the role, and the
+  other side's openers count when the wait began. The open ends when
+  the other side is open or that count has moved (an opener came and
+  went meanwhile, as Linux's r_counter and w_counter); the restarted
+  call takes the record's inode without a second lookup and does not
+  count itself twice. The record is undone, its count given back, when
+  a signal handler is about to run (the open returns EINTR, SA_RESTART
+  or not), when the thread ends (exit, a fatal signal, SIGKILL, a
+  sibling's exec), and when the open fails after all (ENFILE). The
+  descriptor is taken before the FIFO is looked at, so an open that
+  fails with EMFILE never counts as an opener and wakes no one.
+  A signal without a handler leaves the wait alone, and so does a stop:
+  a stopped opener stays counted and goes on waiting when it continues.
+- Once open, the ends follow the pipe rules (pipe(2)): a read with
+  nothing to read returns 0 when no writer is left, else waits (EAGAIN
+  with `O_NONBLOCK`); a write with no reader left gets EPIPE and
+  SIGPIPE. poll on a reader that opened `O_NONBLOCK` before any writer
+  reports no POLLHUP until a writer has come and gone (as on Linux).
+- fstat gives the inode (type 4); lseek ESPIPE. A FIFO may be opened
+  for writing on a read-only root.
+
+### Metadata ordering
+
+The kernel writes a new directory's inode and its `.` and `..` entries
+before publishing its name. Directory entries can cross a disk block,
+so the kernel writes the name and flushes before setting the aligned
+inode word that makes the entry visible. For rmdir and unlink it clears
+and flushes that word before recycling the inode. Truncation flushes
+detached block pointers before their blocks can be reused. New
+directory blocks and indirect tables are initialized before a pointer
+can reach them.
+
+Renaming a directory reserves the destination before clearing the old
+name and, for a move between parents, updating `..`. It flushes those
+changes before publishing the destination. If power fails in between,
+fsck can reconnect the orphan subtree. For other files the destination
+is durable before the old name is cleared. TFS has no journal.
+
+"Flushes" above are ordering points (fs_order in bio.c), not requests
+to the host: the buffer cache is write-through and the emulator hands
+every sector to the host OS at once, so a guest power loss or a killed
+emulator keeps the program order of the writes. Only a crash of the
+host itself could reorder them; asking the host to sync the image at
+every directory change (F_FULLFSYNC on macOS) doubled the time of file
+system work, so the host sync stays at sync(2), unmount and halt.
+
+### sync
+
+82 `fsync(fd)`, fd −1: sync (os/kernel/bio.c, sysfile.c). The buffer
+cache is write-through: a block is with the emulator when bwrite
+returns, and the emulator hands it to the disk image at once, so there
+is nothing left in the kernel to write. What remains is the host's own
+cache: the call sends the disk's flush command (docs/ISA.md "Device and
+control registers", BLK_CMD 0), and the emulator fsyncs the image
+(FlushFileBuffers on Windows) before the command retires.
+
+- libc: `sync()` is the call with −1; `fsync(fd)` and `fdatasync(fd)`
+  flush the whole disk too, after checking fd: EBADF for a descriptor
+  that is not open, EINVAL for a pipe, FIFO, socket or device other
+  than /dev/disk. EIO when the host's flush failed.
+- An emulator older than the command refuses it (status −1). fs_init
+  sends one flush at boot to find out; when it was refused, the calls
+  return 0 at once (each write already reached the host's file). A
+  flush the host could not make has status −2: the command is there,
+  and the call returns EIO (a failure at boot leaves the calls on).
+- The emulator skips the host's flush when nothing was written since
+  the last one, so calling sync in a loop costs the host nothing.
+- fsync and fdatasync accept a descriptor open for reading only: POSIX
+  asks for a valid descriptor and no more (EBADF otherwise).
+- The emulator flushes the image itself when the guest powers off or
+  reboots and when it exits with a disk (Ctrl-], a fatal error).
+- kinstall fsyncs /dev/disk after the new kernel's blocks and again
+  after the boot block that switches to it.
 
 ### Pseudo-terminals
 
@@ -705,6 +958,10 @@ with the same line discipline (tty.c). The master is the other end:
   for the next one; a byte that starts no valid sequence is a character
   of its own value. So an sshd or a terminal emulator passes bytes and
   programs on the slave see characters, as on the console.
+  `TIOCSCHARS` (1) puts a master in character mode instead, for a
+  program whose own terminal is one of trinix, such as screen: it
+  passes the window's characters on as they are (without it, a bullet
+  came out of screen over ssh as "â¢", UTF-8 encoded twice).
 - Closing the master hangs the slave up: its reads return 0, its writes
   EIO, and the session's leader and foreground group get SIGHUP. When
   every slave file is closed the master reads 0.
@@ -722,9 +979,65 @@ session leader without a terminal that opens a pty slave (without
 terminal; `/dev/tty` (major 8) is the caller's controlling terminal
 (ENXIO without one). The foreground process group belongs to each
 terminal: `tcsetpgrp(fd, pgid)` (25, with the fd) sets it for the
-terminal of fd, which must be the caller's. When a session leader with
+terminal of fd, which must be the caller's, to a group of the caller's
+session (EPERM otherwise, EINVAL for pgid ≤ 0); TIOCSPGRP is the same
+call. When a session leader with
 a pty exits, the terminal's foreground group gets SIGHUP and the
 session loses the terminal.
+
+### Job control
+
+A process can be stopped as a whole (os/kernel/proc.c): its threads
+keep their states (a sleeper keeps its channel and deadline) but the
+scheduler passes them over until it continues. ps, top and
+/proc/PID/status show it as `T (stopped)`; procinfo (23) reports state 5.
+
+- **Stop signals.** SIGSTOP (19), SIGTSTP (20), SIGTTIN (21) and
+  SIGTTOU (22) stop the process by default; the stop happens when the
+  signal is sent (a blocked one: when it is taken), so a sleeping
+  process stays asleep. The parent hears of it at once, while a thread
+  may still be running on another hart (until the IPI brings it in): a
+  system call that such a thread makes after the stop does not start;
+  it runs when the process continues (or never, when SIGKILL or an
+  exit ends the thread first). So a stopped process starts no system
+  call (a tcsetpgrp, a write) after its parent has seen the stop. A
+  fork whose copy (made with the kernel's lock let go) is overtaken by
+  a stop is undone and made again when the process continues, so no
+  new child runs in a stopped job. SIGTSTP, SIGTTIN and SIGTTOU do nothing to a
+  process in an orphaned process group: one where no member has a
+  parent in another group of the same session (init counts as outside).
+  SIGSTOP cannot be caught or ignored.
+- **SIGCONT** continues a stopped process when it is sent, even when it
+  is ignored or caught (then the handler also runs), and discards its
+  pending stop signals; a stop signal discards a pending SIGCONT.
+  Other signals sent to a stopped process wait until it continues,
+  except SIGKILL, which ends it at once.
+- **The parent** gets SIGCHLD on a stop and on a continue (`SA_NOCLDSTOP`
+  is not honored), and `waitpid` (85) reports them: pid > 0 that child,
+  -1 any, 0 the caller's group, < -1 group -pid; options `WNOHANG` 1,
+  `WUNTRACED` 2 (a stop: status `sig << 8 | 0177`), `WCONTINUED` 8 (a
+  continue: `0xffff`). The status is POSIX's (`<sys/wait.h>`). As POSIX
+  has it, a stop is reported once and only while the child is still
+  stopped, a continue once until the child stops again: the group keeps
+  one event (struct tgroup's waitev), the last of the two, so a stop
+  that a continue overtook before the parent waited is not reported.
+- **Orphans.** When a process exits and that leaves a group orphaned
+  (its own, or a child's) with a stopped member, every member gets
+  SIGHUP and then SIGCONT. init's shutdown sends SIGCONT after SIGTERM.
+- **The terminal** (os/kernel/tty.c, POSIX 11.1.4): `^Z` (VSUSP, with
+  ISIG) sends SIGTSTP to the foreground group. A process in a
+  background group of its controlling terminal's session that reads
+  the terminal gets SIGTTIN for its group (EIO when SIGTTIN is ignored
+  or blocked, or the group is orphaned); one that writes with TOSTOP
+  set, sets the modes (TCSETS*) or calls tcsetpgrp gets SIGTTOU (the
+  call goes on when SIGTTOU is ignored or blocked; EIO for an orphaned
+  group). The call starts again when the process continues; with a
+  handler it fails with EINTR. None of this applies to init's children
+  (process group 1), nor to an orphaned group while the terminal's
+  foreground group has no members (a new login on the console after a
+  shell's end). A group with a live shell above it is stopped even
+  then: the foreground group is gone only for the moment between the
+  end of a job and its shell taking the terminal back.
 
 ## Disk layout (TFS)
 
@@ -738,9 +1051,11 @@ One block = one sector = 729 words = 2187 trytes.
                 11 generation; from 27 two slot records of 27 words
  1 .. 486       kernel slot A (raw words)
  487 .. 972     kernel slot B
- superblock     magic 1594324, total blocks, inodes, inode start,
+ superblock     magic 1594325, total blocks, inodes, inode start,
                 inode blocks, bitmap start, bitmap blocks, data start
- inode blocks   27 inodes of 27 words each per block
+ inode blocks   27 inodes of 27 words each per block (19683 inodes, 729
+                blocks, by default: os/mkdisk.sh; 2187 before 0.1.0-rc.18;
+                `tfs grow IMG N INODES` grows the table in place)
  bitmap         one tryte per block: 0 free, 1 used
  data blocks
 ```
@@ -748,18 +1063,25 @@ One block = one sector = 729 words = 2187 trytes.
 Inode (27 words): `type, nlink, size, mode, uid, gid, mtime, rdev,
 direct[16], indirect, double indirect, triple indirect`. `rdev` is a
 device's `major * 81 + minor`. Types on disk: 1 directory, 2 file, 3
-device, 5 symlink, 6 socket (a unix-domain socket's name, no blocks;
-docs/NET.md). An indirect block holds 729 pointers, so
+device, 4 FIFO (a named pipe, no blocks: "Named pipes"), 5 symlink, 6
+socket (a unix-domain socket's name, no blocks; docs/NET.md). An indirect block holds 729 pointers, so
 a file has 16 + 729 + 729^2 + 729^3 blocks at most (about 8.5 * 10^11
 trytes; the disk is the real limit). One walk in fs.c (and tfscore.h)
 serves every level: finding a block, freeing a tree, cutting a file
 short. Inode 1 is the root directory. A directory entry is
-27 trytes: inode number (one word) and a NUL-padded name of up to 23
-characters. Every directory has `.` and `..`.
+261 trytes (87 words): inode number (one word) and a NUL-padded name of
+up to 255 characters (NAME_MAX) in 258 trytes; entries may run over a
+block's end. Every
+directory has `.` and `..`. Programs read a directory's entries as they
+are on the disk (readdir in libc).
 
 The host tool `tfs` creates and fills images (`docs/TOOLCHAIN.md`);
 `tfs grow IMG N` enlarges one, and `./trinix.sh --disk N` does it for
-out/disk-trivm.img. Magic 1594323 was the first layout (17 direct blocks and
+out/disk-trivm.img. Magic 1594325 is the third layout (0.1.0-rc.22: names of
+up to 255 characters); 1594324, the second, had names of up to 23 in
+27-tryte entries, and the kernel, tfs and fsck refuse it: trinix.sh and
+the launcher keep such an image aside and make a new one (old disks
+and old binaries are not carried over). Magic 1594323 was the first layout (17 direct blocks and
 one indirect, 1.6M trytes a file); trinix.sh moves such an image aside
 as out/disk-trivm.img.old and makes a new one.
 
@@ -771,10 +1093,10 @@ the same boot block as trivm's (<sys/boot.h>, in 8-byte words): kernel
 slots A and B of 128 blocks each from block 1, holding the kernel's
 ELF file in words, with their checksums, the active slot and the
 tries; the superblock follows the slots (block 257; magic
-`0x38534654`, "TFS8" on disk, then the same eight words and the clean
-flag); inodes are the same 27 words (216 bytes, 18 to a block);
+`0x39534654`, "TFS9" on disk, then the same eight words and the clean
+flag; "TFS8" was the layout with names of 23); inodes are the same 27 words (216 bytes, 18 to a block);
 the bitmap is a byte per block; an indirect block holds 512 pointers;
-a directory entry is 32 bytes (an inode number, 24 bytes of name).
+a directory entry is 264 bytes (an inode number, 256 bytes of name; 33 words).
 fs.c reads it unchanged through `WORD`, `BWORDS` and `BSIZE`. `tfs
 mkfs8 IMG BLOCKS INODES [KERNEL.elf]` makes one (the kernel in slot A);
 tfs recognises such an image by its first word and then does kernel
@@ -783,6 +1105,24 @@ they are), chmod, chown, cat, getb, ls, fsck and grow on it (tools/tfs8.c: the c
 tfscore.h, tfsck.h and tfsgrow.h compiled with `TFS8`, linked into tfs
 beside the same headers compiled for trivm's TFS). /sbin/fsck on
 riscv64 is tools/fsck.c built with the same layout.
+
+### TFS root growth
+
+At boot, a clean root TFS smaller than its block device grows to the
+device's capacity. The kernel expands the bitmap in place and leaves
+the inode table the same size. It copies any blocks in the way to free
+space within the old geometry, then updates direct and indirect
+pointers before writing the expanded bitmap. It flushes each stage
+and publishes the larger geometry and clean flag in the superblock
+last. It initializes the bitmap, and allocation zeros each newly
+allocated block before use.
+
+If the old root lacks space for the copies, growth is skipped and
+the old geometry stays in use. If a boot is interrupted before the
+superblock update, the next boot sees the old geometry and fsck can
+reclaim unused copies or reservations. Growth can retry on the next
+clean boot. With a persistent device the console reports growth once,
+when the block count changes.
 
 ## Limits
 
@@ -881,6 +1221,7 @@ them grow when they are needed.
   | `kernel.core_dumps` | 0 turns core dumps off |
   | `kernel.core_pattern` | the core file name: `%p` pid, `%e` program, `%u` uid |
   | `kernel.printk_console` | 0 keeps kernel messages off the console (still logged) |
+  | `kernel.heartbeat` | 0 turns the VisionFive 2 heartbeat LED off, 1 enables it (default). Controls an LED when the device tree supplies a supported GPIO. |
   | `kernel.bootok` | 1: the system is up (init writes it); a kernel slot on trial becomes good |
   | `kernel.maxfiles` | open files in the system at most (8192; 1..65536; "Limits") |
   | `fs.nr_open` | the most a hard RLIMIT_NOFILE may be (4096; 1..65536) |
@@ -893,8 +1234,8 @@ them grow when they are needed.
   connections now),
   `vm.page_size/pages/free_pages`, `fs.block_size/blocks/free_blocks/
   inodes/free_inodes`.
-- **System calls.** 58 `klog(op, buf, n)`: 1 clears the log (root), 2
-  appends a line. 59 `statfs(path, st)`: five words, block size in
+- **System calls.** 58 `klog(op, buf, n)`: 1 clears the log, 2
+  appends a line; both are root's. 59 `statfs(path, st)`: five words, block size in
   trytes, data blocks, free blocks, inodes, free inodes; libc wraps it
   as `statvfs`, which `df` uses.
 
@@ -935,7 +1276,7 @@ violation aborts, so it too leaves a core.
 | console, tty        | 1     |                                          |
 | null                | 2     |                                          |
 | zero                | 3     |                                          |
-| random, urandom     | 4     | ChaCha20, rekeyed from the host's entropy (ENTROPY register) on every read; bytes 0..255 (random.c) |
+| random, urandom     | 4     | ChaCha20, seeded by the emulator, a board TRNG or firmware FDT (see random(4)); bytes 0..255 (random.c) |
 | disk                | 5     | raw trytes, so block b starts at b·2187; only root may write |
 | pty0..pty7          | 6     | pseudo-terminal masters (bytes)          |
 | pts/0..pts/7        | 7     | their slaves (terminals)                 |
@@ -950,7 +1291,11 @@ violation aborts, so it too leaves a core.
 - in the style of Linux:
   - `cpuinfo` (word size, page size, FPU, measured MIPS, the boot
     BogoMIPS, the host CPU the emulator runs on; the machine's lines
-    come from arch/trivm/mdev.c);
+    come from the architecture's mdev.c). Each hart samples its own
+    retired instructions about once a second and excludes time waiting
+    in the idle loop. Thousands of instructions per busy millisecond
+    give MIPS. `cpu MIPS` is the most recent busy sample from any hart.
+    SBI boards also report each hart's most recent sample as `hart MIPS`.
   - `meminfo` (in trytes);
   - `loadavg`, a 5-second exponential average as in Linux;
   - `stat`, where busy ticks are split into user and system by the
@@ -985,12 +1330,23 @@ from the entry at the offset asked for, so a long `fd/` lists whole.
 | 71 | thread_create(pc, sp, ctid)  | 72 | thread_exit()                 |
 | 73 | futex(addr, op, val, ms)     | 74 | gettid()                      |
 | 75 | guard(va, on)                |    |                               |
+| 90 | mmap(&args) → address        | 91 | munmap(addr, len)             |
+| 92 | mprotect(addr, len, prot)    | 93 | sigmask(how, set) → old mask  |
+| 94 | sigsuspend(mask)             | 95 | itimer(which, new, old)       |
+| 96 | sched_yield()                | 97 | sigaction(sig, act, old)      |
+| 98 | jail(&params) → jid ("Jails") | 99 | jail_attach(jid)             |
+| 100 | jail_get(jid, next, &info) → jid | 101 | jail_remove(jid)          |
+| 102 | stat(path, st): lstat that follows a last symlink |  |               |
+| 80 | mknod(path, mode, dev) ("Named pipes") | 81 | flock(fd, op) ("flock") |
+| 82 | fsync(fd), −1: sync ("sync") |    |                               |
 
 The power-off call (20) is `poweroff(code)` in libc: `shutdown` is the
 socket call. socketcall carries every socket call, as on Linux/i386:
 n = 1 socket, 2 bind, 3 connect, 4 listen, 5 accept, 6 getsockname,
 7 getpeername, 11 sendto, 12 recvfrom, 13 shutdown, 14 setsockopt, with
-up to six words of arguments at args (docs/NET.md).
+up to six words of arguments at args (docs/NET.md). mmap (90) takes its six
+arguments (addr, len, prot, flags, fd, off) the same way, as words in an
+array ("Memory mappings").
 
 `exec` takes up to 256 arguments and 64 environment strings, 19683
 trytes of strings in all (`ARG_MAX`). It takes `envp` as its third argument and starts the program with
@@ -999,12 +1355,27 @@ interpreter.
 
 Signals:
 
-- A handler runs on the user stack. Its frame is the saved trap frame,
-  with the signal number as the argument, and `lr` points to the libc
-  trampoline (`TRAP 36`).
-- Blocking calls restart after a handler returns.
+- An action is a handler, a mask and flags (sigaction(2), call 97; the
+  old call 35 sets a handler with SA_RESTART and SA_NODEFER). A handler
+  runs on the user stack. Its frame is the saved trap frame, with the
+  signal, its siginfo and a null context as the arguments, and `lr`
+  points to the libc trampoline (`TRAP 36`). While it runs its signal
+  (unless SA_NODEFER) and its mask are blocked too.
+- A pending signal keeps its siginfo: SI_USER with the sender's pid and
+  uid from kill, CLD_* with the child's pid and status for SIGCHLD,
+  SI_KERNEL otherwise. A fault (SIGSEGV, SIGILL, SIGFPE) goes to a
+  handler with the address and a code when there is one and the
+  signal is not blocked; else it ends the process as before.
+- A call that was waiting when a handler ran restarts with SA_RESTART
+  and fails with EINTR without it; poll, pause, sigsuspend and the open
+  of a named pipe fail with EINTR either way ("Named pipes"), msleep
+  returns the ms left, and fork, execve and futex restart either way. SA_NOCLDSTOP keeps a stop or
+  continue from sending SIGCHLD; SA_RESETHAND sets SIG_DFL as the
+  handler is entered.
 - Default actions terminate the process, except for SIGCHLD, SIGCONT and
-  SIGWINCH, which are ignored.
+  SIGWINCH, which are ignored, and the stop signals SIGSTOP, SIGTSTP,
+  SIGTTIN and SIGTTOU, which stop it ("Job control").
+
 
 Descriptors, sessions and ids (os/kernel/sysproc.c):
 
@@ -1014,17 +1385,143 @@ Descriptors, sessions and ids (os/kernel/sysproc.c):
 | 66 | setsid()                     | 69 | setresgid(r, e, s)            |
 | 67 | getsid(pid)                  | 70 | corelimit(on): RLIMIT_CORE on/off, -1 asks |
 |    |                              | 76 | rlimit(res, new, old): getrlimit/setrlimit ("Limits") |
+| 77 | chroot(path)                 | 78 | getpriority(which, who) → 20 - nice ("Priorities") |
+|    |                              | 79 | setpriority(which, who, nice) |
 
 - fcntl: `F_DUPFD`, `F_GETFD`/`F_SETFD` (`FD_CLOEXEC`: closed by exec;
   `O_CLOEXEC` at open), `F_GETFL`/`F_SETFL` (`O_NONBLOCK`, `O_APPEND`).
   `O_NONBLOCK` makes a read or write that would wait return EAGAIN, on
   pipes, terminals, ptys and sockets. `F_GETLK`/`F_SETLK`/`F_SETLKW`:
-  record locks ("Record locks").
+  record locks ("Record locks"). `F_CLOSEM` (10) closes every open
+  descriptor numbered fd or higher, even above the descriptor limit.
+  libc exposes it as closefrom(3).
 - Every process has saved set-user and set-group ids (set by exec);
   `-1` leaves an id as it is, and a process that is not root may take
   only its real, effective or saved id. seteuid, setreuid and friends
   are libc over these. The kernel checks permissions with the effective
-  gid alone; libc's getgroups reads /etc/group, and initgroups has
-  nothing to set.
+  gid alone. libc's getgroups reads /etc/group, and getgrouplist(3)
+  queries memberships for a named account. initgroups has nothing to set.
 - libc's `select()` is poll() underneath (a hangup counts as readable).
 - init ignores signals it has no handler for.
+
+### chroot
+
+77 `chroot(path)`, root only (EPERM), path a directory (ENOTDIR). The
+process's root is struct tgroup's `root` (0: the file system's), which
+fork copies and exec keeps. fs.c's path lookup starts an absolute path
+and an absolute symbolic link's target there, and takes `..` of it as
+itself. The working directory stays; its path (`cwdpath`, text from
+the root, for getcwd) loses its longest leading part that is the new
+root (compared by inode, so either may be named through symbolic
+links), or becomes `/` when the directory lies outside. procfs and the `/usr` base tree are seen
+from the real root only.
+
+### Jails
+
+os/kernel/jail.c, as FreeBSD has them (jail(2), jail(8)). A jail is a
+directory (struct prison's `root`), a name, a hostname and an IPv4
+mode: the system's network (inherit) or no AF_INET (disable). A
+process is in one through its struct tgroup's `jail`, and every thread
+carries the jail's jid (`jid`, kept by a zombie too); fork keeps it,
+nothing takes it out. A jail lives while it has processes, or with
+persist until jail_remove, which sends SIGKILL to them. Calls 98-101,
+root on the host only, so jails do not nest; jail_get also answers a
+jailed caller about its own jail (gethostname reads the hostname so).
+
+- **The tree:** jail and jail_attach set the process's root and working
+  directory to the jail's directory, and refuse a process with a
+  directory open (atbase could start a lookup there); namex_at stops `..` at the jail's
+  root as at a chroot's, so a chroot inside the jail cannot climb out
+  of it. A jail's root holds its own copy of the base (mkjail(8)): the
+  base tree under /usr is the real root's only, and a copy keeps the
+  jail's root from writing the host's programs.
+- **Processes:** jail_sees(p) is true for the host and for p in the
+  caller's jail. kill (single, group, -1), getpgid, getsid, the
+  priorities and procinfo pass over the others; procfs, reached as
+  `proc` in a jail's root, lists only the jail's pids, hides the kernel
+  log, sysctl, partitions, devices, interrupts, modules and bootinfo,
+  and its `..` is the jail's root; what it hides stays refused through
+  a descriptor opened before entering (proc_read, proc_write), and no
+  call changes /proc or its files (is_proc: mode, owner, times,
+  rename, link, mkdir, truncate). A socket records the jail that made
+  it, so netstat (SIOCGSOCKTAB) in a jail lists its own; F_GETLK names
+  no holder outside; setpgid joins only an existing group of the
+  caller's session (POSIX), so a jail's pty cannot signal a host
+  group.
+- **Root in a jail** is root for files but not for the machine:
+  jailed() joins the uid 0 checks of modules, mknod of devices,
+  opening the disk or the console, remount, power off, klog, interface
+  flags and addresses and the route, raw and ICMP sockets, sysctl
+  writes, RLIMIT_NOFILE above
+  the system's and the open-file reserve, lowering nice, and taking
+  another session's terminal. A pty master records the jid that opened
+  it; a jail opens only its own slaves.
+- **Network:** inherit shares the system's addresses and ports; there
+  are no jail addresses (one external address, 10.0.2.15).
+
+The tools are jail(8) (parameters, or /etc/jail.conf), jls, jexec,
+mkjail, and the service jail (jail_enable, jail_list) with rc.subr's
+start_cmd and stop_cmd. `mkjail -n NAME` does it all at once: the tree
+in /jails/NAME, a block in /etc/jail.conf, jail_enable (and jail_list,
+when it names jails), and the jail started.
+
+### Priorities
+
+78 `getpriority(which, who)`, 79 `setpriority(which, who, nice)`
+(sysproc.c): which 0 `PRIO_PROCESS` (a pid), 1 `PRIO_PGRP`, 2
+`PRIO_USER` (a real uid), who 0 the caller's own. The nice value,
+-20..19, is per process (struct tgroup's `nice`), copied by fork and
+kept by exec. getpriority answers 20 minus the lowest value of the
+matching processes (1..40, never an error's negative); libc's
+getpriority and nice turn it back. setpriority takes the value into
+-20..19 and sets it on every match whose uid or real uid is the
+caller's effective uid (else EPERM); lowering a value is root's
+(EACCES; libc's nice gives EPERM). No match: ESRCH.
+
+schedule() (proc.c) stays round robin. When a thread is picked, its
+`runafter` becomes the current tick plus (its nice value - the lowest
+among the threads that can run) / 2; until then the scan passes over
+it while another can run, and takes it when none can. With equal
+values (and as long as no value other than 0 has been set,
+`nice_any`) the order is exactly the plain round robin's. A spinner at
+19 beside spinners at 0 gets about one tick in nine.
+
+### Signal masks and timers
+
+os/kernel/sigctl.c; libc's `<signal.h>`, `<sys/time.h>`, `<sched.h>`.
+
+- **Masks** are per thread (struct proc's sigmask, a flag per signal),
+  inherited by new threads, by fork and by exec. A signal word in user
+  space has bit s for signal s (sigset_t); a negative one reads as two's
+  complement. `sigmask(how, set)` (93): how 0 SIG_BLOCK, 1 SIG_UNBLOCK,
+  2 SIG_SETMASK, and 3 returns the pending set (sigpending); otherwise
+  it returns the old mask. SIGKILL and SIGSTOP are never blocked.
+- A blocked signal stays pending: it is not delivered, it does not wake
+  a sleeping thread, and blocking calls sleep on. A signal sent to a
+  process goes to its leader unless the leader blocks it, then to the
+  first thread that does not (signal.c sig_target). Pending signals
+  stay pending over exec. Setting SIG_IGN (sigaction, 35) discards the
+  signal where it is pending in the process, blocked or not; setting
+  SIG_DFL does not, even for a signal whose default is to ignore it
+  (libc reads a handler by setting SIG_DFL for a moment).
+- **Handlers** run with the mask as it was when the signal was taken
+  (the signal itself is not added: libc's siglongjmp is longjmp and
+  would leave it blocked). The signal frame keeps that mask, and
+  sigreturn (36) puts it back, so a change a handler makes to the mask
+  lasts only until it returns.
+- **sigsuspend(mask)** (94) sets the mask and sleeps until a handler
+  is to run; then the old mask comes back, so the handler runs with it,
+  and the call returns EINTR after the handler. Until then it restarts
+  as other waits do: a signal that is ignored (or whose default is to
+  ignore it), and a stop and the continue after it, leave it waiting.
+  A signal already pending and unblocked by mask is taken at once.
+  pause (38) is sigsuspend with the mask as it is.
+- **itimer(which, new, old)** (95): ITIMER_REAL (0) only, else EINVAL;
+  new and old are two words, the value and the interval in ms (new 0
+  reads; a value of 0 stops it); either is taken as at most 10^12 ms
+  (about 31 years), as is alarm()'s, so the due time never overflows. It is the thread's alarm: alarm()
+  sets the same timer with no interval. The timer tick (10 ms) sends
+  SIGALRM and reloads it by the interval; a tick that comes late skips
+  the missed ones. Timers do not survive fork; they survive exec.
+- **sched_yield()** (96) asks for the scheduler: the next runnable
+  thread in round-robin order runs first.

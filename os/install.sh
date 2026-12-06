@@ -10,8 +10,7 @@
 # MACHINE (trivm, the default, or riscv64) picks the build to install,
 # as `make buildworld TARGET=MACHINE` made it: $O holds its objects, $X
 # is its programs' suffix, $KFILE its kernel. Every machine's kernel
-# goes into a kernel slot (A/B, <sys/boot.h>); what only trivm has
-# (loadable modules, TriLM) is left out on the others.
+# goes into a kernel slot (A/B, <sys/boot.h>).
 # A release image (release/build.py) sets TRINIX_PKG_KEY_NAME, the name
 # the package key gets in /usr/share/pkg/keys (dev by default), and
 # TRINIX_PKG_MIRROR_URL, the mirror /etc/pkg.conf names: then /etc/hosts
@@ -57,8 +56,8 @@ if [ -n "$UPDATE" ]; then                          # write the idle tree, all of
     echo "install: updating base tree $idle (the running one is ${cur:-A})"
 fi
 for d in /usr/bin /usr/sbin /usr/lib /usr/lib/modules /usr/include /usr/src /usr/share /usr/share/doc \
-         /usr/share/doc/examples /usr/share/doc/handbook /usr/share/doc/reference /usr/share/nn \
-         /usr/share/pkg /usr/share/pkg/keys \
+         /usr/share/doc/examples /usr/share/doc/handbook /usr/share/doc/reference /usr/share/man /usr/share/nn \
+         /usr/share/pkg /usr/share/pkg/keys /usr/share/licenses \
          /usr/etc /usr/etc/defaults /usr/etc/rc.d; do
     $T mkdir $IMG $d
 done
@@ -91,17 +90,26 @@ for f in $O/ports/*/*.$X; do
 done
 [ -f $O/ports/dropbear/dbclient.$X ] && put $O/ports/dropbear/dbclient.$X /bin/ssh
 for f in ports/*/install.trinix; do . $f; done     # ports' data files
-# pkg (docs/PKG.md): the program, the release it serves, the keys it trusts
+# pkg (docs/PKG.md): the program, the release it serves, the keys it
+# trusts; sysupdate(8) is pkg under another name (the base's updates)
 put $O/pkg/pkg.$X /bin/pkg
+$T symlink $IMG pkg /usr/bin/sysupdate
 RELEASE=$(cat os/release)
 CODENAME=$(cat os/codename 2>/dev/null || true)       # the release line's name besides its number
-printf 'NAME=trinix\nID=trinix\nVERSION_ID=%s\nVERSION="%s"\nVERSION_CODENAME=%s\nPRETTY_NAME="trinix %s"\nTRINIX_MACHINE=%s\n' \
-    $RELEASE "$RELEASE${CODENAME:+ ($CODENAME)}" "$(echo "$CODENAME" | tr 'A-Z' 'a-z')" \
-    "$RELEASE${CODENAME:+ ($CODENAME)}" $MACHINE > $IMG.osrel
+# the base's version (docs/PKG.md "The base set"): a release's X.Y.Z or
+# X.Y.Z-rc.N ($TRINIX_VERSION: release/build.py), else a development
+# build, X.Y-dev.N (N: the commits, as the kernel's build id counts them)
+VERSION=${TRINIX_VERSION:-$RELEASE-dev.$(git rev-list --count HEAD 2>/dev/null || echo 0)}
+echo "$VERSION" | grep -Eqx "$(echo $RELEASE | sed 's/\./\\./g')(\.[0-9]+(-rc\.[0-9]+)?|-dev\.[0-9]+)" ||
+    { echo "install: version $VERSION is not one of release $RELEASE (X.Y.Z or X.Y.Z-rc.N)" >&2; exit 1; }
+printf 'NAME=trinix\nID=trinix\nVERSION_ID=%s\nVERSION="%s"\nVERSION_CODENAME=%s\nPRETTY_NAME="trinix %s"\nTRINIX_VERSION=%s\nTRINIX_MACHINE=%s\n' \
+    $RELEASE "$VERSION${CODENAME:+ ($CODENAME)}" "$(echo "$CODENAME" | tr 'A-Z' 'a-z')" \
+    "$VERSION${CODENAME:+ ($CODENAME)}" $VERSION $MACHINE > $IMG.osrel
 put $IMG.osrel /usr/lib/os-release
 rm -f $IMG.osrel
 [ -f out/pkg-key.pub ] && put out/pkg-key.pub /usr/share/pkg/keys/${TRINIX_PKG_KEY_NAME:-dev}.pub
 put os/share/doc/welcome /usr/share/doc/welcome
+put os/share/doc/AGENTS.md /usr/share/doc/AGENTS.md
 for f in os/share/doc/examples/*; do put $f /usr/share/doc/examples/$(basename $f); done
 # the documentation: the handbook and the reference (docs/README.md);
 # not the plans and logs, which are the project's history
@@ -111,20 +119,44 @@ for f in docs/OS.md docs/NET.md docs/ISA.md docs/ISA-RV64.md docs/TOOLCHAIN.md d
          docs/TRYTON-MEMORY.md; do
     put $f /usr/share/doc/reference/$(basename $f)
 done
-if [ $MACHINE = trivm ]; then                     # the ternary networks and their programs
+# the manual (man(7)): our pages and the ports' converted ones (make
+# buildworld: out/man), less those a package ships (pkg/recipes)
+for d in man/man[1-9] $OUT/man/man[1-9]; do
+    [ -d $d ] || continue
+    $T mkdir $IMG /usr/share/man/${d##*/}
+    for f in $d/*.md; do
+        grep -q "share/man/${d##*/}/${f##*/} " pkg/recipes/*.recipe && continue
+        put $f /usr/share/man/${d##*/}/${f##*/}
+    done
+done
+# the licenses (licenses/README.md): trinix's, and the text of each
+# component of the base by others (and of a model it offers), as
+# licenses/check.py reads licenses/components; a package carries its own
+python3 -I licenses/check.py --disk $MACHINE > $IMG.lic || { echo "install: licenses/check.py failed"; rm -f $IMG.lic; exit 1; }
+while read src dst; do put "$src" "$dst"; done < $IMG.lic
+rm -f $IMG.lic
+# the ternary networks and their programs, on every machine (on a
+# binary machine libtnn computes through <tern.h>: the same logits,
+# slowly; docs/ARCH-PORT.md "Model files")
 for f in nn/digits.tnn nn/digits-test.txt; do put $f /var/db/nn/$(basename $f); done
 put nn/trilm/trilm.ty /usr/share/nn/trilm.ty      # the programs are the base's;
 put nn/trilm/serve.ty /usr/share/nn/serve.ty      # the weights are data, in /var/db/nn
 # TriLM 99M (`make trilm`, not in git): only into an image with room for
 # it (some 20000 blocks; the default test images have none and skip it).
-# Installed whenever the image lacks it and has
-# room (a disk grown later gets it on the next install), or when the
-# model is newer than the last install.
+# The one host file goes to every machine: tfs put turns its words
+# into trytes on trivm and stores its bytes (BCT words) as they are on
+# a binary TFS, and the loader reads either form (<tnn.h>). Installed
+# whenever the image lacks it and has room (a disk grown later gets it
+# on the next install), or when the model is newer than the last
+# install. $TRINIX_NO_TRILM=1 leaves it out (suites that count free
+# blocks, base sets: it lives outside the tree).
 TLM=$OUT/trilm/trilm99m.tlm
+[ -n "${TRINIX_NO_TRILM:-}" ] && TLM=/nonexistent
 have=0
 [ -f $TLM ] && $T ls $IMG /var/db/nn | grep -q ' trilm99m.tlm$' && have=1
 if [ -f $TLM ] && { [ $have = 0 ] || [ -z "$STAMP" ] || [ ! -f "$STAMP" ] || [ $TLM -nt "$STAMP" ]; }; then
-    need=$(( $(wc -c < $TLM) / 5832 + 500 ))
+    if [ $MACHINE = trivm ]; then need=$(( $(wc -c < $TLM) / 5832 + 500 ))   # host bytes -> trytes -> 2187-tryte blocks
+    else need=$(( $(wc -c < $TLM) / 4096 + 500 )); fi                        # the bytes as they are, 4096-byte blocks
     free=$($T fsck $IMG 2>/dev/null | sed -n 's/.* \([0-9]*\)\/\([0-9]*\) data blocks.*/\2 \1/p' | { read a b; echo $(( ${a:-0} - ${b:-0} )); })
     if [ $have = 1 ] || [ "${free:-0}" -ge $need ]; then
         $T put $IMG $TLM /var/db/nn/trilm99m.tlm
@@ -133,7 +165,6 @@ if [ -f $TLM ] && { [ $have = 0 ] || [ -z "$STAMP" ] || [ ! -f "$STAMP" ] || [ $
     else
         echo "install: TriLM not installed: it needs $need free blocks, the image has ${free:-0}; run ./trinix.sh --disk 59049"
     fi
-fi
 fi
 # the kernel into a slot (the other one, on trial, unless it is there
 # already) and its symbols as /boot/kernel.<slot>.map, which insmod links
@@ -185,7 +216,7 @@ done
 for f in os/etc/*; do
     b=$(basename $f)
     [ -f $f ] || continue
-    case $b in passwd|shadow|group|hostname|profile|rc|rc.conf|crontab|rc.shutdown|rc.local|rc.net|hosts|resolv.conf|pkg.conf) $T ls $IMG /etc | grep -q " $b\$" && continue ;; esac
+    case $b in passwd|shadow|group|hostname|profile|rc|rc.conf|crontab|rc.shutdown|rc.local|rc.net|hosts|resolv.conf|pkg.conf|jail.conf) $T ls $IMG /etc | grep -q " $b\$" && continue ;; esac
     if [ $b = motd ]; then             # the greeting names the release, and the machine but on trivm
         if [ $MACHINE = trivm ]; then sed "s/@RELEASE@/$(cat os/release)/" $f > $IMG.motd
         else sed -e "s/@RELEASE@/$(cat os/release)/" -e "s/on a balanced ternary machine/on $MACHINE/" $f > $IMG.motd; fi

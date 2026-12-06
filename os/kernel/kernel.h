@@ -32,7 +32,7 @@
 #define NBUF    48
 #define PIPESZ  2187                /* a pipe's buffer: one frame */
 #define MAXARG  256                 /* exec: arguments (ARGBUF trytes of strings in all) */
-#define MAXPATH 256
+#define MAXPATH 1024                /* a path (PATH_MAX); a link's buffer, twice it, is a frame */
 
 /* ---- errno ---- */
 #define EPERM 1
@@ -69,12 +69,15 @@
 #define EINTR 4
 #define EDEADLK 35
 #define ENOLCK 37
+#define ENOTSUP 95
 
 /* ---- disk / file system (docs/OS.md "Disk layout") ----
  * TFS in the machine's units: a block is BWORDS words, an inode
  * DINODE_WORDS words, a directory entry an inode number and DIRSIZ
- * characters. On trivm (WORD 3) that is 2187, 81 and 27 trytes, the
- * layout tools/tfscore.h (the host tfs and fsck) reads. */
+ * characters (a name of up to NAMEMAX 255, its NUL, padded to a whole
+ * word). On trivm (WORD 3) that is 2187, 81 and 261 trytes, the
+ * layout tools/tfscore.h (the host tfs and fsck) reads. Programs read a
+ * directory's entries as they are on the disk (<dirent.h>'s readdir). */
 #ifndef BWORDS                      /* the binary TFS: machine.h's */
 #define BWORDS     729              /* words per block */
 #endif
@@ -82,7 +85,7 @@
 #define BOOT_MAGIC 4782969L         /* block 0's word 0 (<sys/boot.h>: BB_MAGIC) */
 #define BOOT_SUPER 6                /* its word with the superblock's block (BB_SUPER) */
 #ifndef FS_MAGIC
-#define FS_MAGIC   1594324L         /* the second inode layout (block trees) */
+#define FS_MAGIC   1594325L         /* the third layout: names of 255 (1594324: 23) */
 #endif
 #define SB_STATE   8                /* superblock word: 1 = clean */
 #define NDIRECT    16
@@ -90,7 +93,8 @@
 #define NLEVELS    3                /* single, double and triple indirect blocks */
 #define DINODE_WORDS 27             /* struct dinode */
 #define IPB        (BWORDS / DINODE_WORDS)  /* inodes per block */
-#define DIRSIZ     24
+#define NAMEMAX    255              /* NAME_MAX: the longest name */
+#define DIRSIZ     ((NAMEMAX + WORD) / WORD * WORD)   /* its field: the NUL, whole words */
 #define DIRENT     (WORD + DIRSIZ)  /* a directory entry: inode number, name */
 #define ROOTINO    1
 #define PROC_INO   1594323L         /* virtual /proc inodes start here */
@@ -98,6 +102,7 @@
 #define T_DIR  1
 #define T_FILE 2
 #define T_DEV  3
+#define T_FIFO 4                    /* a named pipe (fifo.c): no data on disk */
 #define T_SYMLINK 5
 #define T_SOCK 6                    /* a unix-domain socket's name (usock.c): no data */
 #define DEV_CONSOLE 1
@@ -145,6 +150,7 @@ struct inode {
     long mode, uid, gid, mtime;
     long major, minor;
     long addrs[NDIRECT + NLEVELS];
+    struct pipe *fifo;           /* T_FIFO: its pipe while some file has it open */
 };
 
 #define FD_NONE  0
@@ -155,7 +161,9 @@ struct inode {
 struct pipe {
     char *data;                  /* a frame of its own */
     long nread, nwrite;
-    int readopen, writeopen, used;
+    int readopen, writeopen, used;   /* files open for reading, for writing */
+    struct inode *ip;            /* a FIFO's inode (fifo.c), else 0 */
+    long ropens, wopens;         /* a FIFO: openers for reading, for writing, ever (waiting ones too) */
 };
 
 struct file {
@@ -166,6 +174,7 @@ struct file {
     struct pipe *pipe;
     struct socket *sock;         /* FD_SOCKET: net.c */
     long off;
+    long gen;                    /* a FIFO's read end: the writers' opens when it opened with none, else -1 (poll's POLLHUP) */
 };
 
 /* ---- signals ---- */
@@ -188,7 +197,54 @@ struct file {
 #define SIGCHLD 17
 #define SIGCONT 18
 #define SIGSTOP 19
+#define SIGTSTP 20
+#define SIGTTIN 21
+#define SIGTTOU 22
 #define SIGWINCH 28
+/* sigaction's flags and siginfo's codes: the values of <signal.h> */
+#define SA_NOCLDSTOP 1
+#define SA_SIGINFO   4
+#define SA_NODEFER   0x40000000
+#define SA_RESETHAND 0x20000000
+#define SA_RESTART   0x10000000
+#define SAB_NOCLDSTOP 0                 /* their bits, for sig_bit (sigctl.c) */
+#define SAB_SIGINFO   2
+#define SAB_RESTART   28
+#define SAB_RESETHAND 29
+#define SAB_NODEFER   30
+#define SI_USER      0
+#define SI_KERNEL    0x80
+#define SEGV_MAPERR  1
+#define SEGV_ACCERR  2
+#define ILL_ILLOPC   1
+#define ILL_PRVOPC   5
+#define FPE_INTDIV   1
+#define BUS_ADRALN   1
+#define CLD_EXITED   1
+#define CLD_KILLED   2
+#define CLD_DUMPED   3
+#define CLD_STOPPED  5
+#define CLD_CONTINUED 6
+/* ---- jails (jail.c; docs/OS.md "Jails") ---- */
+#define NJAIL 32
+#define JAIL_NAME 32
+#define JAIL_PATH MAXPATH               /* <sys/jail.h>: a jail's path in jail_get (PATH_MAX) */
+#define JAIL_HOST 64
+struct prison {
+    int used, jid;
+    int persist;                 /* stays with no process in it */
+    int dying;                   /* jail_remove: its processes are being killed */
+    int ip4;                     /* 0 inherit the system's network, 1 none */
+    int ntg;                     /* processes in it */
+    char name[JAIL_NAME], host[JAIL_HOST], path[MAXPATH];
+    struct inode *root;          /* the jail's /: `..` never leaves it */
+};
+/* jail_get's record, word for word as <sys/jail.h> has it */
+struct kjailinfo { long jid, ip4, persist, nproc; char name[JAIL_NAME], host[JAIL_HOST], path[JAIL_PATH]; };   /* <sys/jail.h>'s jailinfo */
+
+/* a signal's siginfo_t, field for field as <signal.h> has it (the
+ * handler of SA_SIGINFO gets a copy on its stack) */
+struct ksiginfo { int signo, err, code; long pid, uid, addr; int status; long band, value; };
 
 /* ---- processes ---- */
 #define P_UNUSED   0
@@ -196,6 +252,7 @@ struct file {
 #define P_RUNNING  2
 #define P_SLEEPING 3
 #define P_ZOMBIE   4
+#define P_STOPPED  5                /* only reported (procinfo, /proc): its process is stopped */
 
 /* What the threads of a process share (docs/OS.md "Threads"): the
  * address space, the open files and the working directory, the signal
@@ -213,9 +270,18 @@ struct tgroup {
     struct file *ofile0[NOFILE0];
     char cloexec0[NOFILE0];
     struct inode *cwd;
-    char cwdpath[MAXPATH];
+    char cwdpath[MAXPATH];       /* the cwd's path from root */
+    struct inode *root;          /* chroot (sysproc.c); 0: the file system's root */
+    int nice;                    /* -20..19 (sysproc.c), honoured by schedule() */
+    struct prison *jail;         /* the jail it runs in, 0 the host */
     long sighand[NSIG];          /* 0 default, 1 ignore, else handler */
+    long sigamask[NSIG];         /* sigaction: blocked while the handler runs */
+    long sigaflags[NSIG];        /* sigaction: SA_* */
     long sigtramp;
+    struct vma *vma;             /* memory mappings (mmap.c): a frame of them, 0 none yet */
+    int nvma;
+    long mmap_lo;                /* the lowest mapping's start, 0 when there is none */
+    int stopped, stopsig, waitev; /* job control: stopped (by stopsig); a stop or continue for waitpid */
 };
 
 /* A slot is a thread. pid is the process id, the same for all threads
@@ -224,6 +290,7 @@ struct tgroup {
 struct proc {
     int state, pid, ppid, pgid, killed, exitcode;
     int tid;
+    int jid;                     /* its jail's jid, 0 the host (kept by a zombie too) */
     struct tgroup *tg;           /* 0 for a zombie whose process has ended */
     int tkill;                   /* this thread must leave (exit or exec of a sibling) */
     int fwoken;                  /* woken by FUTEX_WAKE */
@@ -237,9 +304,20 @@ struct proc {
     int restart, timedout;       /* TRAP re-executed / woken by deadline */
     int lkwait;                  /* F_SETLKW: the pid whose lock it waits for (flock.c) */
     long cputicks;               /* timer ticks spent running */
+    long runafter;               /* schedule(): not picked before this tick while others run (nice) */
     struct inode *atbase;        /* set by atbase(fd): base of the next relative lookup */
+    struct inode *fifo_ip;       /* an open of this FIFO waits, counted (fifo.c); 0: none */
+    int fifo_rd;                 /* it waits as a reader (1) or as a writer (0) */
+    long fifo_gen;               /* the other side's opens when the wait began */
     char sigpend[NSIG];
+    struct ksiginfo siginfo[NSIG];   /* who sent each pending signal, and why */
+    char sigmask[NSIG];          /* blocked signals (sigctl.c) */
+    long sysnum;                 /* the system call running (trap.c) */
+    long sigcut;                 /* a signal woke its msleep early: the ms left (signal.c) */
+    long sus_old;                /* sigsuspend: the mask to put back once a signal is taken */
+    int sus;
     long alarm_at;
+    long alarm_itv;              /* ITIMER_REAL's interval, ms (0: one shot) */
     char cmdline[128];
     char exe[MAXPATH];           /* the program file (for core dumps) */
     char name[16];
@@ -265,6 +343,10 @@ char *core_dump(long sig, long cause, long val);
 int sig_core(long sig);
 struct inode *kcreate_file(char *path, long mode, int *err);
 struct inode *kcreate_node(char *path, long type, long mode, int *err);
+struct inode *kcreate_dev(char *path, long major, long minor, long mode, int *err);
+int getpath(long va, char *buf);
+int path_join(char *base, char *arg, char *out);
+extern int nice_any;
 extern int core_dumps, printk_console;
 extern char core_pattern[MAXPATH], khostname[65];
 void klog_putc(int c);
@@ -276,6 +358,7 @@ long fs_free_blocks(void);
 long fs_free_inodes(void);
 extern int root_ro, fs_was_clean;      /* fs.c: mount state */
 void fs_setstate(int clean);
+void fs_order(void);
 int fs_ro_inode(struct inode *ip);
 extern char kbootargs[128];
 /* bootinfo.c: what the firmware handed over (<sys/boot.h>) */
@@ -291,7 +374,7 @@ long fs_tree(void);                     /* the base tree under /usr: 0 A, 1 B, -
 long bootinfo_ok(void);
 void bootinfo_confirm(void);
 long bootinfo_text(char *buf, long max);
-extern long poweroff_code;
+extern long poweroff_code, heartbeat_enabled;
 int files_writing(void);
 long sys_mount(long path, long flags);
 long proc_write(struct inode *ip, int user, long src, long off, long n);
@@ -314,6 +397,7 @@ struct cpu {
     long user, sys, idle_ticks;         /* timer ticks by where they landed */
     long busy, user_m;                  /* busy ticks; their user part in thousandths (/proc/stat) */
     long last_tk, last_uk;              /* this hart's instruction counts at its last tick */
+    long idle_ms, mips_sample_ms, mips_sample_idle, mips_sample_k, mips_x100;
 };
 /* smp.c: zeroing and copying pages without the big lock (see there) */
 struct unlocked { int on, h, blocked, restarted, irq_from_user, namei_err; };
@@ -368,15 +452,15 @@ int arch_irq_from_user(void);
 void arch_fork_frame(struct proc *child, struct proc *parent);
 void arch_exec_frame(struct proc *p, long pc, long sp);
 void arch_thread_frame(struct proc *p, long pc, long sp);
-int arch_sig_push(struct proc *p, int sig, long h);
-int arch_sig_pop(struct proc *p);
+int arch_sig_push(struct proc *p, int sig, long h, long mask, long rs, struct ksiginfo *si);
+int arch_sig_pop(struct proc *p, long *mask, long *rs);
 void arch_core_regs(struct proc *p, long *pc, long *st, long *regs);
 
 /* the machine's texts in /proc: arch/<machine>/mdev.c; it writes them
  * with procfs.c's procfs_put, procfs_putn and procfs_key ("key   : ") */
 void arch_cpuinfo(int part);            /* hart 0: 0 before the generic lines, 1 after */
 void arch_meminfo(void);                /* the last line: the unit */
-void procfs_put(char *s);
+void procfs_put(const char *s);
 void procfs_putn(long v);
 void procfs_key(char *k);
 
@@ -402,6 +486,7 @@ long epoch(void);
 
 /* mem.c */
 void mem_init(long kernel_end);
+void mem_reserve(long base, long size);
 void vm_check_on(void);
 long frame_alloc(void);
 void frame_ref(long f);
@@ -423,6 +508,21 @@ int copyinstr(struct proc *p, char *dst, long va, long max);
 int fetchword(struct proc *p, long va, long *v);
 int stack_fault(struct proc *p, long va);
 
+/* mmap.c: memory mappings in the hole between the heap and the stack */
+long sys_mmap(long num, long a1, long a2, long a3);
+int mm_fault(struct proc *p, long va, int write);
+int mm_in(struct tgroup *g, long va);
+int mm_fork(struct proc *child, struct proc *parent);
+void mm_free(struct tgroup *g);
+
+/* sigctl.c: signal masks, sigsuspend, interval timers, sched_yield */
+long sys_sigctl(long num, long a1, long a2, long a3);
+long sig_maskword(struct proc *p);
+int sig_bit(long m, int s);
+long alarm_due(long now, long ms);    /* now + ms, ms at most about 31 years */
+long sig_suspend(long mask);          /* sigsuspend, pause: wait for a handler */
+void sig_setmask(struct proc *p, long m);
+
 /* proc.c */
 void proc_init(void);
 struct proc *proc_alloc(void);
@@ -435,6 +535,14 @@ void wakeup(long chan);
 void do_exit(int code);
 int do_fork(void);
 int do_wait(long status_va, int nohang);
+int do_waitpid(int pid, long status_va, int options);
+/* job control (proc.c, docs/OS.md "Job control") */
+int proc_parked(struct proc *p);
+void group_stop(struct proc *p, int sig);
+void group_cont(struct proc *p);
+int pgrp_orphaned(int pgid);
+int pgrp_live(int pgid, int sid);
+void call_again(void);
 int do_kill(int pid, int sig);
 void kill_pgrp(int pgid, int sig);
 void timer_tick(void);
@@ -449,11 +557,26 @@ int threads_alone(void);
 void group_sync(struct proc *p);
 void futex_wake_va(long va, long n);
 
+/* jail.c */
+long sys_jail(long num, long a1, long a2, long a3);
+int jailed(void);                     /* the caller runs in a jail */
+int jail_sees(struct proc *p);         /* the caller may see and signal p */
+void jail_fork(struct tgroup *g, struct tgroup *cg);
+void jail_leave(struct tgroup *g);    /* the process ended: one fewer in its jail */
+struct inode *jail_root(void);        /* the caller's jail's /, 0 on the host */
+struct inode *proc_root(void);        /* /proc's directory (procfs.c), 0 none */
+int is_proc(struct inode *ip);        /* /proc or a file in it (procfs.c) */
+int jail_ip4(void);                   /* AF_INET for the caller: 0, or -errno */
+
 /* signal.c */
 void send_sig(struct proc *p, int sig);
+void send_sig_info(struct proc *p, int sig, int code, long pid, long uid, long addr, int status);
+void send_sigchld(struct proc *child, int code, int status);
+int sig_fault(int sig, int code, long addr);
 int deliver_signals(void);
 int sig_pending(struct proc *p);
 long sys_sigaction(long sig, long handler, long tramp);
+long sys_sigaction2(long sig, long act, long old);
 long sys_sigreturn(void);
 void sig_exec_reset(struct proc *p);
 
@@ -467,12 +590,15 @@ int do_exec(char *path, long argv_va, long envp_va);
 /* bio.c */
 struct buf *bread(long blockno);
 void bwrite(struct buf *b);
+void bflush_init(void);
+long bflush(void);
 void brelse(struct buf *b);
 long getword(char *p);
 void putword(char *p, long v);
 
 /* fs.c */
 void fs_init(void);
+void fs_grow_root(long sbno, long blocks);
 struct inode *iget(long inum);
 struct inode *idup(struct inode *ip);
 void iput(struct inode *ip);
@@ -485,7 +611,8 @@ struct inode *namei_nofollow(char *path);
 struct inode *nameiparent(char *path, char *name);
 struct inode *dirlookup(struct inode *dp, char *name, long *poff);
 int dirlink(struct inode *dp, char *name, long inum);
-int dir_isempty(struct inode *dp);
+long sys_unlink(long pva);
+long sys_rename(long ova, long nva);
 void itrunc(struct inode *ip);
 int itrunc_to(struct inode *ip, long len);
 int permitted(struct inode *ip, int want);
@@ -511,6 +638,15 @@ extern long maxlocks, nlocks;
 long file_read(struct file *f, long va, long n);
 long file_write(struct file *f, long va, long n);
 int pipe_alloc(struct file **rf, struct file **wf);
+struct pipe *pipe_new(int *err);
+void pipe_drop(struct pipe *p, int r, int w);
+long pipe_poll(struct file *f);
+long flock_file(struct file *f, long op);               /* flock.c: flock() */
+void flock_release(struct file *f);
+/* fifo.c: named pipes */
+long fifo_attach(struct file *f, struct inode *ip);
+void fifo_cancel(struct proc *p);
+long sys_mknod(long path, long mode, long dev);
 /* net.c: the network core (net.h has the rest, for modules) */
 long sys_socketcall(long call, long va);
 long sock_read(struct file *f, long va, long n);
@@ -538,9 +674,11 @@ struct tty {
     int fg, sid;                         /* foreground process group, session (0: none) */
     long ws[4];                          /* rows, cols, xpixel, ypixel (pty) */
     int used, slaves, slave_seen;        /* pty: master open, slave files open, one was */
+    int jid;                             /* pty: the jail that opened its master (0 the host) */
     char out[TTY_OUT];                   /* pty: output for the master */
     long ohead, otail;
     int inb[4], ninb;                    /* master writes: a UTF-8 sequence cut short */
+    int chars;                           /* pty master: characters as they are, not UTF-8 (TIOCSCHARS) */
     int outb[4], noutb;                  /* master reads: bytes of a character left */
 };
 extern struct tty ttys[NPTY + 1];
