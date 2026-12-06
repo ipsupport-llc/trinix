@@ -1,12 +1,2 @@
-# /etc/rc.net - the network, run by init before /etc/rc (docs/NET.md).
-# IPv4 and the NIC driver are built in on RV64 and modules on trivm.
-if [ -f /lib/modules/inet4.o ]; then
-    insmod inet4 >/dev/null
-    insmod tnic >/dev/null 2>&1 || exit 0
-fi
-# Without an emulated NIC only the loopback device is available.
-if ifconfig eth0 >/dev/null 2>&1; then
-    ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
-    route add default 10.0.2.2
-fi
-# init starts enabled services from /etc/rc.d after this file.
+# Local network startup hook. Set interface policy in /etc/rc.conf.
+. /etc/defaults/rc.net

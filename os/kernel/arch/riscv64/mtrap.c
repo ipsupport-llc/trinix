@@ -22,11 +22,11 @@
 #include "../../kernel.h"
 
 #ifdef __riscv
+#include "board.h"
 
 /* entry.tas: per hart, the frame whose f registers it holds; the harts'
  * structs; whether the SBI firmware started the kernel */
-extern long rv_fp_owner[NCPU], rv_harts[2 * NCPU], rv_sbi_present;
-long rv_sbi(long ext, long fid, long a0, long a1, long a2);
+extern long rv_fp_owner[NCPU], rv_harts[2 * NCPU];
 void rv_clear_ssip(void);
 void ap_entry(void);
 
@@ -38,6 +38,8 @@ static void fp_forget(struct proc *p)
 /* ---- harts, through SBI ---- */
 #define SBI_EXT_HSM 0x48534DL
 #define SBI_EXT_IPI 0x735049L
+#define SBI_EXT_RFENCE 0x52464e43L
+#define SBI_EXT_TIME 0x54494d45L
 
 /* leaving for user mode with frame tf: trap_entry finds this hart's
  * struct in its x0 slot, and the frame in sscratch */
@@ -50,7 +52,9 @@ void rv_set_frame(long tf)
 /* bring hart h into the kernel: an IPI, a supervisor software interrupt there */
 void rv_ipi(long h)
 {
-    if (rv_sbi_present && h >= 0 && h < NCPU) rv_sbi(SBI_EXT_IPI, 0, 1L << h, 0, 0);
+    if (!rv_sbi_present || h < 0 || h >= NCPU) return;
+    if (rv_board) rv_sbi(SBI_EXT_IPI, 0, 1, rv_hw.hart[h], 0, 0);
+    else rv_sbi(SBI_EXT_IPI, 0, 1L << h, 0, 0, 0);
 }
 
 /* start hart h at ap_entry with its kernel stack top (smp_start) */
@@ -59,8 +63,21 @@ void rv_start_hart(long h, long top)
     if (!rv_sbi_present || h <= 0 || h >= NCPU) return;
     rv_harts[2 * h] = top;
     rv_harts[2 * h + 1] = h;
-    long err = rv_sbi(SBI_EXT_HSM, 0, h, (long)ap_entry, (long)&rv_harts[2 * h]);
+    long id = rv_board ? rv_hw.hart[h] : h;
+    long err = rv_sbi(SBI_EXT_HSM, 0, id, (long)ap_entry, (long)&rv_harts[2 * h], 0);
     if (err) kprintf("smp: hart %ld did not start (SBI error %ld)\n", h, err);
+}
+
+/* RFENCE completes before the caller can reuse the unmapped frames. */
+int rv_tlb_remote(long mask)
+{
+    if (!rv_board) return 0;
+    if (!mask) return 1;
+    rv_io_fence();                     /* publish the PTE writes before the remote fence */
+    for (int h = 0; h < rv_hw.nharts; h++)
+        if ((mask & (1L << h)) && rv_sbi(SBI_EXT_RFENCE, 1, 1, rv_hw.hart[h], 0, -1))
+            panic("SBI remote SFENCE.VMA failed");
+    return 1;
 }
 
 /* the frame's floating point as after a reset: zeros, FS Initial */
@@ -106,13 +123,30 @@ void rv_kfault(void)
 /* ---- the timer: mtime counts at 10 MHz on trivm's RV64 core ---- */
 #define MTIME_PER_MS 10000
 static long tick_mt, next_mt[NCPU];                  /* each hart's next tick */
+static long sd_mt[NCPU];                            /* optional DAT0 recheck */
+
+static void set_timer(long h)
+{
+    long next = next_mt[h];
+    if (sd_mt[h] && sd_mt[h] < next) next = sd_mt[h];
+    if (!rv_board || rv_hw.sstc[h]) rv_set_stimecmp(next);
+    else if (rv_sbi(SBI_EXT_TIME, 0, next, 0, 0, 0)) panic("SBI set_timer failed");
+}
+
+void rv_sd_timer(int on)
+{
+    long h = arch_hartid();
+    if (!on && !sd_mt[h]) return;
+    sd_mt[h] = on ? rv_time() + rv_hw.timebase / 1000 : 0;
+    set_timer(h);
+}
 
 void arch_timer_start(long ms)
 {
     long h = arch_hartid();
-    tick_mt = ms * MTIME_PER_MS;
+    tick_mt = rv_board ? ms * rv_hw.timebase / 1000 : ms * MTIME_PER_MS;
     next_mt[h] = rv_time() + tick_mt;
-    rv_set_stimecmp(next_mt[h]);
+    set_timer(h);
 }
 
 /* the timer when it is due, then an IPI, then (hart 0, which takes the
@@ -120,19 +154,24 @@ void arch_timer_start(long ms)
 long arch_irq_pending(void)
 {
     long h = arch_hartid();
-    if (tick_mt && next_mt[h] && rv_time() >= next_mt[h]) return IRQ_TIMER;
+    long now = rv_time();
+    if (sd_mt[h] && now >= sd_mt[h]) {
+        sd_mt[h] = 0;
+        set_timer(h);
+    }
+    if (tick_mt && next_mt[h] && now >= next_mt[h]) return IRQ_TIMER;
     if (rv_sip() & 2) return IRQ_IPI;
-    return h == 0 ? MMIO(R_IPEND) : 0;
+    return h != 0 ? 0 : rv_board ? rv_board_irq_pending() : MMIO(R_IPEND);
 }
 
 void arch_irq_ack(long n)
 {
     if (n == IRQ_IPI) { rv_clear_ssip(); return; }
-    if (n != IRQ_TIMER) { MMIO(R_IACK) = n; return; }
+    if (n != IRQ_TIMER) { if (!rv_board) MMIO(R_IACK) = n; return; }
     long h = arch_hartid(), now = rv_time();
     next_mt[h] += tick_mt;
     if (next_mt[h] <= now) next_mt[h] = now + tick_mt;   /* ticks missed: no burst */
-    rv_set_stimecmp(next_mt[h]);
+    set_timer(h);
 }
 
 /* did the interrupt come from user mode? sstatus.SPP in the frame */
@@ -168,18 +207,25 @@ void arch_thread_frame(struct proc *p, long pc, long sp)
     fp_forget(p);
 }
 
-/* enter handler h for sig: the whole frame, f registers included, goes
- * on the user stack (16-aligned), a0 = sig, and the handler returns into
- * the process's trampoline (libc's __sigtramp), which calls sigreturn
- * with sp back at the frame. The handler starts with fresh f registers.
- * -1: the stack cannot take it. */
-int arch_sig_push(struct proc *p, int sig, long h)
+/* enter handler h for sig: the whole frame, f registers included, at
+ * sp (16-aligned), above it the signal mask to restore (a word), the
+ * call to make again (rs: its number, 0 none) and the siginfo; a0 = sig, a1 = &siginfo, a2 = a context of 0. The handler
+ * returns into the process's trampoline (libc's __sigtramp), which calls
+ * sigreturn with sp back at the frame. It starts with fresh f
+ * registers. -1: the stack cannot take it. */
+#define SIW ((long)((sizeof(struct ksiginfo) + WORD - 1) / WORD))
+int arch_sig_push(struct proc *p, int sig, long h, long mask, long rs, struct ksiginfo *si)
 {
-    long sp = (p->tf[TF_SP] - TF_WORDS * WORD) / 16 * 16;
+    long sp = (p->tf[TF_SP] - (TF_WORDS + 2 + SIW) * WORD) / 16 * 16;
+    long sv = sp + (TF_WORDS + 2) * WORD, extra[2] = { mask, rs };
     p->tf[0] = 0;                     /* x0, not the hart's struct, on the user's stack */
-    if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0) return -1;
+    if (copyout(p, sp, (char *)p->tf, TF_WORDS * WORD) < 0 ||
+        copyout(p, sp + TF_WORDS * WORD, (char *)extra, sizeof extra) < 0 ||
+        copyout(p, sv, (char *)si, sizeof *si) < 0) return -1;
     p->tf[TF_SP] = sp;
     p->tf[TF_A0] = sig;
+    p->tf[TF_A0 + 1] = sv;
+    p->tf[TF_A0 + 2] = 0;
     p->tf[TF_RA] = p->tg->sigtramp;
     p->tf[TF_PC] = h;
     p->tf[TF_ST] = SSTATUS_SPIE + SSTATUS_FS_INITIAL;
@@ -187,12 +233,14 @@ int arch_sig_push(struct proc *p, int sig, long h)
     return 0;
 }
 
-/* sigreturn: the frame is at sp. sstatus never comes from user memory;
- * the f registers and fcsr do */
-int arch_sig_pop(struct proc *p)
+/* sigreturn: the frame is at sp, the mask and rs above it. sstatus
+ * never comes from user memory; the f registers and fcsr do */
+int arch_sig_pop(struct proc *p, long *mask, long *rs)
 {
-    long saved[TF_WORDS];
-    if (copyin(p, (char *)saved, p->tf[TF_SP], TF_WORDS * WORD) < 0) return -1;
+    long saved[TF_WORDS + 2];
+    if (copyin(p, (char *)saved, p->tf[TF_SP], (TF_WORDS + 2) * WORD) < 0) return -1;
+    *mask = saved[TF_WORDS];
+    *rs = saved[TF_WORDS + 1];
     for (int i = 1; i <= TF_PC; i++) p->tf[i] = saved[i];
     for (int i = TF_FCSR; i < TF_WORDS; i++) p->tf[i] = saved[i];
     p->tf[TF_ST] = SSTATUS_SPIE + SSTATUS_FS_CLEAN;

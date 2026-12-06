@@ -1,5 +1,6 @@
 /* bio.c - block buffer cache. Write-through: bwrite() hits the disk at
- * once, so the file system is consistent whenever the kernel is idle. */
+ * once, so dependent writes reach it in order (fs_order marks the points);
+ * bflush() asks the host to put it on its own disk. */
 #include "kernel.h"
 
 static struct buf bufs[NBUF];
@@ -21,11 +22,31 @@ static void unhash(struct buf *b)
     b->hnext = 0;
 }
 
-long getword(char *p) { return *(long *)p; }
-void putword(char *p, long v) { *(long *)p = v; }
+long getword(char *p)
+{
+#ifdef __riscv
+    if ((long)p % WORD) {
+        long v;
+        kmemcpy(&v, p, WORD);
+        return v;
+    }
+#endif
+    return *(long *)p;
+}
+
+void putword(char *p, long v)
+{
+#ifdef __riscv
+    if ((long)p % WORD) { kmemcpy(p, &v, WORD); return; }
+#endif
+    *(long *)p = v;
+}
 
 static void disk(long op, struct buf *b)
 {
+    /* The caller's reference pins b through completion. On SD the
+     * suspended filesystem operation also keeps other callers out of
+     * the cache, including hash hits on a read that is still filling b. */
     if (arch_disk_io(op, b->blockno, b->data) != 0) {
         kprintf("disk error on block %ld\n", b->blockno);
         panic("disk");
@@ -60,6 +81,33 @@ struct buf *bread(long blockno)
 }
 
 void bwrite(struct buf *b) { disk(DISK_WRITE, b); }
+
+/* sync and fsync (docs/OS.md "sync"): every write is with the emulator
+ * already, which hands it to the image file; the disk's flush makes the
+ * host write the image to its own disk. An emulator older than the
+ * command refuses it (status -1): fs_init asks once, and without it a
+ * flush is done at once. A flush the host could not make (-2) shows
+ * that the command is there: such a failure at boot disables nothing */
+static int can_flush;
+
+void bflush_init(void) { can_flush = arch_disk_flush() != -1; }
+
+long bflush(void)
+{
+    if (!can_flush) return 0;
+    return arch_disk_flush() == 0 ? 0 : -EIO;
+}
+
+/* An ordering point between dependent metadata writes. They already
+ * reach the disk in program order: bwrite() is write-through, and the
+ * emulator hands each sector to the host OS at once, so a guest power
+ * loss or a killed emulator keeps the order. Only a crash of the host
+ * itself could reorder them, and asking it to sync here (F_FULLFSYNC on
+ * macOS) at every directory change doubled the os suite's time; the
+ * host sync stays at sync(2), unmount and halt (bflush). */
+void fs_order(void)
+{
+}
 
 void brelse(struct buf *b)
 {

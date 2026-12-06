@@ -90,7 +90,18 @@ static Node *small_stmt(void)
         n->a = p_testlist();
         return n;
     }
-    if (p_iskw("nonlocal") || p_iskw("yield"))
+    if (p_accept("nonlocal")) {
+        n = mknode(N_NONLOCAL, ln);
+        Node *tl = 0;
+        do {
+            Node *x = mknode(N_NAME, p_line());
+            x->s = p_name();
+            if (tl) tl->next = x; else n->a = x;
+            tl = x;
+        } while (p_accept(","));
+        return n;
+    }
+    if (p_iskw("yield"))
         err(ln, "'%s' is not in Tryton v1", p_cur()->s);
     Node *e = p_testlist();
     if (p_isop(":")) {
@@ -229,7 +240,7 @@ static Node *stmt(void)
         n = mknode(N_WHILE, ln);
         n->a = p_test();
         n->b = block();
-        if (p_iskw("else")) err(p_line(), "while ... else is not in Tryton v1%s", "");
+        if (p_accept("else")) n->d = block();
         return n;
     }
     if (p_accept("for")) {
@@ -244,7 +255,7 @@ static Node *stmt(void)
         p_expect("in");
         n->b = p_testlist();
         n->c = block();
-        if (p_iskw("else")) err(p_line(), "for ... else is not in Tryton v1%s", "");
+        if (p_accept("else")) n->d = block();
         return n;
     }
     if (p_accept("def")) {
@@ -252,13 +263,15 @@ static Node *stmt(void)
         n->s = p_name();
         p_expect("(");
         Node *tl = 0;
+        int sawdef = 0;
         while (!p_isop(")")) {
             if (p_isop("*") || p_isop("**") || p_isop("/")) err(p_line(), "*args, **kwargs and / are not in Tryton v1%s", "");
             Node *p = mknode(N_PARAM, p_line());
             p->s = p_name();
             if (!p_accept(":")) err(p->line, "parameter '%s' needs a type annotation (e.g. x: int)", p->s);
             p->ann = p_expr_bor();
-            if (p_isop("=")) err(p->line, "default values are not in Tryton v1 (parameter '%s')", p->s);
+            if (p_accept("=")) { p->b = p_test(); sawdef = 1; }
+            else if (sawdef) err(p->line, "parameter without a default follows parameter with a default%s", "");
             if (tl) tl->next = p; else n->a = p;
             tl = p;
             if (!p_accept(",")) break;

@@ -2,7 +2,7 @@
 # tests/ssh/run.sh - ssh into trinix from the host (ports/dropbear):
 # dropbear started at boot (/etc/rc.d, enabled by tests/lib/rc.conf),
 # the emulator forwarding a free host port to guest port 22, the host's
-# own ssh, scp and ssh-keygen. Key login as root (commands, exit
+# own OpenSSH 10, scp and ssh-keygen. Key login as root (commands, exit
 # status, stdin), an interactive shell on a pty (tests/ssh/ssh_pty.py:
 # size and resize, line editing, ^C, top,
 # vi, UTF-8), password login as user (SHA-512-crypt, checked against
@@ -17,7 +17,7 @@ riscv64) O=out/test-rv64ssh; emu="-m rv64 --no-host-calls"; bios=out/riscv64/bio
 *) exit 2 ;;
 esac
 O=${TEST_SSH_OUT:-$O}
-case $O in /*) D=$O.img ;; *) D=$PWD/$O.img ;; esac   # absolute: the pkill below must not hit another checkout's guest
+case $O in /*) D=$O.img ;; *) D=$PWD/$O.img ;; esac
 rm -rf $O
 mkdir -p $O
 fail=0
@@ -42,7 +42,7 @@ SSH_WAIT=300                                    # a wait of ssh_pty.py, for a lo
 export SSH_WAIT
 
 # the guest: wait until dropbear listens, then until the host is done
-printf '%s\n' 'while ! netstat | grep -q "[*]:22 "; do sleep 1; done; echo SSHD""-READY' \
+printf '%s\n' 'i=0; while [ "$i" -lt 300 ]; do if netstat | grep -q "[*]:22 "; then echo SSHD""-READY; break; fi; sleep 1; i=$((i+1)); done' \
     '?^SSHD-READY' '?^SSH-TESTS-DONE' 'shutdown 0' |
     TRIVM_FORWARDS=$O/fwd timeout 900 python3 -I tests/lib/drive.py -t 800 -- out/trivm $emu -n -N 0:22 -d $D $bios > $O/console.log 2>&1 &
 guest=$!
@@ -57,18 +57,46 @@ while ! grep -q "^SSHD-READY" $O/console.log 2>/dev/null; do
     sleep 1; i=$((i + 1))
     if [ $i -ge 300 ] || ! kill -0 $guest 2>/dev/null; then
         echo "FAIL dropbear did not start (console $O/console.log)"
-        kill $guest 2>/dev/null; pkill -f "trivm.*$D" 2>/dev/null
+        kill "$guest" 2>/dev/null
         exit 1
     fi
 done
-ms() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
+ms() { python3 -I -c 'import time; print(time.monotonic_ns() // 1_000_000)'; }
 
-# key login, a command (the exec channel)
-t0=$(ms)
-got=$(timeout 120 $SSH root@127.0.0.1 'echo hi from $(uname -n); id' 2>&1)
-t1=$(ms)
-echo "$got" | grep -q "^hi from trinix" && echo "$got" | grep -q "uid=0(root)" \
-    && ok "key login, a command ($((t1 - t0)) ms with the handshake)" || bad "key login: $got"
+# Time login through the exec channel and verify the KEX in the debug log.
+check_kex() {
+    expected=$1
+    shift
+    log=$O/$expected.log
+    t0=$(ms)
+    got=$(LC_ALL=C timeout 120 ssh -v $OPTS -i "$O/id" -p "$PORT" "$@" \
+        root@127.0.0.1 'echo hi from $(uname -n); id' 2>"$log")
+    rc=$?
+    t1=$(ms)
+    if [ "$rc" -eq 0 ] &&
+        printf '%s\n' "$got" | grep -q "^hi from trinix" &&
+        printf '%s\n' "$got" | grep -q "uid=0(root)" &&
+        tr -d '\r' < "$log" | grep -Fxq "debug1: kex: algorithm: $expected" &&   # ssh -v ends its lines with CR LF
+        ! grep -qi 'not using a post-quantum key exchange' "$log"; then
+        ok "$expected key login, a command ($((t1 - t0)) ms with the handshake)"
+    else
+        bad "$expected key login (log $log; rc=$rc; got: $(printf %s "$got" | tr "\n" "|" | cut -c1-160))"
+        tail -15 "$log"
+    fi
+}
+
+# what the host's OpenSSH can do decides what is checked: ML-KEM from 9.9,
+# sntrup761 under its @openssh.com name before 9.9 (dropbear has both)
+HOSTKEX=$(ssh -Q kex 2>/dev/null)
+has_kex() { printf '%s\n' "$HOSTKEX" | grep -Fxq "$1"; }
+if has_kex mlkem768x25519-sha256; then
+    check_kex mlkem768x25519-sha256
+else
+    echo "     skip mlkem768x25519-sha256: the host's ssh ($(ssh -V 2>&1)) lacks it"
+fi
+for k in sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+    if has_kex $k; then check_kex $k -o KexAlgorithms=$k; break; fi
+done
 timeout 120 $SSH root@127.0.0.1 'exit 7' > /dev/null 2>&1
 [ $? -eq 7 ] && ok "exit status" || bad "exit status"
 got=$(printf 'line one\nline two\n' | timeout 120 $SSH root@127.0.0.1 'wc -l' 2>&1)
@@ -99,6 +127,9 @@ cat > $O/pty.txt <<EOF
 ?command not found
 >echo привет, мир\r
 ?^привет, мир
+>TERM=xterm screen -q sh -c 'echo в скрине: при""вет; sleep 3'\r
+?в скрине: привет
+?# $
 >sh -c 'echo start""ed; sleep 100'\r
 ?^started
 >\x03
@@ -121,6 +152,8 @@ cat > $O/pty.txt <<EOF
 ?# $
 >cat /tmp/v.txt\r
 ?^hello from vi
+>who\r
+?^root +pts/[0-9]+ .*\(.+\)$
 >passwd\r
 ?New password:
 >root-$PW\r
@@ -134,8 +167,13 @@ t0=$(ms)
 timeout 300 python3 -I tests/ssh/ssh_pty.py $O/pty.txt -- $SSH -tt root@127.0.0.1 > $O/pty.log 2>&1
 rc=$?
 t1=$(ms)
-[ $rc -eq 0 ] && ok "interactive shell: size, resize, line editing, UTF-8, ^C, top, vi, passwd ($((t1 - t0)) ms)" \
+[ $rc -eq 0 ] && ok "interactive shell: size, resize, line editing, UTF-8 (also through screen), ^C, top, vi, who, passwd ($((t1 - t0)) ms)" \
     || { bad "interactive shell (log $O/pty.log)"; tail -5 $O/pty.log; }
+# its login record (who showed it above) is dead once it ended: dropbear
+# writes that as the session closes, which may be a moment after ssh exits
+got=$(timeout 120 $SSH root@127.0.0.1 'i=0; while who | grep -q pts/ && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    echo "live $(who | grep -c pts/) dead $(who -d | grep -c pts/)"' 2>&1)
+echo "$got" | grep -Eq "^live 0 dead [1-9]" && ok "who: the ended pty session's record is dead" || bad "who after the pty session: $got"
 
 # password login as root, with the password passwd set in the session above
 cat > $O/pwroot.txt <<EOF
@@ -185,7 +223,6 @@ cmp -s $O/up.txt $O/down.txt && ok "scp -O up and down ($(wc -c < $O/up.txt | tr
 if ! timeout 120 $SSH root@127.0.0.1 'echo SSH-TESTS""-DONE > /dev/console' > /dev/null 2>&1; then
     bad "could not signal the guest to shut down"
     kill "$guest" 2>/dev/null
-    pkill -f "trivm.*$D" 2>/dev/null
 fi
 wait $guest
 grep -q "trinix: shutdown" $O/console.log || bad "guest shutdown (console $O/console.log)"

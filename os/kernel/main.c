@@ -1,5 +1,6 @@
 /* main.c - trinix kernel start-up, console output, small helpers. */
 #include "kernel.h"
+#include <limits.h>
 #include "version.h"            /* TRINIX_RELEASE: os/release */
 
 extern char _end[];
@@ -156,7 +157,46 @@ void safestrcpy(char *dst, char *src, long n)
 }
 
 long clock_ms(void) { return arch_clock_ms(); }
-long epoch(void) { return arch_epoch(); }
+/* Realtime is an epoch timestamp anchored to the monotonic clock.
+ * The big kernel lock covers reads and changes of all three words. */
+static long wall_sec, wall_nsec, wall_ms;
+long wallclock;                       /* the machine supplied wall time at boot */
+
+static void realtime(long *ts)
+{
+    long elapsed = clock_ms() - wall_ms;
+    ts[1] = wall_nsec + elapsed % 1000 * 1000000;
+    long advance = elapsed / 1000 + ts[1] / 1000000000;
+    ts[1] %= 1000000000;
+    if (wall_sec > LONG_MAX - advance) {
+        ts[0] = LONG_MAX;
+        ts[1] = 999999999;
+    } else ts[0] = wall_sec + advance;
+}
+
+long epoch(void)
+{
+    long ts[2];
+    realtime(ts);
+    return ts[0];
+}
+
+long sys_realtime(long set, long addr, long usec)
+{
+    long ts[2];
+    if (set && (cur->uid || jailed())) return -EPERM;
+    if (!addr) return -EFAULT;
+    if (!set) {
+        realtime(ts);
+        return copyout(cur, addr, (char *)ts, sizeof ts) < 0 ? -EFAULT : 0;
+    }
+    if (copyin(cur, (char *)ts, addr, sizeof ts) < 0) return -EFAULT;
+    if (ts[1] < 0 || ts[1] >= (usec ? 1000000 : 1000000000)) return -EINVAL;
+    wall_ms = clock_ms();
+    wall_sec = ts[0];
+    wall_nsec = usec ? ts[1] * 1000 : ts[1];
+    return 0;
+}
 
 /* the classic delay-loop calibration: count empty loops for 100 ms */
 static void calibrate(void)
@@ -205,6 +245,9 @@ void kmain(void)
 {
     bkl_lock();                       /* dropped by smp_exit on the way to user mode */
     bootinfo_init();                  /* out of page 0 before memory is handed out */
+    wall_sec = arch_epoch();            /* zero on boards without a wall clock */
+    wall_ms = clock_ms();
+    wallclock = wall_sec != 0;
     smp_init();                       /* the harts bootinfo counted */
     logo();
     kprintf("trinix " TRINIX_RELEASE " - " OS_BANNER "\n");
@@ -220,6 +263,9 @@ void kmain(void)
     random_init();
     net_init();                       /* lo; the rest of the network is modules */
     user_init();
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+    rv_sd_start();
+#endif
     smp_start();
     arch_timer_start(TICK_MS);
     schedule();

@@ -15,16 +15,18 @@ int root_ro = 1, fs_was_clean;
 
 void fs_setstate(int clean)
 {
+    if (clean) fs_order();
     struct buf *b = bread(sbno);
     b->data[SB_STATE] = clean;
     bwrite(b);
     brelse(b);
+    fs_order();
 }
 
 /* a disk file whose change the read-only root forbids */
 int fs_ro_inode(struct inode *ip)
 {
-    return root_ro && ip->inum < PROC_INO && ip->type != T_DEV;
+    return root_ro && ip->inum < PROC_INO && ip->type != T_DEV && ip->type != T_FIFO;
 }
 
 /* the base tree under /usr (docs/OS.md "The base: trees A and B"):
@@ -35,11 +37,13 @@ static long tree_ino, tree_of;
 
 void fs_init(void)
 {
+    bflush_init();                     /* does the disk take the flush command (bio.c) */
     struct buf *b = bread(0);
     long *boot = b->data;
     if (boot[0] != BOOT_MAGIC) panic("no boot block");
     sbno = boot[BOOT_SUPER];
     if (boot[BB_VER] == BB_VERSION) {
+        bootinfo_match_external_slot(boot);
         long s = bootinfo_slotnum();
         tree_of = boot[BB_TREE + (s >= 0 ? s : boot[BB_ACTIVE] == 1)] == 1;
     }
@@ -49,6 +53,7 @@ void fs_init(void)
     fs_was_clean = b->data[SB_STATE] == 1;
     brelse(b);
     if (sb.magic != FS_MAGIC) panic("bad superblock");
+    if (fs_was_clean) fs_grow_root(sbno, arch_disk_blocks());
     kprintf("  root fs: %ld blocks, %ld inodes, %s, mounted read-only\n", sb.nblocks, sb.ninodes,
             fs_was_clean ? "clean" : "NOT CLEAN (needs fsck)");
     struct inode *root = iget(ROOTINO), *sys = dirlookup(root, "system", 0), *t = 0;
@@ -72,7 +77,7 @@ long fs_tree(void) { return tree_ino ? tree_of : -1; }
  * so freed blocks are still found first. */
 static long brotor;
 
-static long balloc(void)
+static long balloc(int metadata)
 {
     long start = brotor >= sb.datastart && brotor < sb.nblocks ? brotor : sb.datastart;
     for (int pass = 0; pass < 2; pass++) {
@@ -92,6 +97,7 @@ static long balloc(void)
                 kmemset((char *)z->data, 0, BSIZE);
                 bwrite(z);
                 brelse(z);
+                if (metadata) fs_order();  /* a new directory block or indirect table contains zeros */
                 return blk;
             }
             brelse(b);
@@ -184,6 +190,7 @@ struct inode *iget(long inum)
     struct inode *ip = empty;
     ip->inum = inum;
     ip->ref = 1;
+    ip->fifo = 0;
     if (inum >= PROC_INO) { proc_fill(ip); return ip; }
     struct buf *b = bread(sb.inodestart + inum / IPB);
     struct dinode *d = dino(b, inum);
@@ -232,34 +239,58 @@ static void free_tree(long b, int level)
     bfree(b);
 }
 
-/* keep the file blocks below keep in the tree at b, whose first block is
- * first; returns b, or 0 when nothing of it is left */
-static long cut_tree(long b, int level, long first, long keep)
+/* Detach whole subtrees before freeing any of their blocks. A crash
+ * between the pointer write and the bitmap write can only leak space. */
+static void cut_tree(long b, int level, long keep)
 {
-    if (first >= keep) { free_tree(b, level); return 0; }
-    if (level == 0) return b;
+    long step = span(level - 1);
+    long first = (keep + step - 1) / step;
     struct buf *t = bread(b);
+    long removed[NINDIRECT];
     int dirty = 0;
-    for (int i = 0; i < NINDIRECT; i++) {
-        if (!t->data[i]) continue;
-        long r = cut_tree(t->data[i], level - 1, first + i * span(level - 1), keep);
-        if (r != t->data[i]) { t->data[i] = r; dirty = 1; }
+    for (long i = first; i < NINDIRECT; i++) {
+        removed[i] = t->data[i];
+        if (removed[i]) { t->data[i] = 0; dirty = 1; }
     }
-    if (dirty) bwrite(t);
+    if (dirty) {
+        bwrite(t);
+        fs_order();
+        for (long i = first; i < NINDIRECT; i++)
+            if (removed[i]) free_tree(removed[i], level - 1);
+    }
+    long rest = keep % step;
+    if (rest && t->data[keep / step]) cut_tree(t->data[keep / step], level - 1, rest);
     brelse(t);
-    return b;
 }
 
-/* keep the first keep blocks of a file */
-static void cut_blocks(struct inode *ip, long keep)
+/* Publish the new size and detach root pointers before releasing their blocks. */
+static void cut_blocks(struct inode *ip, long len)
 {
-    for (long n = keep; n < NDIRECT; n++)
-        if (ip->addrs[n]) { bfree(ip->addrs[n]); ip->addrs[n] = 0; }
-    long first = NDIRECT;
-    for (int level = 1; level <= NLEVELS; level++) {
-        long *slot = &ip->addrs[NDIRECT + level - 1];
-        if (*slot) *slot = cut_tree(*slot, level, first, keep);
+    long keep = (len + BSIZE - 1) / BSIZE, first = 0;
+    long removed[NDIRECT + NLEVELS];
+    int dirty = 0;
+    for (int i = 0; i < NDIRECT + NLEVELS; i++) {
+        int level = i < NDIRECT ? 0 : i - NDIRECT + 1;
+        removed[i] = 0;
+        if (ip->addrs[i] && first >= keep) {
+            removed[i] = ip->addrs[i];
+            ip->addrs[i] = 0;
+            dirty = 1;
+        }
         first += span(level);
+    }
+    ip->size = len;
+    iupdate(ip);
+    if (dirty) {
+        fs_order();
+        for (int i = 0; i < NDIRECT + NLEVELS; i++)
+            if (removed[i]) free_tree(removed[i], i < NDIRECT ? 0 : i - NDIRECT + 1);
+    }
+    first = NDIRECT;
+    for (int level = 1; level <= NLEVELS; level++) {
+        long b = ip->addrs[NDIRECT + level - 1], end = first + span(level);
+        if (b && first < keep && keep < end) cut_tree(b, level, keep - first);
+        first = end;
     }
 }
 
@@ -267,8 +298,6 @@ void itrunc(struct inode *ip)
 {
     if (ip->inum >= PROC_INO || ip->type == T_DEV) return;
     cut_blocks(ip, 0);
-    ip->size = 0;
-    iupdate(ip);
 }
 
 /* set a file's length: shrink frees whole blocks past the end, grow
@@ -279,7 +308,7 @@ int itrunc_to(struct inode *ip, long len)
     if (len == 0) { itrunc(ip); return 0; }
     if (len > MAXFILEBLOCKS * (long)BSIZE) return -EFBIG;
     if (len < ip->size) {
-        cut_blocks(ip, (len + BSIZE - 1) / BSIZE);
+        cut_blocks(ip, len);
         /* zero the tail of the last kept block so a later grow reads zeros */
         long o = len % BSIZE, last = bmap(ip, (len - 1) / BSIZE, 0);
         if (o && last) {
@@ -288,7 +317,6 @@ int itrunc_to(struct inode *ip, long len)
             bwrite(b);
             brelse(b);
         }
-        ip->size = len;
         ip->mtime = epoch();
         iupdate(ip);
         return 0;
@@ -349,7 +377,7 @@ static long bmap(struct inode *ip, long n, int alloc)
         slot = &ip->addrs[NDIRECT + level - 1];
     }
     if (!*slot) {
-        if (!alloc || !(*slot = balloc())) return 0;
+        if (!alloc || !(*slot = balloc(level > 0 || ip->type == T_DIR))) return 0;
         iupdate(ip);
     }
     long blk = *slot;
@@ -358,7 +386,7 @@ static long bmap(struct inode *ip, long n, int alloc)
         n %= span(level - 1);
         struct buf *t = bread(blk);
         long next = t->data[i];
-        if (!next && alloc && (next = balloc())) { t->data[i] = next; bwrite(t); }
+        if (!next && alloc && (next = balloc(level > 1 || ip->type == T_DIR))) { t->data[i] = next; bwrite(t); }
         brelse(t);
         if (!next) return 0;
         blk = next;
@@ -422,6 +450,7 @@ long writei(struct inode *ip, int user, long src, long off, long n)
         if (bad) break;
         done += k;
     }
+    if (ip->type == T_DIR && done < n) return -ENOSPC;
     if (done > 0) ip->mtime = epoch();
     if (off + done > ip->size) ip->size = off + done;
     if (done > 0) iupdate(ip);
@@ -445,9 +474,14 @@ struct inode *dirlookup(struct inode *dp, char *name, long *poff)
     char de[DIRENT];
     if (dp->type != T_DIR) return 0;
     if (is_proc_dir(dp)) return proc_lookup(dp, name);
+    if (!poff && dp == jail_root() && dp && !kstrcmp(name, "proc")) {   /* a jail's /proc (procfs.c filters it) */
+        struct inode *pr = proc_root();
+        if (pr) return pr;
+    }
     if (tree_ino && !poff) {                    /* /usr is the base tree; its .. the root */
+        struct inode *r = cur->tg ? cur->tg->root : 0;   /* under chroot: .. is /system's */
         if (dp->inum == ROOTINO && !kstrcmp(name, "usr")) return iget(tree_ino);
-        if (dp->inum == tree_ino && !kstrcmp(name, "..")) return iget(ROOTINO);
+        if (dp->inum == tree_ino && !kstrcmp(name, "..") && (!r || r->inum == ROOTINO)) return iget(ROOTINO);
     }
     for (long off = 0; off < dp->size; off += DIRENT) {
         if (readi(dp, 0, (long)de, off, DIRENT) != DIRENT) break;
@@ -459,35 +493,6 @@ struct inode *dirlookup(struct inode *dp, char *name, long *poff)
         }
     }
     return 0;
-}
-
-int dirlink(struct inode *dp, char *name, long inum)
-{
-    char de[DIRENT];
-    long off;
-    if (is_proc_dir(dp)) return -EACCES;
-    struct inode *ip = dirlookup(dp, name, 0);
-    if (ip) { iput(ip); return -EEXIST; }
-    if (kstrlen(name) >= DIRSIZ) return -ENAMETOOLONG;
-    for (off = 0; off < dp->size; off += DIRENT) {
-        readi(dp, 0, (long)de, off, DIRENT);
-        if (getword(de) == 0) break;
-    }
-    kmemset(de, 0, DIRENT);
-    putword(de, inum);
-    safestrcpy(de + WORD, name, DIRSIZ);
-    if (writei(dp, 0, (long)de, off, DIRENT) != DIRENT) return -ENOSPC;
-    return 0;
-}
-
-int dir_isempty(struct inode *dp)
-{
-    char de[DIRENT];
-    for (long off = 2 * DIRENT; off < dp->size; off += DIRENT) {
-        readi(dp, 0, (long)de, off, DIRENT);
-        if (getword(de)) return 0;
-    }
-    return 1;
 }
 
 int namei_err = ENOENT;
@@ -515,7 +520,7 @@ static char *skipelem(char *path, char *name, int *toolong)
     char *s = path;
     while (*path && *path != '/') path++;
     long len = path - s;
-    if (len >= DIRSIZ) { *toolong = 1; len = DIRSIZ - 1; }
+    if (len > NAMEMAX) { *toolong = 1; len = NAMEMAX; }
     kmemcpy(name, s, len);
     name[len] = 0;
     while (*path == '/') path++;
@@ -528,10 +533,11 @@ static char *skipelem(char *path, char *name, int *toolong)
 static struct inode *namex_at(struct inode *base, char *path, int parent, char *name,
                               int follow, int depth)
 {
-    struct inode *ip, *next;
+    struct inode *ip, *next, *root = cur->tg ? cur->tg->root : 0;   /* chroot's, or 0 */
+    struct inode *jroot = jail_root();             /* above any chroot inside it (jail.c) */
     int toolong = 0, base_owned = 0;
     if (!base && cur->atbase) { base = cur->atbase; cur->atbase = 0; base_owned = 1; }
-    if (*path == '/') ip = iget(ROOTINO);
+    if (*path == '/') ip = root ? idup(root) : iget(ROOTINO);
     else ip = idup(base ? base : cur->tg->cwd);
     if (base_owned) iput(base);
     namei_err = ENOENT;
@@ -539,12 +545,16 @@ static struct inode *namex_at(struct inode *base, char *path, int parent, char *
         if (toolong || ip->type != T_DIR) { namei_err = toolong ? ENAMETOOLONG : ENOTDIR; iput(ip); return 0; }
         if (!permitted(ip, 1)) { namei_err = EACCES; iput(ip); return 0; }
         if (parent && *path == 0) return ip;
-        next = dirlookup(ip, name, 0);
+        if ((ip == root || ip == jroot) && !kstrcmp(name, "..")) next = idup(ip);   /* .. of the root is itself */
+        else next = dirlookup(ip, name, 0);
         if (!next) { iput(ip); return 0; }
         if (next->type == T_SYMLINK && (*path || follow)) {
-            char buf[MAXPATH * 2];
+            /* the link's target and the rest of the path: a frame, not
+             * the kernel stack (a chain of links recurses 8 deep) */
+            char *buf;
             long n = next->size;
             if (depth >= 8 || n <= 0 || n >= MAXPATH) { iput(next); iput(ip); return 0; }
+            if (!(buf = frames_alloc(1))) { namei_err = ENOMEM; iput(next); iput(ip); return 0; }
             readi(next, 0, (long)buf, 0, n);
             iput(next);
             buf[n] = 0;
@@ -553,6 +563,7 @@ static struct inode *namex_at(struct inode *base, char *path, int parent, char *
                 safestrcpy(buf + n + 1, path, MAXPATH);
             }
             next = namex_at(ip, buf, parent, name, follow, depth + 1);
+            frame_unref(V2P(buf) / PAGE);
             iput(ip);
             return next;
         }

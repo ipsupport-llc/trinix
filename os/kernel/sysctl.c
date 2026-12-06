@@ -20,6 +20,7 @@ struct sysctl sysctls[] = {
     { D_KERNEL, "printk_console", 1 }, { D_KERNEL, "pid_max", 0 }, { D_KERNEL, "hz", 0 },
     { D_KERNEL, "bootargs", 0 }, { D_KERNEL, "poweroff_code", 1 }, { D_KERNEL, "runlevel", 1 },
     { D_KERNEL, "bootslot", 0 }, { D_KERNEL, "bootok", 1 }, { D_KERNEL, "basetree", 0 },
+    { D_KERNEL, "heartbeat", 1 }, { D_KERNEL, "wallclock", 0, &wallclock },
     { D_KERNEL, "maxfiles", 1, &maxfiles, 1, MAXFILES_CAP },
     { D_KERNEL, "openfiles", 0, &openfiles },
     { D_KERNEL, "maxlocks", 1, &maxlocks, 1, MAXFILES_CAP },
@@ -36,6 +37,7 @@ struct sysctl sysctls[] = {
 };
 char khostname[65] = "trinix";
 char kbootargs[128];
+long heartbeat_enabled = 1;
 long poweroff_code;                     /* init's exit code at power-off */
 long runlevel;                          /* set by init */
 
@@ -73,6 +75,7 @@ long sysctl_value(int i, char *buf, long cap)
     else if (!kstrcmp(n, "pid_max")) putn(NPROC);
     else if (!kstrcmp(n, "hz")) putn(1000 / TICK_MS);
     else if (!kstrcmp(n, "bootargs")) put(kbootargs);
+    else if (!kstrcmp(n, "heartbeat")) putn(heartbeat_enabled);
     else if (!kstrcmp(n, "poweroff_code")) putn(poweroff_code);
     else if (!kstrcmp(n, "runlevel")) putn(runlevel);
     else if (!kstrcmp(n, "bootslot")) put(bootinfo_slot());
@@ -122,12 +125,25 @@ long sysctl_write(int i, char *v, long len)
         if (len == 0) return -EINVAL;
         safestrcpy(core_pattern, v, MAXPATH);
     } else if (!kstrcmp(name, "core_dumps")) core_dumps = num != 0;
+    else if (!kstrcmp(name, "heartbeat")) {
+        if (len != 1 || (v[0] != '0' && v[0] != '1')) return -EINVAL;
+        if (heartbeat_enabled != num) {
+            heartbeat_enabled = num;
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+            arch_heartbeat_set();
+#endif
+        }
+    }
     else if (!kstrcmp(name, "poweroff_code")) { poweroff_code = num; return 0; }
     else if (!kstrcmp(name, "runlevel")) { runlevel = num; return 0; }   /* set by init, not logged */
     else if (!kstrcmp(name, "bootok")) { if (num) bootinfo_confirm(); return 0; }
     else if (!kstrcmp(name, "printk_console")) printk_console = num != 0;
     else return -EACCES;
     dotted(c->dir, full, sizeof full);
-    kprintf("sysctl: %s.%s = %s\n", full, name, v);
+    /* The command prints its own result. Keep the audit line in dmesg. */
+    int console = printk_console;
+    printk_console = 0;
+    kprintf("%s.%s = %s\n", full, name, v);
+    printk_console = console;
     return 0;
 }

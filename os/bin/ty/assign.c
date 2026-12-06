@@ -221,6 +221,13 @@ void for_stmt(Node *n, Buf *o)
 {
     Node *tg = n->a, *it = n->b;
     if (tg->k != N_NAME && tg->k != N_TUPLE) err(n->line, "the target of 'for' must be a name or names in Tryton v1%s", "");
+    char *end = 0;
+    int outer = loopdepth;
+    if (n->d) {
+        end = newloopend();
+        if (outer + 1 >= 100) err(n->line, "loops nested too deeply%s", "");
+        loopends[outer + 1] = end;
+    }
     if (it->k == N_CALL && isbuiltin(it->a, "range")) {
         if (tg->k != N_NAME) err(n->line, "range() gives ints: one name only%s", "");
         int nkw, na = countargs(it->b, &nkw);
@@ -270,11 +277,49 @@ void for_stmt(Node *n, Buf *o)
         bput(o, " = ");
         bput(o, k);
         bput(o, ";\n");
+        loopdepth++;
+        gen_block(n->c, o);
+        loopdepth--;
+        depth--;
+        emit(o, "}", 0, 0);
     } else {
         Op it_op;
         gop(&it_op, it, 0);
         Type *t = it_op.t;
-        if (io_iterable(t)) {
+        if (t->k == TY_ITER) {
+            /* enumerate(), zip() or reversed(): one element at a time,
+             * without materializing the iterator */
+            char *c = settemp(o, bstr(it_op.b), t);
+            char *slot = newtemp(T_INT);
+            Op e;
+            e.n = 0;
+            e.t = t->e;
+            e.b = newbuf();
+            unbox_open(e.b, e.t);
+            bput(e.b, slot);
+            bput(e.b, ")");
+            Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
+            emit(o, "for (;;) {", 0, 0);
+            depth++;
+            indent(o);
+            bput(o, "if (!ty_itnext(");
+            bput(o, c);
+            bput(o, ", &");
+            bput(o, slot);
+            bput(o, ")) break;\n");
+            if (v) {
+                indent(o);
+                bput(o, v->cname);
+                bput(o, " = ");
+                bput(o, bstr(e.b));
+                bput(o, ";\n");
+            } else assign_to(tg, &e, o);
+            loopdepth++;
+            gen_block(n->c, o);
+            loopdepth--;
+            depth--;
+            emit(o, "}", 0, 0);
+        } else if (io_iterable(t)) {
             /* lines of a file or a response: readline() until it is empty */
             if (tg->k != N_NAME) err(n->line, "a file gives lines: one name only%s", "");
             char *c = settemp(o, bstr(it_op.b), t);
@@ -293,47 +338,59 @@ void for_stmt(Node *n, Buf *o)
             loopdepth--;
             depth--;
             emit(o, "}", 0, 0);
-            return;
-        }
-        if (isdict(t)) { dict_for(n, &it_op, o); return; }
-        if (t->k == TY_QCUR) err(n->line, "a sqlite3 cursor's rows need a type in Tryton v1: rows: list[tuple[int, str]] = cur.fetchall(), then for over rows%s", "");
-        if (t->k != TY_LIST && t->k != TY_STR && t->k != TY_BYTES) err(n->line, "'%s' object is not iterable in Tryton v1", tname(t));
-        char *c = settemp(o, bstr(it_op.b), t);
-        char *k = newtemp(T_INT);
-        Op e;                           /* the element */
-        e.n = 0;
-        e.b = newbuf();
-        e.t = t->k == TY_STR ? T_STR : t->k == TY_BYTES ? T_INT : t->e;
-        Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
-        indent(o);
-        bput(o, "for (");
-        bput(o, k);
-        bput(o, " = 0; ");
-        if (t->k == TY_STR) { bput(o, c); bput(o, "["); bput(o, k); bput(o, "]"); }
-        else { bput(o, k); bput(o, " < "); bput(o, c); bput(o, "->len"); }
-        bput(o, "; ");
-        bput(o, k);
-        bput(o, "++) {\n");
-        depth++;
-        if (t->k == TY_STR) { bput(e.b, "ty_chr((unsigned char)"); bput(e.b, c); bput(e.b, "["); bput(e.b, k); bput(e.b, "])"); }
-        else {
-            unbox_open(e.b, e.t);
-            bput(e.b, c);
-            bput(e.b, "->v[");
-            bput(e.b, k);
-            bput(e.b, "])");
-        }
-        if (v) {
+        } else if (isdict(t)) {
+            dict_for(n, &it_op, o);
+        } else {
+            if (t->k == TY_QCUR) err(n->line, "a sqlite3 cursor's rows need a type in Tryton v1: rows: list[tuple[int, str]] = cur.fetchall(), then for over rows%s", "");
+            if (t->k != TY_LIST && t->k != TY_STR && t->k != TY_BYTES) err(n->line, "'%s' object is not iterable in Tryton v1", tname(t));
+            char *c = settemp(o, bstr(it_op.b), t);
+            char *k = newtemp(T_INT);
+            Op e;                           /* the element */
+            e.n = 0;
+            e.b = newbuf();
+            e.t = t->k == TY_STR ? T_STR : t->k == TY_BYTES ? T_INT : t->e;
+            Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
             indent(o);
-            bput(o, v->cname);
-            bput(o, " = ");
-            bput(o, bstr(e.b));
-            bput(o, ";\n");
-        } else assign_to(tg, &e, o);
+            bput(o, "for (");
+            bput(o, k);
+            bput(o, " = 0; ");
+            if (t->k == TY_STR) { bput(o, c); bput(o, "["); bput(o, k); bput(o, "]"); }
+            else { bput(o, k); bput(o, " < "); bput(o, c); bput(o, "->len"); }
+            bput(o, "; ");
+            bput(o, k);
+            bput(o, t->k == TY_STR ? ") {\n" : "++) {\n");
+            depth++;
+            if (t->k == TY_STR) {
+                bput(e.b, "ty_snext(");
+                bput(e.b, c);
+                bput(e.b, ", &");
+                bput(e.b, k);
+                bput(e.b, ")");
+            }
+            else {
+                unbox_open(e.b, e.t);
+                bput(e.b, c);
+                bput(e.b, "->v[");
+                bput(e.b, k);
+                bput(e.b, "])");
+            }
+            if (v) {
+                indent(o);
+                bput(o, v->cname);
+                bput(o, " = ");
+                bput(o, bstr(e.b));
+                bput(o, ";\n");
+            } else assign_to(tg, &e, o);
+            loopdepth++;
+            gen_block(n->c, o);
+            loopdepth--;
+            depth--;
+            emit(o, "}", 0, 0);
+        }
     }
-    loopdepth++;
-    gen_block(n->c, o);
-    loopdepth--;
-    depth--;
-    emit(o, "}", 0, 0);
+    if (end) {
+        loopends[outer + 1] = 0;
+        gen_block(n->d, o);
+        emit(o, end, ": ;", 0);
+    }
 }

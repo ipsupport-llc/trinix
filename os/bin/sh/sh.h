@@ -10,6 +10,7 @@
  * builtin.c cd pwd export set test read ... and main()
  * alias.c  alias, unalias, and expanding an alias in a simple command
  * edit.c   interactive line editing, history, completion, PS1
+ * jobs.c   job control: the job table, jobs fg bg kill wait, %job
  */
 #ifndef SH_H
 #define SH_H
@@ -141,6 +142,7 @@ int is_special_builtin(char *name);
 int run_builtin(int argc, char **argv);
 int b_alias(int argc, char **argv);
 int b_unalias(int argc, char **argv);
+int alias_show(char *name);
 char *alias_text(char **words, int nwords, int *slot);
 void alias_done(int slot);
 int test_main(int argc, char **argv);
@@ -148,8 +150,30 @@ int status_of(int st);
 
 /* edit.c */
 void edit_init(void);
+int edit_history_number(void);
 void make_prompt(int more, char *out, long cap);
+void edit_tmodes(void);
 long edit_line(char *prompt, char *buf, long cap);
 int hist_list(void);
+
+/* jobs.c */
+struct job;
+extern int jobctl;
+void jobs_init(int interactive_start);
+void jobs_off(void);
+void jobs_notify(void);
+int jobs_retake(void);
+struct job *job_new(struct node *n, char **words, int nwords);
+void job_free(struct job *j);
+void job_child(struct job *j, int fg);
+void job_parent(struct job *j, int pid);
+int job_wait(struct job *j);
+void job_background(struct job *j);
+int b_jobs(int argc, char **argv);
+int b_fg(int argc, char **argv);
+int b_bg(int argc, char **argv);
+int b_wait(int argc, char **argv);
+int b_kill(int argc, char **argv);
+int kill_has_job(int argc, char **argv);
 
 #endif

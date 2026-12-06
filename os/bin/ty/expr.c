@@ -2,6 +2,198 @@
  * literals, and ex(), which dispatches on the node. */
 #include "ty.h"
 
+
+/* CPython's wording for a call with too many positional arguments */
+static void positional_error(Node *n, Fn *f, int got)
+{
+    int nd = 0;
+    for (Node *p = f->def->a; p; p = p->next) if (p->b) nd++;
+    int need = f->np - nd;
+    Buf *m = newbuf();
+    bput(m, f->name);
+    bput(m, "() takes ");
+    if (nd) {
+        bput(m, "from ");
+        bputn(m, need);
+        bput(m, " to ");
+        bputn(m, f->np);
+    } else bputn(m, f->np);
+    bput(m, " positional argument");
+    if (f->np != 1 || nd) bput(m, "s");
+    bput(m, " but ");
+    bputn(m, got);
+    bput(m, got == 1 ? " was given" : " were given");
+    err(n->line, "%s", bstr(m));
+}
+
+static void missing_error(Node *n, Fn *f, int *slot)
+{
+    int nd = 0;
+    for (Node *p = f->def->a; p; p = p->next) if (p->b) nd++;
+    int need = f->np - nd, miss = 0;
+    for (int i = 0; i < need; i++) if (slot[i] < 0) miss++;
+    if (!miss) return;
+    Buf *m = newbuf();
+    bput(m, f->name);
+    bput(m, "() missing ");
+    bputn(m, miss);
+    bput(m, " required positional argument");
+    if (miss != 1) bput(m, "s");
+    bput(m, ": ");
+    int shown = 0, i = 0, k = 0;
+    for (Node *p = f->def->a; p && i < need; p = p->next, i++) {
+        if (slot[i] >= 0) continue;
+        if (shown) {
+            if (shown + 1 == miss) bput(m, miss == 2 ? " and " : ", and ");
+            else bput(m, ", ");
+        }
+        bput(m, "'");
+        bput(m, p->s);
+        bput(m, "'");
+        shown++;
+        k++;
+    }
+    err(n->line, "%s", bstr(m));
+}
+
+/* a call of a function the program defines. Keywords are bound to
+ * parameters here; every argument expression is evaluated once, in
+ * source order, before the call. */
+static Type *usercall(Node *n, Fn *f, Buf *o)
+{
+    int nkw, na = countargs(n->b, &nkw);
+    if (na > f->np) positional_error(n, f, na);
+    if (f->np > 10) err(n->line, "more than 10 arguments are not supported in Tryton v1%s", "");
+    int total = na + nkw;
+    int *slot = xalloc((f->np + 1) * sizeof(int));
+    int *argat = xalloc((f->np + 1) * sizeof(int));
+    Node **an = xalloc((total + 1) * sizeof(Node *));
+    int *aslot = xalloc((total + 1) * sizeof(int));
+    for (int i = 0; i < f->np; i++) slot[i] = argat[i] = -1;
+    int pos = 0, ac = 0, seenkw = 0;
+    for (Node *a = n->b; a; a = a->next) {
+        if (a->k == N_KW) {
+            seenkw = 1;
+            for (Node *q = n->b; q != a; q = q->next)
+                if (q->k == N_KW && !strcmp(q->s, a->s)) {
+                    Buf *m = newbuf();
+                    bput(m, "keyword argument repeated: ");
+                    bput(m, a->s);
+                    err(a->line, "%s", bstr(m));
+                }
+            int pi = -1, i = 0;
+            for (Node *p = f->def->a; p; p = p->next, i++) if (!strcmp(p->s, a->s)) pi = i;
+            if (pi < 0) {
+                Buf *m = newbuf();
+                bput(m, f->name);
+                bput(m, "() got an unexpected keyword argument '");
+                bput(m, a->s);
+                bput(m, "'");
+                err(a->line, "%s", bstr(m));
+            }
+            if (slot[pi] >= 0) {
+                Buf *m = newbuf();
+                bput(m, f->name);
+                bput(m, "() got multiple values for argument '");
+                bput(m, a->s);
+                bput(m, "'");
+                err(a->line, "%s", bstr(m));
+            }
+            slot[pi] = 1;
+            argat[pi] = ac;
+            an[ac] = a->a;
+            aslot[ac++] = pi;
+        } else {
+            if (seenkw) err(a->line, "positional argument follows keyword argument%s", "");
+            slot[pos] = 1;
+            argat[pos] = ac;
+            an[ac] = a;
+            aslot[ac++] = pos++;
+        }
+    }
+    missing_error(n, f, slot);
+
+    Op *given = xalloc((total + 1) * sizeof(Op));
+    for (int i = 0; i < total; i++) {
+        Type *pt = f->pt[aslot[i]];
+        gop(&given[i], an[i], pt);
+        if (!teq(given[i].t, pt)) {
+            Buf *w = newbuf();
+            bput(w, "argument ");
+            bputn(w, aslot[i] + 1);
+            bput(w, " of ");
+            bput(w, f->name);
+            bput(w, "()");
+            need(an[i], given[i].t, pt, bstr(w));
+        }
+    }
+    Buf *pre = newbuf();
+    for (int i = 0; i < total; i++) {
+        if (literal(an[i])) continue;
+        char *t = newtemp(given[i].t);
+        bput(pre, t);
+        bput(pre, " = ");
+        bput(pre, bstr(given[i].b));
+        bput(pre, ", ");
+        given[i].b = newbuf();
+        bput(given[i].b, t);
+        given[i].n = 0;
+    }
+    Op *ops = xalloc((f->np + 1) * sizeof(Op));
+    for (int i = 0; i < f->np; i++) {
+        if (argat[i] >= 0) ops[i] = given[argat[i]];
+        else if (!f->parent) {
+            Node *raw = mknode(N_RAW, n->line);
+            raw->s = defcname(f, i);
+            raw->ty = f->pt[i];
+            ops[i].n = raw;
+            ops[i].t = f->pt[i];
+            ops[i].b = newbuf();
+            bput(ops[i].b, raw->s);
+        } else {
+            int d = 0;
+            for (Fn *a = curfn; a && a != f->parent; a = a->parent) d++;
+            Cap *c = findcap(f->parent, defcapname(f, i));
+            Var *cell = capture_var(f->parent, c, d);
+            ops[i].n = 0;
+            ops[i].t = f->pt[i];
+            ops[i].b = newbuf();
+            bput(ops[i].b, cell->cname);
+        }
+    }
+    Buf *fmt = newbuf();
+    bput(fmt, f->cname);
+    bput(fmt, "(");
+    int hidden = f->parent != 0;
+    if (hidden) {
+        if (f == curfn) bput(fmt, "_pe");
+        else {
+            int d = 0;
+            for (Fn *a = curfn; a && a != f->parent; a = a->parent) d++;
+            if (!d) bput(fmt, "_e");
+            else if (d == 1) bput(fmt, "_pe");
+            else {
+                bput(fmt, "ty_envup(_pe, ");
+                bputn(fmt, d - 1);
+                bput(fmt, ")");
+            }
+        }
+    }
+    for (int i = 0; i < f->np; i++) {
+        if (i || hidden) bput(fmt, ", ");
+        bputc(fmt, '%');
+        bputc(fmt, '0' + i);
+    }
+    bput(fmt, ")");
+    if (bstr(pre)[0]) {
+        bput(o, "(");
+        bput(o, bstr(pre));
+        callf(o, bstr(fmt), ops, f->np);
+        bput(o, ")");
+    } else callf(o, bstr(fmt), ops, f->np);
+    return f->ret;
+}
+
 Type *call(Node *n, Buf *o, Type *want)
 {
     Node *c = n->a;
@@ -29,36 +221,7 @@ Type *call(Node *n, Buf *o, Type *want)
         mt = mod_call(n, o);
         return mt ? mt : builtin(n, c->s, o, want);
     }
-    int nkw, na = countargs(n->b, &nkw);
-    if (nkw) err(n->line, "keyword arguments are not in Tryton v1%s", "");
-    nargs(n, f->name, na, f->np, f->np);
-    if (na > 10) err(n->line, "more than 10 arguments are not supported in Tryton v1%s", "");
-    Op *ops = xalloc((na + 1) * sizeof(Op));
-    int i = 0;
-    for (Node *a = n->b; a; a = a->next, i++) {
-        gop(&ops[i], a, f->pt[i]);
-        if (!teq(ops[i].t, f->pt[i])) {
-            Buf *w = newbuf();
-            bput(w, "argument ");
-            bputn(w, i + 1);
-            bput(w, " of ");
-            bput(w, f->name);
-            bput(w, "()");
-            need(a, ops[i].t, f->pt[i], bstr(w));
-        }
-    }
-    Buf *fmt = newbuf();
-    bput(fmt, "f_");
-    bput(fmt, f->name);
-    bput(fmt, "(");
-    for (i = 0; i < na; i++) {
-        if (i) bput(fmt, ", ");
-        bputc(fmt, '%');
-        bputc(fmt, '0' + i);
-    }
-    bput(fmt, ")");
-    callf(o, bstr(fmt), ops, na);
-    return f->ret;
+    return usercall(n, f, o);
 }
 
 Type *subscript(Node *n, Buf *o)
@@ -144,12 +307,21 @@ Type *fstring(Node *n, Buf *o)
         ops[i].n = p->a;
         ops[i].t = T_STR;
         ops[i].b = newbuf();
-        if (v.t->k == TY_STR && !p->n) bput(ops[i].b, bstr(v.b));
+        if (p->s && *p->s) {
+            if (v.t->k != TY_STR && !p->n) err(n->line, "format specs need a string or an explicit !s or !r conversion%s", "");
+            bput(ops[i].b, "ty_sformat(");
+        }
+        if (v.t->k == TY_STR && p->n != 1) bput(ops[i].b, bstr(v.b));
         else {
-            bput(ops[i].b, p->n ? "ty_repr(" : "ty_str(");
+            bput(ops[i].b, p->n == 1 ? "ty_repr(" : "ty_str(");
             boxed(ops[i].b, &v);
             bput(ops[i].b, ", ");
             bput(ops[i].b, tcode(v.t));
+            bput(ops[i].b, ")");
+        }
+        if (p->s && *p->s) {
+            bput(ops[i].b, ", ");
+            cstr(ops[i].b, p->s);
             bput(ops[i].b, ")");
         }
     }
@@ -265,6 +437,8 @@ Type *ex(Node *n, Buf *o, Type *want)
         return fstring(n, o);
     case N_LIST:
         return listlit(n, o, want);
+    case N_COMP:
+        return comp_call(n, o, want, AG_NONE);
     case N_DICT:
         return dictlit(n, o, want);
     case N_SET:

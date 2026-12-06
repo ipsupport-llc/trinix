@@ -1,0 +1,54 @@
+# random: CPython's seeded MT19937, integer draws and sequence operations
+
+import random
+
+
+def draws(seed: int) -> None:
+    random.seed(seed)
+    print([random.getrandbits(32) for _ in range(4)])
+    print(random.getrandbits(0), random.getrandbits(1), random.getrandbits(31), random.getrandbits(32), random.getrandbits(33), random.getrandbits(41))
+    print(random.randrange(10), random.randrange(2, 20, 3), random.randrange(20, 2, -3), random.randint(1, 6))
+
+
+for seed in [0, 1, -1, 5, -5, 4294967297, -4294967297]:
+    draws(seed)
+
+draws(3812798742493)
+
+random.seed(7)
+xs = [1, 2, 3, 4, 5, 6]
+random.shuffle(xs)
+print(xs, random.choice(xs), random.choice("ternary"), random.sample(xs, 3))
+big = [i * i for i in range(30)]
+print(random.sample(big, 5))
+print(sorted(random.sample(big, 5)))
+
+def err(f: int) -> None:
+    empty: list[int] = []
+    try:
+        if f == 0:
+            random.randrange(0)
+        if f == 1:
+            random.randrange(5, 5)
+        if f == 2:
+            random.randrange(5, 5, 2)
+        if f == 3:
+            random.randrange(1, 2, 0)
+        if f == 4:
+            random.randint(5, 4)
+        if f == 5:
+            random.choice(empty)
+        if f == 6:
+            random.choice("")
+        if f == 7:
+            random.sample([1], 2)
+        if f == 8:
+            random.sample([1], -1)
+        if f == 9:
+            random.getrandbits(-1)
+    except (ValueError, IndexError) as e:
+        print(type(e).__name__, e)
+
+
+for f in range(10):
+    err(f)

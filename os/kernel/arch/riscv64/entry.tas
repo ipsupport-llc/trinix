@@ -24,7 +24,7 @@
         .text
         .global _start, trap_entry, trap_return, wfi, cas, rv_sfence, rv_set_sscratch
         .global rv_csr_satp, rv_set_satp, rv_time, rv_set_stimecmp, rv_scause, rv_stval, rv_sepc, rv_sip
-        .global rv_bootinfo, rv_kroot, rv_kl1, rv_harts, rv_fp_owner, rv_tp, rv_clear_ssip, rv_sbi, ap_entry, rv_fence_i
+        .global rv_bootinfo, rv_kroot, rv_kl1, rv_harts, rv_fp_owner, rv_tp, rv_clear_ssip, rv_sbi, ap_entry, rv_fence_i, s_start, kstack_top, rv_io_fence, rv_board_io, rv_sbi_base
         .extern kmain, trap, smp_exit, rv_vm_init, rv_vm_ap, rv_kfault, ap_main
 
 ; The first word jumps over the second, KERNEL_SMODE ("SBIS",
@@ -80,9 +80,11 @@ s_start:
         CSRW  scounteren, t0        ; cycle, time, instret for U
         LA    t0, trap_entry
         CSRW  stvec, t0
+        CSRWI sscratch, 0
         LI    t0, 546               ; sie: SSIE (IPIs), STIE, SEIE
         CSRW  sie, t0
         CALL  rv_vm_init
+        CALL  rv_counter_init
         LI    s0, 0
         CALL  kmain
         LI    a0, 70
@@ -96,15 +98,17 @@ s_start:
 ; the process it chose.
 ap_entry:
         LD    sp, 0(a1)
-        MV    tp, a0
+        LD    tp, 8(a1)             ; logical kernel CPU (a0 is the SBI hart ID)
         LI    s0, 0
         LI    t0, 7
         CSRW  scounteren, t0
         LA    t0, trap_entry
         CSRW  stvec, t0
+        CSRWI sscratch, 0
         LI    t0, 546               ; sie: SSIE, STIE, SEIE
         CSRW  sie, t0
         CALL  rv_vm_ap
+        CALL  rv_counter_init
         CALL  ap_main               ; takes the lock, picks a process
         J     trap_return           ; and into it, as after a trap
 
@@ -126,10 +130,12 @@ fp_claim:
         JR    t0
 
 ; Every trap from user mode lands here; sscratch holds the trap frame
-; (smp_exit sets it). An ECALL's sepc is moved past it, so a finished
+; (smp_exit sets it). In kernel mode sscratch is zero. An ECALL's
+; sepc is moved past it, so a finished
 ; system call goes on after it and a blocked one steps back (machine.h).
 trap_entry:
         CSRRW t6, sscratch, t6      ; t6 = the frame, sscratch = the user's t6
+        BEQZ  t6, .Lkfault          ; a kernel exception keeps its current stack
         SD    ra, 8(t6)
         SD    sp, 16(t6)
         SD    gp, 24(t6)
@@ -162,7 +168,7 @@ trap_entry:
         SD    t5, 240(t6)
         CSRR  t5, sscratch
         SD    t5, 248(t6)           ; the user's t6
-        CSRW  sscratch, t6          ; the frame again, for the next trap
+        CSRWI sscratch, 0           ; in S mode until smp_exit
         LD    t5, 0(t6)             ; this hart's struct (rv_set_frame)
         LD    sp, 0(t5)             ; its kernel stack
         LD    tp, 8(t5)             ; its id
@@ -320,6 +326,53 @@ trap_return:
         CALL  rv_kfault
 .Lkhang: J    .Lkhang
 
+        .global rv_irq_off
+rv_irq_off:
+        CSRRCI zero, sstatus, 2
+        CSRW  sie, zero
+        RET
+
+; The sole SD waiter keeps its kernel continuation on the original hart
+; stack. While it sleeps, traps on that hart use the spare stack in a1.
+        .global rv_sd_suspend, rv_sd_resume
+        .extern rv_sd_schedule
+rv_sd_suspend:
+        ADDI  sp, sp, -112
+        SD    sp, 0(a0)
+        SD    ra, 0(sp)
+        SD    s0, 8(sp)
+        SD    s1, 16(sp)
+        SD    s2, 24(sp)
+        SD    s3, 32(sp)
+        SD    s4, 40(sp)
+        SD    s5, 48(sp)
+        SD    s6, 56(sp)
+        SD    s7, 64(sp)
+        SD    s8, 72(sp)
+        SD    s9, 80(sp)
+        SD    s10, 88(sp)
+        SD    s11, 96(sp)
+        MV    sp, a1
+        LI    s0, 0
+        J     rv_sd_schedule
+rv_sd_resume:
+        MV    sp, a0
+        LD    ra, 0(sp)
+        LD    s0, 8(sp)
+        LD    s1, 16(sp)
+        LD    s2, 24(sp)
+        LD    s3, 32(sp)
+        LD    s4, 40(sp)
+        LD    s5, 48(sp)
+        LD    s6, 56(sp)
+        LD    s7, 64(sp)
+        LD    s8, 72(sp)
+        LD    s9, 80(sp)
+        LD    s10, 88(sp)
+        LD    s11, 96(sp)
+        ADDI  sp, sp, 112
+        RET
+
 wfi:    WFI
         RET
 
@@ -346,6 +399,35 @@ rv_set_satp:
         CSRW  satp, a0
         SFENCE.VMA zero, zero
         RET
+        .extern rv_counter_init
+        .global rv_probe_instret, rv_read_instret, rv_probe_cycle, rv_read_cycle
+; Probe locally with SIE clear. The only instruction in the temporary
+; vector's window that can trap is the counter read.
+rv_probe_instret:
+        LA    t0, .Lcounter_fault
+        LI    a0, -1
+        CSRRW t0, stvec, t0
+        CSRR  a0, 0xc02
+        J     .Lcounter_restore
+rv_probe_cycle:
+        LA    t0, .Lcounter_fault
+        LI    a0, -1
+        CSRRW t0, stvec, t0
+        CSRR  a0, 0xc00
+.Lcounter_restore:
+        CSRW  stvec, t0
+        RET
+        .align 4
+.Lcounter_fault:
+        LA    t1, .Lcounter_restore
+        CSRW  sepc, t1
+        SRET
+rv_read_instret:
+        CSRR  a0, 0xc02
+        RET
+rv_read_cycle:
+        CSRR  a0, 0xc00
+        RET
 rv_time:
         CSRR  a0, time
         RET
@@ -364,6 +446,9 @@ rv_sepc:
 rv_sip:
         CSRR  a0, sip
         RET
+rv_io_fence:
+        FENCE
+        RET
 rv_fence_i:                         ; code just written (a module) is what the hart fetches
         FENCE.I
         RET
@@ -374,28 +459,37 @@ rv_clear_ssip:                      ; an IPI taken
         LI    t0, 2
         CSRC  sip, t0
         RET
-; rv_sbi(ext, fid, a0, a1, a2): an SBI call; the error (0 ok), its value
-; in rv_sbi_value
+; rv_sbi(ext, fid, a0, a1, a2, a3): return the SBI error (0 on success)
 rv_sbi: MV    a7, a0
         MV    a6, a1
         MV    a0, a2
         MV    a1, a3
         MV    a2, a4
+        MV    a3, a5
         ECALL
-        LA    t0, rv_sbi_value
-        SD    a1, 0(t0)
+        RET
+
+; rv_sbi_base(fid, ext): return SBI BASE's value, or the negative error.
+rv_sbi_base:
+        LI    a7, 16
+        MV    a6, a0
+        MV    a0, a1
+        ECALL
+        BNEZ  a0, .Lsbiret
+        MV    a0, a1
+.Lsbiret:
         RET
 
         .data
-        .global rv_sbi_present, rv_sbi_value
+        .global rv_sbi_present
 rv_bootinfo: .dword 0               ; where the emulator left struct bootinfo
 rv_sbi_present: .dword 0            ; 1: started by the SBI firmware
-rv_sbi_value: .dword 0
 rv_harts: .zero 128                 ; NCPU x { kernel stack top, hart id }
 rv_fp_owner: .zero 64               ; NCPU: the frame whose f registers the hart holds
         .bss
         .align 4096
 rv_kroot: .zero 4096                ; the kernel's own Sv39 root table (pmap.c)
+rv_board_io: .zero 4096            ; shared board device mappings (pmap.c)
 rv_kl1:   .zero 4096                ; and its table for the low gigabyte
 kstack: .zero 65536                 ; the kernel stack (KSTACK_PAGES = 16)
 kstack_top:

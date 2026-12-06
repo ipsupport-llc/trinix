@@ -207,10 +207,12 @@ second and drops the first.
 - **Expressions:** `?:` (its operands take the usual arithmetic
   conversions: `n ? 1 : x64` is 64-bit), the comma operator, compound
   assignments (`u32 += i64` and `u64 <<= i64` included), casts, `sizeof`
-  (in trytes).
+  (in trytes). A shift takes the type of its promoted left operand,
+  including when trc folds it at compile time.
 - **Initializers:** for globals they may contain addresses (`&x`,
   arrays, functions, string literals, plus or minus a constant); local
-  arrays and structs can be initialized too. A file-scope `int x;` is a
+  arrays and structs can be initialized too, including nested struct
+  members initialized from struct values. A file-scope `int x;` is a
   tentative definition (C11 6.9.2): a later `int x = 1;` defines it,
   and without one it is zero, in bss emitted at the end of the file.
 - **Constant expressions** take `offsetof(T, m)` (`&((T *)0)->m`, as

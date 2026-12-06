@@ -86,6 +86,8 @@ struct netdev {
 struct socket;
 struct sockops {
     int trytes;                                        /* data is trytes (AF_UNIX), not bytes mod 256 */
+    u8 *dgbuf;                                        /* optional datagram staging buffer, under the BKL */
+    long dgmax;                                       /* its capacity, in bytes */
     int (*create)(struct socket *s);                   /* type/proto are set */
     int (*bind)(struct socket *s, char *addr, long alen);
     int (*connect)(struct socket *s, char *addr, long alen);
@@ -112,10 +114,12 @@ struct socket {
     struct sockops *ops;
     void *pcb;
     long rcvtimeo, sndtimeo;                           /* ms, 0 = for ever */
+    int jid;                                           /* the jail that made it, 0 the host (netstat) */
 };
 
 /* drivers */
 int netdev_register(struct netdev *d);                 /* the ifindex, 1.. */
+int netdev_register_polled(struct netdev *d, void (*poll)(void)); /* hart 0 under the BKL */
 void netdev_unregister(struct netdev *d);
 struct netdev *netdev_get(int ifindex);
 void net_rx(struct netdev *d, u8 *frame, long len);
@@ -139,7 +143,7 @@ void unix_init(void);
 extern long unix_bufsize;                              /* net.unix.bufsize */
 
 /* byte fields in frames: big endian, as on the wire */
-long get16(u8 *p);
+long get16(const u8 *p);
 long get32(u8 *p);
 void put16(u8 *p, long v);
 void put32(u8 *p, long v);

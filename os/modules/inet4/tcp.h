@@ -1,6 +1,6 @@
 /* inet4/tcp.h - TCP (part of inet4.c, included there).
  *
- * RFC 793 states, an MSS option, no window scaling, no SACK, no
+ * RFC 793 states, MSS and window scale options, no SACK or
  * congestion control: the peer's window is the only limit. Segments
  * that arrive out of order are dropped and acknowledged (the peer
  * sends them again). A retransmission timeout goes back to the oldest
@@ -11,8 +11,12 @@
  * Every segment with data or a FIN is acknowledged at once.
  */
 
+#include "window.h"
+
 #define TCACHE 16                       /* tcbs kept for reuse once allocated */
-#define TBUF   8192                     /* send and receive buffers, bytes */
+#define TBUF   8192                     /* send and receive buffers without window scaling */
+#define TCP_WIDE_MAX 64                 /* at most 16 MiB for the two expanded rings */
+#define TCP_WIDE_FRAMES ((2 * TCP_WS_BUF + PAGE - 1) / PAGE)
 #define TCP_MSS 1460
 #define TCP_RTO 300                     /* ms, the first retransmission */
 #define TCP_RTO_MAX 6000
@@ -35,8 +39,10 @@ static struct tcb {
     struct socket *sock;                /* 0 once closed by the user (or not yet accepted) */
     struct tcb *parent;                 /* a listener, until accept */
     long laddr, lport, raddr, rport;
-    long iss, snd_una, snd_nxt, snd_wnd, mss;
-    long rcv_nxt;
+    long iss, snd_una, snd_nxt, snd_max, snd_wnd, snd_wl1, snd_wl2, mss;
+    long rcv_nxt, rcv_adv;
+    int snd_shift, rcv_shift;
+    u8 *wide;
     long rto, rtx_at, retries, until;   /* until: TIME_WAIT or FIN_WAIT_2 ends */
     long shead, slen, rhead, rlen;      /* the rings: sbuf from snd_una on, rbuf unread */
     u8 sbuf[TBUF], rbuf[TBUF];
@@ -47,7 +53,7 @@ static struct tcb {
  * tcp_conns. A tcb is never moved; one freed beyond the first TCACHE
  * gives its frames back on the next tick. ntcb: slots ever used. */
 static struct tcb **tcbs;
-static long ntcb;
+static long ntcb, nwide;
 #define TCB_FRAMES ((long)((sizeof(struct tcb) + PAGE - 1) / PAGE))
 static long next_tcp = 49152;
 
@@ -84,10 +90,46 @@ static struct tcb *tcb_alloc(void)
     return t;
 }
 
+/* Reserve both rings before offering the option. The offer stays on
+ * retransmitted SYNs; a peer that omits the option frees the space. */
+static void tcp_widen(struct tcb *t)
+{
+    if (nwide >= TCP_WIDE_MAX) return;
+    t->wide = (u8 *)frames_alloc(TCP_WIDE_FRAMES);
+    if (t->wide) nwide++;
+}
+
+static void tcp_unwiden(struct tcb *t)
+{
+    if (!t->wide) return;
+    frames_release(t->wide, TCP_WIDE_FRAMES);
+    t->wide = 0;
+    nwide--;
+}
+
+static long tcp_bufsize(struct tcb *t) { return t->wide ? TCP_WS_BUF : TBUF; }
+static u8 *tcp_sbuf(struct tcb *t) { return t->wide ? t->wide : t->sbuf; }
+static u8 *tcp_rbuf(struct tcb *t) { return t->wide ? t->wide + TCP_WS_BUF : t->rbuf; }
+
+static void ring_write(u8 *ring, long cap, long at, u8 *data, long n)
+{
+    long k = n < cap - at ? n : cap - at;
+    kmemcpy(ring + at, data, k);
+    if (k < n) kmemcpy(ring, data + k, n - k);
+}
+
+static void ring_read(u8 *data, u8 *ring, long cap, long at, long n)
+{
+    long k = n < cap - at ? n : cap - at;
+    kmemcpy(data, ring + at, k);
+    if (k < n) kmemcpy(data + k, ring, n - k);
+}
+
 static void tcb_free(struct tcb *t)
 {
     if (t->sock) { t->sock->pcb = 0; sock_wakeup(t->sock); }
     if (t->used) tcp_conns--;
+    tcp_unwiden(t);
     t->used = 0;
     t->state = CLOSED;
 }
@@ -97,6 +139,7 @@ static void tcbs_release(long from)
 {
     for (long i = from; tcbs && i < ntcb; i++)
         if (tcbs[i] && (from == 0 || !tcbs[i]->used)) {
+            tcp_unwiden(tcbs[i]);
             frames_release(tcbs[i], TCB_FRAMES);
             tcbs[i] = 0;
         }
@@ -118,19 +161,28 @@ static long new_iss(void) { return krandom() % M32; }
 static void tcp_seg(struct tcb *t, long seq, long flags, long n)
 {
     u8 *p = obuf + 20;
-    long hl = flags & T_SYN ? 24 : 20;
+    int syn = (flags & T_SYN) != 0;
+    long hl = syn ? (t->wide ? 28 : 24) : 20;
     put16(p, t->lport);
     put16(p + 2, t->rport);
     put32(p + 4, seq);
     put32(p + 8, flags & T_ACK ? t->rcv_nxt : 0);
     p[12] = (u8)(hl / 4 * 16);
     p[13] = (u8)flags;
-    long win = TBUF - t->rlen;
-    put16(p + 14, win > 65535 ? 65535 : win);
+    long win = tcp_win_encode(tcp_bufsize(t) - t->rlen, t->rcv_shift, syn);
+    put16(p + 14, win);
+    if ((flags & (T_ACK | T_RST)) == T_ACK) {
+        long edge = seqadd(t->rcv_nxt, tcp_win_decode(win, t->rcv_shift, syn));
+        if (syn || seqdiff(edge, t->rcv_adv) > 0) t->rcv_adv = edge;
+    }
     put32(p + 16, 0);                            /* checksum, urgent */
-    if (hl == 24) { p[20] = 2; p[21] = 4; put16(p + 22, TCP_MSS); }
-    long off = seqdiff(seq, t->snd_una);
-    for (long i = 0; i < n; i++) p[hl + i] = t->sbuf[(t->shead + off + i) % TBUF];
+    if (syn) { p[20] = 2; p[21] = 4; put16(p + 22, TCP_MSS); }
+    if (hl == 28) tcp_write_ws(p + 24);
+    if (n) {
+        long cap = tcp_bufsize(t);
+        long at = (t->shead + seqdiff(seq, t->snd_una)) % cap;
+        ring_read(p + hl, tcp_sbuf(t), cap, at, n);
+    }
     put16(p + 16, net_csum_fold(net_csum(p, hl + n, pseudo(t->laddr, t->raddr, IPPROTO_TCP, hl + n))));
     ip_send(t->laddr, t->raddr, IPPROTO_TCP, hl + n);
 }
@@ -161,6 +213,7 @@ static void tcp_output(struct tcb *t)
         t->snd_nxt = seqadd(t->snd_nxt, 1);
         rtx_arm(t);
     }
+    if (seqdiff(t->snd_nxt, t->snd_max) > 0) t->snd_max = t->snd_nxt;
     if (t->slen > 0 && t->snd_wnd == 0) rtx_arm(t);   /* to probe the window */
 }
 
@@ -188,183 +241,7 @@ static void tcp_fin(struct tcb *t)
     tcp_output(t);
 }
 
-/* ---- the user's side ---- */
-
-static int tcp_create(struct socket *s)
-{
-    struct tcb *t = tcb_alloc();
-    if (!t) return -ENOBUFS;
-    t->sock = s;
-    s->pcb = t;
-    return 0;
-}
-
-static int tcp_bind(struct socket *s, long addr, long port)
-{
-    struct tcb *t = tcb(s);
-    if (!t || t->lport) return -EINVAL;
-    if (port && tcp_port_used(port)) return -EADDRINUSE;
-    if (!port) {
-        for (int k = 0; k < 16384 && tcp_port_used(next_tcp); k++)
-            next_tcp = next_tcp == 65535 ? 49152 : next_tcp + 1;
-        port = next_tcp;
-        next_tcp = next_tcp == 65535 ? 49152 : next_tcp + 1;
-    }
-    t->laddr = addr;
-    t->lport = port;
-    return 0;
-}
-
-static int tcp_listen(struct socket *s, int backlog)
-{
-    struct tcb *t = tcb(s);
-    if (!t || (t->state != CLOSED && t->state != LISTEN)) return -EINVAL;
-    if (!t->lport) tcp_bind(s, 0, 0);
-    t->state = LISTEN;
-    t->backlog = backlog < 1 ? 1 : backlog;        /* the core caps it at net.core.somaxconn */
-    return 0;
-}
-
-static int tcp_accept(struct socket *s, struct socket *ns)
-{
-    struct tcb *l = tcb(s);
-    if (!l || l->state != LISTEN) return -EINVAL;
-    for (long i = 0; i < ntcb; i++) {
-        struct tcb *c = tcb_at(i);
-        if (!c || c->parent != l || c->state < ESTAB) continue;
-        c->parent = 0;
-        l->nchild--;
-        c->sock = ns;
-        ns->pcb = c;
-        return 0;
-    }
-    return -EAGAIN;
-}
-
-static int tcp_connect(struct socket *s, long addr, long port)
-{
-    struct tcb *t = tcb(s);
-    if (!t) return -EINVAL;
-    if (s->connecting) {                          /* the call again, after a wait */
-        if (t->state == SYN_SENT) return -EAGAIN;
-        if (t->state >= ESTAB) return 0;
-        int e = t->err;
-        t->err = 0;
-        return e ? -e : -ECONNREFUSED;
-    }
-    if (t->state == LISTEN) return -EINVAL;
-    if (t->state != CLOSED) return -EISCONN;
-    if (!port || !addr) return -EINVAL;
-    long hop;
-    if (route(addr, &hop) < 0) return -ENETUNREACH;
-    if (!t->lport) tcp_bind(s, 0, 0);
-    if (!t->laddr) t->laddr = src_for(addr);
-    t->raddr = addr;
-    t->rport = port;
-    t->iss = new_iss();
-    t->snd_una = t->iss;
-    t->snd_nxt = seqadd(t->iss, 1);
-    t->snd_wnd = 0;
-    t->state = SYN_SENT;
-    t->err = 0;
-    tcp_seg(t, t->iss, T_SYN, 0);
-    rtx_arm(t);
-    return -EINPROGRESS;
-}
-
-static long tcp_send(struct socket *s, u8 *buf, long n)
-{
-    struct tcb *t = tcb(s);
-    if (!t) return -ENOTCONN;
-    if (t->err) return -t->err;
-    if (t->finq) return -EPIPE;
-    if (t->state == SYN_SENT || t->state == SYN_RCVD) return -EAGAIN;
-    if (t->state != ESTAB && t->state != CLOSE_WAIT) return t->state == CLOSED ? -ENOTCONN : -EPIPE;
-    long room = TBUF - t->slen;
-    if (room <= 0) return -EAGAIN;
-    if (n > room) n = room;
-    for (long i = 0; i < n; i++) t->sbuf[(t->shead + t->slen + i) % TBUF] = buf[i];
-    t->slen += n;
-    tcp_output(t);
-    return n;
-}
-
-static long tcp_recv(struct socket *s, u8 *buf, long n, long flags)
-{
-    struct tcb *t = tcb(s);
-    if (!t) return 0;
-    if (t->rlen == 0) {
-        if (t->finrcvd) return 0;
-        if (t->err) { int e = t->err; t->err = 0; return e == ECONNRESET || e == ETIMEDOUT ? -e : 0; }
-        if (t->state == CLOSED) return 0;
-        if (t->state == LISTEN) return -ENOTCONN;
-        return -EAGAIN;
-    }
-    if (n > t->rlen) n = t->rlen;
-    for (long i = 0; i < n; i++) buf[i] = t->rbuf[(t->rhead + i) % TBUF];
-    if (flags & 2) return n;                      /* MSG_PEEK */
-    long before = TBUF - t->rlen;
-    t->rhead = (t->rhead + n) % TBUF;
-    t->rlen -= n;
-    /* the window opened; after the peer's FIN nothing more comes, and an
-     * ACK then could only meet a peer already gone (and its RST) */
-    if (before < t->mss && TBUF - t->rlen >= t->mss && t->state >= ESTAB && !t->finrcvd) tcp_ack(t);
-    return n;
-}
-
-static long tcp_poll(struct socket *s)
-{
-    struct tcb *t = tcb(s);
-    long r = 0;
-    if (!t) return POLLIN | POLLHUP;
-    if (t->state == LISTEN) {
-        for (long i = 0; i < ntcb; i++)
-            if (tcb_at(i) && tcbs[i]->parent == t && tcbs[i]->state >= ESTAB) r = POLLIN;
-        return r;
-    }
-    if (t->rlen > 0 || t->finrcvd || t->err || t->state == CLOSED) r = r | POLLIN;
-    if ((t->state == ESTAB || t->state == CLOSE_WAIT) && t->slen < TBUF && !t->finq) r = r | POLLOUT;
-    if (t->err) r = r | POLLERR;
-    if (t->state == CLOSED && t->err) r = r | POLLHUP | POLLOUT;
-    return r;
-}
-
-static int tcp_shutdown(struct socket *s, int how)
-{
-    struct tcb *t = tcb(s);
-    if (t && how != 0) tcp_fin(t);
-    return 0;
-}
-
-static void tcp_close(struct socket *s)
-{
-    struct tcb *t = tcb(s);
-    s->pcb = 0;
-    if (!t) return;
-    t->sock = 0;
-    if (t->state == LISTEN) {                     /* the children nobody accepted */
-        for (long i = 0; i < ntcb; i++) {
-            struct tcb *c = tcb_at(i);
-            if (c && c->parent == t) { tcp_reset(c); c->parent = 0; tcb_free(c); }
-        }
-        tcb_free(t);
-    } else if (t->state == CLOSED || t->state == SYN_SENT) tcb_free(t);
-    else if (t->rlen > 0) { tcp_reset(t); tcb_free(t); }   /* unread data: abort, as RFC 2525 says */
-    else {
-        tcp_fin(t);
-        if (t->state == FIN_WAIT2) t->until = clock_ms() + TCP_FW2_MS;
-    }
-}
-
-static int tcp_getname(struct socket *s, char *a, long *alen, int peer)
-{
-    struct tcb *t = tcb(s);
-    if (!t) return -ENOTCONN;
-    if (peer && t->state < SYN_SENT) return -ENOTCONN;
-    if (peer) sin_put(a, alen, t->raddr, t->rport);
-    else sin_put(a, alen, t->laddr, t->lport);
-    return 0;
-}
+#include "tcp_sock.h"
 
 /* ---- the network's side ---- */
 
@@ -388,19 +265,26 @@ static void tcp_rst_reply(long src, long dst, u8 *p, long n, long dlen)
     ip_send(dst, src, IPPROTO_TCP, 20);
 }
 
-static long peer_mss(u8 *p, long hl)
+static void tcp_peer_syn(struct tcb *t, u8 *p, long hl)
 {
-    for (long i = 20; i + 1 < hl;) {
-        if (p[i] == 0) break;
-        if (p[i] == 1) { i++; continue; }
-        if (p[i] == 2 && p[i + 1] == 4 && i + 3 < hl) {
-            long m = get16(p + i + 2);
-            return m < 64 ? 64 : m > TCP_MSS ? TCP_MSS : m;
-        }
-        if (p[i + 1] < 2) break;
-        i += p[i + 1];
-    }
-    return 536;
+    int shift;
+    t->mss = tcp_syn_opts(p, (int)hl, TCP_MSS, &shift);
+    if (t->state != SYN_SENT && shift >= 0) tcp_widen(t);
+    if (shift < 0) tcp_unwiden(t);
+    t->snd_shift = t->wide ? shift : 0;
+    t->rcv_shift = t->wide ? TCP_WS_SHIFT : 0;
+    t->snd_wnd = get16(p + 14);           /* SYN windows are always unscaled */
+    t->snd_wl1 = get32(p + 4);
+    t->snd_wl2 = t->snd_una;
+}
+
+static void tcp_peer_win(struct tcb *t, long seq, long ack, long field)
+{
+    long newer = seqdiff(seq, t->snd_wl1);
+    if (newer < 0 || (!newer && seqdiff(ack, t->snd_wl2) < 0)) return;
+    t->snd_wl1 = seq;
+    t->snd_wl2 = ack;
+    t->snd_wnd = tcp_win_decode(field, t->snd_shift, 0);
 }
 
 static void tcp_listen_input(struct tcb *l, long src, long dst, u8 *p, long hl)
@@ -419,11 +303,10 @@ static void tcp_listen_input(struct tcb *l, long src, long dst, u8 *p, long hl)
     c->raddr = src;
     c->rport = get16(p);
     c->rcv_nxt = seqadd(get32(p + 4), 1);
-    c->snd_wnd = get16(p + 14);
-    c->mss = peer_mss(p, hl);
     c->iss = new_iss();
     c->snd_una = c->iss;
-    c->snd_nxt = seqadd(c->iss, 1);
+    c->snd_max = c->snd_nxt = seqadd(c->iss, 1);
+    tcp_peer_syn(c, p, hl);
     c->state = SYN_RCVD;
     tcp_seg(c, c->iss, T_SYN | T_ACK, 0);
     rtx_arm(c);
@@ -433,14 +316,15 @@ static void tcp_listen_input(struct tcb *l, long src, long dst, u8 *p, long hl)
 static void tcp_acked(struct tcb *t, long ack)
 {
     long n = seqdiff(ack, t->snd_una);
-    if (n <= 0 || seqdiff(ack, t->snd_nxt) > 0) return;
+    if (n <= 0 || seqdiff(ack, t->snd_max) > 0) return;
     long d = n > t->slen ? t->slen : n;          /* the rest is the SYN or the FIN */
-    t->shead = (t->shead + d) % TBUF;
+    t->shead = (t->shead + d) % tcp_bufsize(t);
     t->slen -= d;
     t->snd_una = ack;
+    if (seqdiff(ack, t->snd_nxt) > 0) t->snd_nxt = ack;
     t->retries = 0;
     t->rto = TCP_RTO;
-    t->rtx_at = t->snd_una == t->snd_nxt ? 0 : clock_ms() + t->rto;
+    t->rtx_at = t->snd_una == t->snd_max ? 0 : clock_ms() + t->rto;
     if (t->sock) sock_wakeup(t->sock);
 }
 
@@ -469,8 +353,8 @@ static void tcp_input(long src, long dst, u8 *p, long n)
         if (flags & T_RST) { if (flags & T_ACK) tcp_drop(t, ECONNREFUSED); return; }
         if (!(flags & T_SYN) || !(flags & T_ACK)) return;
         t->rcv_nxt = seqadd(seq, 1);
-        t->mss = peer_mss(p, hl);
-        t->snd_wnd = get16(p + 14);
+        tcp_peer_syn(t, p, hl);
+        t->rcv_adv = t->rcv_nxt;
         t->state = ESTAB;
         tcp_acked(t, ack);
         tcp_ack(t);
@@ -478,7 +362,8 @@ static void tcp_input(long src, long dst, u8 *p, long n)
         return;
     }
     /* is the segment in the window? (a zero window takes only an exact seq) */
-    long rwin = TBUF - t->rlen, off = seqdiff(seq, t->rcv_nxt);
+    long rwin = seqdiff(t->rcv_adv, t->rcv_nxt), off = seqdiff(seq, t->rcv_nxt);
+    if (rwin < 0) rwin = 0;
     int ok = off == 0 || (off > 0 && off < rwin) || (off < 0 && off + dlen > 0);
     if (flags & T_RST) {
         /* a RST in TIME_WAIT is ignored (RFC 1337): the connection is
@@ -493,9 +378,12 @@ static void tcp_input(long src, long dst, u8 *p, long n)
         }
         return;
     }
+    if ((flags & T_SYN) && t->state == SYN_RCVD && off == -1) {
+        tcp_seg(t, t->iss, T_SYN | T_ACK, 0);
+        return;
+    }
     if (!ok) { if (dlen || (flags & (T_SYN | T_FIN))) tcp_ack(t); return; }
     if (flags & T_SYN) {                         /* a SYN in the window: the peer restarted */
-        if (t->state == SYN_RCVD && off == -1) { tcp_seg(t, t->iss, T_SYN | T_ACK, 0); return; }
         tcp_reset(t);
         tcp_drop(t, ECONNRESET);
         return;
@@ -504,14 +392,14 @@ static void tcp_input(long src, long dst, u8 *p, long n)
     if (t->state == SYN_RCVD) {
         if (ack != t->snd_nxt) { tcp_rst_reply(src, dst, p, n, dlen); return; }
         t->state = t->finq ? FIN_WAIT1 : ESTAB;
-        t->snd_wnd = get16(p + 14);
+        tcp_peer_win(t, seq, ack, get16(p + 14));
         tcp_acked(t, ack);
         if (t->parent && t->parent->sock) sock_wakeup(t->parent->sock);
-    } else if (seqdiff(ack, t->snd_una) >= 0 && seqdiff(ack, t->snd_nxt) <= 0) {
-        t->snd_wnd = get16(p + 14);
+    } else if (seqdiff(ack, t->snd_una) >= 0 && seqdiff(ack, t->snd_max) <= 0) {
+        tcp_peer_win(t, seq, ack, get16(p + 14));
         tcp_acked(t, ack);
     }
-    int finacked = t->finq && t->snd_una == t->snd_nxt && t->slen == 0;
+    int finacked = t->finq && t->snd_una == t->snd_max && t->slen == 0;
     if (t->state == FIN_WAIT1 && finacked) { t->state = FIN_WAIT2; if (!t->sock) t->until = clock_ms() + TCP_FW2_MS; }
     if (t->state == CLOSING && finacked) { t->state = TIME_WAIT; t->until = clock_ms() + TCP_TW_MS; }
     if (t->state == LAST_ACK && finacked) { tcb_free(t); return; }
@@ -528,9 +416,15 @@ static void tcp_input(long src, long dst, u8 *p, long n)
         need_ack = 1;
     }
     if (off != 0) { tcp_ack(t); return; }        /* out of order: dropped */
+    if (dlen > 0 && !t->sock && !t->parent) {    /* its program closed it: nobody will read */
+        tcp_reset(t);                            /* so the peer stops sending (RFC 1122 4.2.2.13) */
+        tcb_free(t);
+        return;
+    }
     if (dlen > 0 && (t->state == ESTAB || t->state == FIN_WAIT1 || t->state == FIN_WAIT2)) {
         long k = dlen > rwin ? rwin : dlen;
-        for (long i = 0; i < k; i++) t->rbuf[(t->rhead + t->rlen + i) % TBUF] = data[i];
+        long cap = tcp_bufsize(t);
+        ring_write(tcp_rbuf(t), cap, (t->rhead + t->rlen) % cap, data, k);
         t->rlen += k;
         t->rcv_nxt = seqadd(t->rcv_nxt, k);
         if (k < dlen) flags = flags - (flags & T_FIN);   /* the FIN came after what we dropped */
@@ -565,14 +459,22 @@ static void tcp_timeout(struct tcb *t)
     t->rtx_at = clock_ms() + t->rto;
     if (t->state == SYN_SENT) { tcp_seg(t, t->iss, T_SYN, 0); return; }
     if (t->state == SYN_RCVD) { tcp_seg(t, t->iss, T_SYN | T_ACK, 0); return; }
-    if (t->snd_wnd == 0 && t->slen > 0) {        /* probe the closed window with one byte */
-        tcp_seg(t, t->snd_una, T_ACK, 1);
+    long flight = seqdiff(t->snd_max, t->snd_una);
+    if (t->slen && (t->snd_wnd == 0 || (flight > t->snd_wnd && t->retries == 1))) {
+        /* Retransmit across a retracted edge once. At a closed window,
+         * a one-byte probe elicits a fresh advertisement. */
+        long k = t->snd_wnd ? flight : 1;
+        if (k > t->mss) k = t->mss;
+        if (k > t->slen) k = t->slen;
+        tcp_seg(t, t->snd_una, T_ACK, k);
+        if (!flight) t->snd_max = seqadd(t->snd_una, k);
+        t->snd_nxt = seqadd(t->snd_una, k);
         return;
     }
     t->snd_nxt = t->snd_una;                     /* go back and send it all again */
     t->rtx_at = 0;
     tcp_output(t);
-    if (!t->rtx_at && t->snd_una != t->snd_nxt) t->rtx_at = clock_ms() + t->rto;
+    if (!t->rtx_at && t->snd_una != t->snd_max) t->rtx_at = clock_ms() + t->rto;
 }
 
 static void tcp_tick(void)

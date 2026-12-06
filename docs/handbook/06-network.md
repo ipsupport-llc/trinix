@@ -14,9 +14,10 @@ does). `./trinix.sh` turns it on; `--nonet` leaves the card out.
 | 10.0.2.3 | DNS: queries go to the host's resolver |
 | 127.0.0.1 | trinix's own loopback |
 
-The network is set up at boot by /etc/rc.net; `ifconfig` shows the
-devices and their counters, `route` the default route, `netstat` the
-sockets.
+At multi-user boot /etc/rc.net gets an address, route and DNS from
+DHCP by default. `ifconfig` shows the devices and counters, `route`
+the default route, and `netstat` the sockets. See rc.conf(5) for
+static settings and dhclient(8) for managing a lease.
 
 ## Using it
 
@@ -57,6 +58,8 @@ programs through `socket.AF_UNIX` (/usr/share/doc/examples/sockets.ty).
 
 ## Limits
 
-IPv4 only (IPv6 is planned). No IP fragments, no ICMP errors relayed,
-TCP without window scaling, so one connection moves at most 64 KB per
-round trip. The whole stack is in docs/NET.md.
+IPv4 only (IPv6 is planned). The gateway does not relay ICMP errors.
+IPv4 datagrams can be fragmented and reassembled up to 32 KiB,
+including the header. TCP negotiates window scaling with supporting
+peers when the larger buffers are available. See docs/NET.md for the
+buffer and queue limits.

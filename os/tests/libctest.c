@@ -1,0 +1,349 @@
+/* libctest - cases of the posix suite (tests/posix/run.sh) for what a
+ * review of libc and the programs found wrong:
+ *
+ *   libctest strtol | semtmp | nocmd | spawnrace | utmpx | who | excl | all
+ *
+ * strtol: strtol and strtoll report a number out of range (ERANGE and
+ * the limit), and leave *end at the start when there are no digits.
+ * semtmp: sem_open's new file is written where nobody can plant a file
+ * or a symbolic link, and its temporary name is no other semaphore's.
+ * nocmd: wordexp's WRDE_NOCMD sees a $( after a ' inside ${ }, as sh does.
+ * spawnrace: posix_spawn in two threads at once: a program the one
+ * starts keeps no write end of the other's error pipe (the other's
+ * call would wait until that program ends). utmpx: processes adding
+ * login records at once lose none. who: a record file's control
+ * characters are printed as ?, and a line that is a path is not
+ * looked at. excl: open's O_CREAT|O_EXCL refuses any name that exists,
+ * a symbolic link to nothing included (and makes nothing at its
+ * target), O_NOFOLLOW refuses a link at the last component, and
+ * O_CREAT with a mode of 0 makes a file with no permission bits;
+ * mkstemp makes new 0600 files under different names, never through a
+ * link, and wants six X's.
+ *
+ * Each case prints "<case> ok" when it holds, or "<case> FAILED: why". */
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <spawn.h>
+#include <wordexp.h>
+#include <semaphore.h>
+#include <pthread.h>
+#include <utmpx.h>
+#include <dirent.h>
+#include <signal.h>
+#include <stdio.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+
+static char *what = "?";
+
+static void fail(char *why)
+{
+    printf("%s FAILED: %s (errno %d)\n", what, why, errno);
+    exit(1);
+}
+
+#define CHECK(c, why) do { if (!(c)) fail(why); } while (0)
+
+/* the file's text, up to n - 1 chars; "" when it cannot be read */
+static char *slurp(char *path, char *buf, long n)
+{
+    int fd = open(path, O_RDONLY);
+    long k = fd < 0 ? 0 : read(fd, buf, n - 1);
+    if (fd >= 0) close(fd);
+    buf[k > 0 ? k : 0] = 0;
+    return buf;
+}
+
+static void put(char *path, char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, text, strlen(text)) != (long)strlen(text)) fail("write a file");
+    close(fd);
+}
+
+/* ---- strtol ---- */
+static void t_strtol(void)
+{
+    char buf[64], *s, *e;
+    what = "strtol";
+    snprintf(buf, sizeof buf, "%ld", LONG_MAX);
+    errno = 0;
+    CHECK(strtol(buf, &e, 10) == LONG_MAX && errno == 0 && !*e, "LONG_MAX itself");
+    strcat(buf, "7");
+    errno = 0;
+    CHECK(strtol(buf, &e, 10) == LONG_MAX && errno == ERANGE && !*e, "above LONG_MAX: ERANGE, LONG_MAX, all digits taken");
+    snprintf(buf, sizeof buf, "%ld", LONG_MIN);
+    errno = 0;
+    CHECK(strtol(buf, 0, 10) == LONG_MIN && errno == 0, "LONG_MIN itself");
+    strcat(buf, "0");
+    errno = 0;
+    CHECK(strtol(buf, 0, 10) == LONG_MIN && errno == ERANGE, "below LONG_MIN: ERANGE, LONG_MIN");
+    errno = 0;
+    CHECK(strtol("99999999999999999999999999", 0, 16) == LONG_MAX && errno == ERANGE, "hex overflow");
+    snprintf(buf, sizeof buf, "%lld", LLONG_MAX);
+    errno = 0;
+    CHECK(strtoll(buf, 0, 10) == LLONG_MAX && errno == 0, "LLONG_MAX itself");
+    errno = 0;
+    CHECK(strtoll("18446744073709551617", 0, 10) == LLONG_MAX && errno == ERANGE, "2^64+1: ERANGE, not 1");
+    snprintf(buf, sizeof buf, "%lld", LLONG_MIN);
+    errno = 0;
+    CHECK(strtoll(buf, 0, 10) == LLONG_MIN && errno == 0, "LLONG_MIN itself");
+    errno = 0;
+    CHECK(strtoll("-99999999999999999999", 0, 10) == LLONG_MIN && errno == ERANGE, "below LLONG_MIN");
+    s = "  -x";
+    CHECK(strtol(s, &e, 10) == 0 && e == s, "no digits: *end at the start");
+    s = "0x";
+    CHECK(strtol(s, &e, 16) == 0 && e == s + 1, "0x without a hex digit: the 0");
+    s = " \t\v-0x1F!";
+    CHECK(strtol(s, &e, 0) == -31 && *e == '!', "blanks, sign, 0x");
+    CHECK(strtoul("-1", 0, 10) == (unsigned long)-1, "strtoul of -1");
+    printf("strtol ok\n");
+}
+
+/* ---- sem_open's new file ---- */
+static int sem_dirs(void)                /* /tmp/.sem* left behind */
+{
+    DIR *d = opendir("/tmp");
+    struct dirent *de;
+    int n = 0;
+    if (!d) return -1;
+    while ((de = readdir(d))) if (!strncmp(de->d_name, ".sem", 4)) n++;
+    closedir(d);
+    return n;
+}
+
+static void t_semtmp(void)
+{
+    char name[32], name2[32], path[64], buf[64];
+    int pid = getpid(), v = -1;
+    sem_t *s, *s2;
+    what = "semtmp";
+    /* a planted symbolic link and a planted file where the old code
+     * wrote its temporary file (/tmp/sem.NAME.PID) */
+    put("/tmp/semtmp.victim", "keep me\n");
+    snprintf(name, sizeof name, "/st%d", pid);
+    snprintf(path, sizeof path, "/tmp/sem.st%d.%d", pid, pid);
+    unlink(path);
+    CHECK(symlink("/tmp/semtmp.victim", path) == 0, "symlink");
+    s = sem_open(name, O_CREAT, 0600, 3);
+    CHECK(s != SEM_FAILED, "sem_open beside a planted link");
+    CHECK(sem_getvalue(s, &v) == 0 && v == 3, "its value");
+    CHECK(!strcmp(slurp("/tmp/semtmp.victim", buf, sizeof buf), "keep me\n"), "the link's target was written");
+    sem_close(s);
+    sem_unlink(name);
+    unlink(path);
+    /* /a.PID's file was the temporary name of /a */
+    snprintf(name2, sizeof name2, "/sa%d.%d", pid, pid);
+    snprintf(name, sizeof name, "/sa%d", pid);
+    s2 = sem_open(name2, O_CREAT | O_EXCL, 0600, 5);
+    CHECK(s2 != SEM_FAILED, "sem_open /saPID.PID");
+    s = sem_open(name, O_CREAT | O_EXCL, 0600, 0);
+    CHECK(s != SEM_FAILED, "sem_open /saPID");
+    CHECK(sem_getvalue(s2, &v) == 0 && v == 5, "the other semaphore's count was reset");
+    CHECK(sem_unlink(name) == 0, "sem_unlink /saPID");
+    sem_close(s2);
+    s2 = sem_open(name2, 0);
+    CHECK(s2 != SEM_FAILED, "the other semaphore's name went with /saPID");
+    CHECK(sem_getvalue(s2, &v) == 0 && v == 5, "the other semaphore's count");
+    sem_close(s2);
+    sem_close(s);
+    sem_unlink(name2);
+    CHECK(sem_dirs() == 0, "a /tmp/.sem directory left behind");
+    unlink("/tmp/semtmp.victim");
+    printf("semtmp ok\n");
+}
+
+/* ---- wordexp ---- */
+static void t_nocmd(void)
+{
+    wordexp_t we;
+    char *w = "${x:-'}$(echo ran > /tmp/wx.ran)${y:-'}";
+    struct stat st;
+    what = "nocmd";
+    unlink("/tmp/wx.ran");
+    CHECK(wordexp(w, &we, WRDE_NOCMD) == WRDE_CMDSUB, "a $( after ' in ${ } under WRDE_NOCMD");
+    CHECK(stat("/tmp/wx.ran", &st) < 0, "the command ran");
+    CHECK(wordexp("${x:-'$(echo a)'}", &we, WRDE_NOCMD) == WRDE_CMDSUB, "a $( between 's in ${ }");
+    CHECK(wordexp("'${x}' \"${y:-'}\"", &we, WRDE_NOCMD) == 0, "quotes around ${ } as before");
+    wordfree(&we);
+    /* the shell does run it: the scan must see what sh sees */
+    CHECK(wordexp(w, &we, 0) == 0, "the words without WRDE_NOCMD");
+    CHECK(stat("/tmp/wx.ran", &st) == 0, "sh ends ${ } at the first }: the scan and sh disagree");
+    wordfree(&we);
+    unlink("/tmp/wx.ran");
+    printf("nocmd ok\n");
+}
+
+/* ---- posix_spawn in two threads ---- */
+#define SLEEPERS 20
+#define QUICK 150
+static int sleepers[SLEEPERS], quick_done, quick_err;
+
+static void *spawn_sleepers(void *a)
+{
+    char *av[] = { "sleep", "600", 0 };
+    (void)a;
+    for (int i = 0; i < SLEEPERS; i++)
+        if (posix_spawn(&sleepers[i], "/bin/sleep", 0, 0, av, 0) != 0) sleepers[i] = 0;
+    return 0;
+}
+
+static void *spawn_quick(void *a)
+{
+    char *av[] = { "true", 0 };
+    (void)a;
+    for (int i = 0; i < QUICK; i++) {
+        int pid, st;
+        if (posix_spawn(&pid, "/bin/true", 0, 0, av, 0) != 0) { quick_err = 1; break; }
+        waitpid(pid, &st, 0);
+    }
+    __casi(&quick_done, 0, 1);
+    return 0;
+}
+
+static void t_spawnrace(void)
+{
+    pthread_t a, b;
+    int waited = 0;
+    what = "spawnrace";
+    CHECK(pthread_create(&a, 0, spawn_sleepers, 0) == 0, "pthread_create");
+    CHECK(pthread_create(&b, 0, spawn_quick, 0) == 0, "pthread_create");
+    pthread_join(a, 0);
+    /* the quick spawns end in seconds; one that waits on a sleeper
+     * holding its pipe waits 600: give up long before */
+    while (!__casi(&quick_done, 0, 0) && waited < 240) { sleep(1); waited++; }
+    int hung = !__casi(&quick_done, 0, 0);
+    for (int i = 0; i < SLEEPERS; i++) if (sleepers[i] > 0) kill(sleepers[i], SIGKILL);
+    pthread_join(b, 0);
+    for (int i = 0; i < SLEEPERS; i++) if (sleepers[i] > 0) waitpid(sleepers[i], 0, 0);
+    CHECK(!hung, "a posix_spawn waited for another thread's program");
+    CHECK(!quick_err, "posix_spawn of /bin/true");
+    printf("spawnrace ok\n");
+}
+
+/* ---- pututxline from racing processes ---- */
+#define WRITERS 6
+#define RECORDS 10
+static void t_utmpx(void)
+{
+    struct utmpx u, *r;
+    int pids[WRITERS], n = 0;
+    what = "utmpx";
+    for (int k = 0; k < WRITERS; k++) {
+        if ((pids[k] = fork()) == 0) {
+            for (int i = 0; i < RECORDS; i++) {
+                memset(&u, 0, sizeof u);
+                u.ut_type = DEAD_PROCESS;
+                u.ut_pid = getpid();
+                u.ut_id[0] = 'Q';
+                u.ut_id[1] = 'a' + k;
+                u.ut_id[2] = 'a' + i;
+                snprintf(u.ut_line, sizeof u.ut_line, "race%d.%d", k, i);
+                if (!pututxline(&u)) _exit(1);
+            }
+            _exit(0);
+        }
+    }
+    for (int k = 0; k < WRITERS; k++) {
+        int st;
+        CHECK(waitpid(pids[k], &st, 0) == pids[k] && WIFEXITED(st) && WEXITSTATUS(st) == 0, "a writer failed");
+    }
+    setutxent();
+    while ((r = getutxent()))
+        if (r->ut_type == DEAD_PROCESS && r->ut_id[0] == 'Q' && !strncmp(r->ut_line, "race", 4)) n++;
+    endutxent();
+    if (n != WRITERS * RECORDS) { printf("utmpx: %d records of %d\n", n, WRITERS * RECORDS); fail("records lost"); }
+    printf("utmpx ok\n");
+}
+
+/* ---- who over a record file anyone could write ---- */
+static void record(int fd, char *user, char *line)
+{
+    struct utmpx u;
+    memset(&u, 0, sizeof u);
+    u.ut_type = USER_PROCESS;
+    u.ut_pid = 1;
+    strncpy(u.ut_user, user, sizeof u.ut_user);
+    strncpy(u.ut_line, line, sizeof u.ut_line);
+    if (write(fd, &u, sizeof u) != (long)sizeof u) fail("write a record");
+}
+
+static void t_who(void)
+{
+    char out[2048], *l2;
+    int fd;
+    what = "who";
+    fd = open("/tmp/who.utx", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0, "open /tmp/who.utx");
+    record(fd, "ab\033[2Jcd", "../etc/passwd");
+    record(fd, "plain", "console");
+    close(fd);
+    CHECK(system("who -T /tmp/who.utx > /tmp/who.out") == 0, "who -T");
+    slurp("/tmp/who.out", out, sizeof out);
+    CHECK(!strchr(out, 27), "an escape reached the terminal");
+    CHECK(!strncmp(out, "ab?[2Jcd ? ../etc/passwd", 24), "the first line: the name with ?, state ?");
+    CHECK((l2 = strchr(out, '\n')) && !strncmp(l2 + 1, "plain    ", 9) && (l2[10] == '+' || l2[10] == '-'),
+          "the console's state");
+    unlink("/tmp/who.utx");
+    unlink("/tmp/who.out");
+    printf("who ok\n");
+}
+
+/* ---- excl ---- */
+static void t_excl(void)
+{
+    char tpl[32], names[8][32];
+    struct stat st;
+    what = "excl";
+    unlink("/tmp/ex.f"); unlink("/tmp/ex.l"); unlink("/tmp/ex.t"); unlink("/tmp/ex.d");
+    put("/tmp/ex.f", "old\n");
+    CHECK(open("/tmp/ex.f", O_RDWR | O_CREAT | O_EXCL, 0600) < 0 && errno == EEXIST, "O_EXCL on a file");
+    CHECK(symlink("/tmp/ex.t", "/tmp/ex.l") == 0, "symlink");
+    CHECK(open("/tmp/ex.l", O_RDWR | O_CREAT | O_EXCL, 0600) < 0 && errno == EEXIST, "O_EXCL on a dangling link");
+    CHECK(stat("/tmp/ex.t", &st) < 0, "O_EXCL made the link's target");
+    CHECK(symlink("/tmp/ex.f", "/tmp/ex.d") == 0, "symlink 2");
+    CHECK(open("/tmp/ex.d", O_RDONLY | O_NOFOLLOW) < 0 && errno == ELOOP, "O_NOFOLLOW on a link");
+    int fd = open("/tmp/ex.f", O_RDONLY | O_NOFOLLOW);
+    CHECK(fd >= 0, "O_NOFOLLOW on a file");
+    close(fd);
+    fd = open("/tmp/ex.n", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0, "O_EXCL on a new name");
+    close(fd);
+    unlink("/tmp/ex.n");
+    fd = open("/tmp/ex.z", O_RDWR | O_CREAT | O_EXCL, 0);     /* a mode of 0 is 0, as POSIX says */
+    CHECK(fd >= 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0, "O_CREAT with mode 0");
+    close(fd);
+    unlink("/tmp/ex.z");
+    for (int k = 0; k < 8; k++) {
+        strcpy(tpl, "/tmp/mkst.XXXXXX");
+        fd = mkstemp(tpl);
+        CHECK(fd >= 0, "mkstemp");
+        CHECK(fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_size == 0, "mkstemp's mode");
+        close(fd);
+        for (int j = 0; j < k; j++) CHECK(strcmp(names[j], tpl) != 0, "mkstemp gave a name twice");
+        strcpy(names[k], tpl);
+    }
+    for (int k = 0; k < 8; k++) unlink(names[k]);
+    strcpy(tpl, "/tmp/mkst.XXXXX");
+    CHECK(mkstemp(tpl) < 0 && errno == EINVAL, "mkstemp with five X's");
+    unlink("/tmp/ex.f"); unlink("/tmp/ex.l"); unlink("/tmp/ex.d");
+    printf("excl ok\n");
+}
+
+int main(int argc, char **argv)
+{
+    char *c = argc > 1 ? argv[1] : "all";
+    int all = !strcmp(c, "all");
+    if (all || !strcmp(c, "strtol")) t_strtol();
+    if (all || !strcmp(c, "semtmp")) t_semtmp();
+    if (all || !strcmp(c, "nocmd")) t_nocmd();
+    if (all || !strcmp(c, "spawnrace")) t_spawnrace();
+    if (all || !strcmp(c, "utmpx")) t_utmpx();
+    if (all || !strcmp(c, "who")) t_who();
+    if (all || !strcmp(c, "excl")) t_excl();
+    return 0;
+}

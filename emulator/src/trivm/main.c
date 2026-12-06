@@ -8,6 +8,7 @@
 static VM *cur_vm;
 static void dump_harts(void)
 {
+    nic_dump_request();                 /* the gateway writes its state too (nic.c) */
     if (!cur_vm) return;
     Mach *m = cur_vm->m;
     for (int h = 0; h < m->nharts; h++) {
@@ -53,7 +54,7 @@ int vm_load_image(VM *vm, const char *path)
 static void usage(const char *p)
 {
     fprintf(stderr,
-        "usage: %s [-m trytes] [-d disk.img] [-n] [-N h:g] [-t] [-v] boot.tri\n"
+        "usage: %s [-m trytes] [-d disk.img] [-n] [-N h:g] [--tap IF] [-t] [-v] boot.tri\n"
         "       %s -m rv64 [options] program.elf  (the RV64 machine, docs/ISA-RV64.md)\n"
         "  -m N  RAM size in trytes (default 3^17 = 129140163)\n"
         "  -c N  harts (CPUs), default 1 or $TRIVM_CPUS; the kernel starts the others\n"
@@ -97,6 +98,13 @@ int trivm_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) crash_load_symbols(argv[++i]);
         else if (!strcmp(argv[i], "-n")) net = 1;
+        else if (!strcmp(argv[i], "--tap") && i + 1 < argc) {
+            if (!nic_tap_arg(argv[++i])) {
+                fprintf(stderr, "trivm: --tap is for Linux hosts\n");
+                return 64;
+            }
+            net = 1;
+        }
         else if (!strcmp(argv[i], "-N") && i + 1 < argc) {
             if (!nic_forward_arg(argv[++i])) {
                 fprintf(stderr, "trivm: bad -N %s (hostport:guestport)\n", argv[i]);
@@ -153,6 +161,7 @@ int trivm_main(int argc, char **argv)
         net_detach(m);
         mach_free(m);
         if (rc != 254) return rc;
+        host_rearm_power();
         printf("\n[trivm: reboot]\n");
     }
 }

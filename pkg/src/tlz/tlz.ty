@@ -1,0 +1,505 @@
+"""tlz - lossless text compression with TriLM and an arithmetic coder.
+
+    tlz [-c] [-v] FILE          pack FILE into FILE.tlz
+    tlz -d [-c] [-v] FILE.tlz    unpack it again
+    tlz -t [-v] FILE.tlz         test it (unpack in memory, write nothing)
+
+The language model (TriLM 99M, /var/db/nn/trilm99m.tlm, or $TLZ_MODEL)
+gives the next token's probabilities as an exact integer CDF
+(tnn.cdf); a binary arithmetic coder spends about -log2 p bits on the
+token that comes, and the decoder runs the same model over the tokens
+it recovers, so it sees the same CDFs to the last digit. TriLM's
+inference is integer-only and gives the same logits in trinix and
+under CPython (tests/ty/pyrun.py), so a file packed on one side
+unpacks on the other.
+
+The text is tokenized with the model's tokenizer and coded in
+segments of BLOCK tokens; each new segment first re-feeds the last
+OVERLAP tokens of the text so far (they are not coded again), which
+bounds every position to OVERLAP + BLOCK of the model's context. The
+first token of the file has no context: it is coded uniformly over
+the vocabulary. The packed file is:
+
+    offset  size  what
+    0       4     "TLZ1"
+    4       8     the model's identity (tnn.modelid of the .tlm)
+    12      8     the text's length in characters
+    20      8     the number of tokens
+    28      2     BLOCK, then 2 bytes OVERLAP
+    32      ...   the coded bytes (bits MSB-first, zero-padded)
+
+(all numbers little-endian). What is packed is text: the file as read
+in text mode (one code point per tryte in trinix, UTF-8 on a host;
+CR LF and CR read as LF, as everywhere in Tryton). A text that does
+not come back whole from the tokenizer's pieces -- code points above
+9841 that a Tryton str cannot hold, NUL, what is not text at all --
+is refused, not packed wrongly.
+
+The coder is the Witten-Neal-Cleary arithmetic coder on 32-bit
+registers. Tryton's int is a 27-trit word (about 42 bits) and wraps,
+so range * cumfreq (up to 2^32 * (vocab + 3^14)) does not fit:
+muldivmod() computes (a * b) // c in base 256, a digit at a time,
+and no intermediate passes c * 256. The output is bytes, not trits:
+the same file then works on the host and on riscv64 byte files, and
+the size is reported in bits per character (and trits per character,
+the same number in trits: bits * log_3 2).
+
+Tryton v1 has no sys.stdout.buffer, so -c of a packed file writes a
+temporary file and cats it. Without -c and -t the input is removed
+after a successful pack or unpack, as with gzip; an output file that
+exists is refused. The same program runs under CPython."""
+import os
+import sys
+import subprocess
+from tnn import Model, load, encode, piece, embed, attn, mlp, head, cdf, findcdf, totalfreq, modelid
+
+MODEL = os.environ.get("TLZ_MODEL", "/var/db/nn/trilm99m.tlm")
+BLOCK = 128                     # tokens coded per segment
+OVERLAP = 32                    # tokens re-fed (not coded) per segment
+TOP = 4294967296                # 2^32, the coder's register size
+HALF = 2147483648
+Q1 = 1073741824
+Q3 = 3221225472
+
+
+def die(msg: str) -> None:
+    print("tlz: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def clock_cs() -> int:
+    """centiseconds since boot (/proc/uptime); 0 where there is none"""
+    try:
+        s = open("/proc/uptime").read().split(" ")[0]
+    except OSError:
+        return 0
+    parts = s.split(".")
+    if not parts[0].isdigit():
+        return 0
+    cs = int(parts[0]) * 100
+    if len(parts) > 1 and parts[1].isdigit():
+        cs += int((parts[1] + "00")[:2])
+    return cs
+
+
+def fmt2(h: int) -> str:
+    """a number in hundredths as x.yy (no floats in Tryton v1)"""
+    s = str(h % 100)
+    if len(s) == 1:
+        s = "0" + s
+    return str(h // 100) + "." + s
+
+
+def muldivmod(a: int, b: int, c: int) -> list[int]:
+    """[(a * b) // c, (a * b) % c] for a <= 2^32, b < 2^23, c <= 2^32,
+    a base-256 digit at a time, so nothing passes c * 256 and every
+    product stays inside a 27-trit word"""
+    digits: list[int] = []
+    x = a
+    while x > 0:
+        digits.append(x % 256)
+        x = x // 256
+    if len(digits) == 0:
+        digits.append(0)
+    q = 0
+    r = 0
+    i = len(digits) - 1
+    while i >= 0:
+        cur = r * 256 + digits[i] * b
+        qd = cur // c
+        r = cur - qd * c
+        q = q * 256 + qd
+        i -= 1
+    return [q, r]
+
+
+# ---- the arithmetic coder: state [low, high, pending, bitbuf, bits] ----
+def enc_bit(st: list[int], out: list[int], bit: int) -> None:
+    st[3] = st[3] * 2 + bit
+    st[4] += 1
+    if st[4] == 8:
+        out.append(st[3])
+        st[3] = 0
+        st[4] = 0
+
+
+def enc_bitp(st: list[int], out: list[int], bit: int) -> None:
+    """a bit and the pending opposite bits of the E3 runs"""
+    enc_bit(st, out, bit)
+    while st[2] > 0:
+        enc_bit(st, out, 1 - bit)
+        st[2] -= 1
+
+
+def enc_sym(st: list[int], out: list[int], cum: int, freq: int, total: int) -> None:
+    rng = st[1] - st[0] + 1
+    hi = muldivmod(rng, cum + freq, total)[0]
+    lo = muldivmod(rng, cum, total)[0]
+    st[1] = st[0] + hi - 1
+    st[0] = st[0] + lo
+    while True:
+        if st[1] < HALF:
+            enc_bitp(st, out, 0)
+        elif st[0] >= HALF:
+            enc_bitp(st, out, 1)
+            st[0] -= HALF
+            st[1] -= HALF
+        elif st[0] >= Q1 and st[1] < Q3:
+            st[2] += 1
+            st[0] -= Q1
+            st[1] -= Q1
+        else:
+            break
+        st[0] = (st[0] * 2) % TOP
+        st[1] = (st[1] * 2 + 1) % TOP
+
+
+def enc_flush(st: list[int], out: list[int]) -> None:
+    st[2] += 1
+    if st[0] < Q1:
+        enc_bitp(st, out, 0)
+    else:
+        enc_bitp(st, out, 1)
+    if st[4] > 0:
+        out.append(st[3] * 2 ** (8 - st[4]))
+        st[3] = 0
+        st[4] = 0
+
+
+# ---- the decoder: state [low, high, value, bytepos, bitpos] ----
+def dec_bit(st: list[int], data: bytes) -> int:
+    if st[3] >= len(data):
+        return 0
+    bit = (data[st[3]] // 2 ** (7 - st[4])) % 2
+    st[4] += 1
+    if st[4] == 8:
+        st[4] = 0
+        st[3] += 1
+    return bit
+
+
+def dec_new(data: bytes) -> list[int]:
+    st = [0, TOP - 1, 0, 0, 0]
+    for i in range(32):
+        st[2] = st[2] * 2 + dec_bit(st, data)
+    return st
+
+
+def dec_target(st: list[int], total: int) -> int:
+    """the cumulative frequency the next symbol's interval must hold"""
+    rng = st[1] - st[0] + 1
+    qr = muldivmod(st[2] - st[0] + 1, total, rng)
+    if qr[1] == 0:
+        return qr[0] - 1
+    return qr[0]
+
+
+def dec_sym(st: list[int], data: bytes, cum: int, freq: int, total: int) -> None:
+    rng = st[1] - st[0] + 1
+    hi = muldivmod(rng, cum + freq, total)[0]
+    lo = muldivmod(rng, cum, total)[0]
+    st[1] = st[0] + hi - 1
+    st[0] = st[0] + lo
+    while True:
+        if st[1] < HALF:
+            pass
+        elif st[0] >= HALF:
+            st[0] -= HALF
+            st[1] -= HALF
+            st[2] -= HALF
+        elif st[0] >= Q1 and st[1] < Q3:
+            st[0] -= Q1
+            st[1] -= Q1
+            st[2] -= Q1
+        else:
+            break
+        st[0] = (st[0] * 2) % TOP
+        st[1] = (st[1] * 2 + 1) % TOP
+        st[2] = (st[2] * 2) % TOP + dec_bit(st, data)
+
+
+def feed(m: Model, tok: int, pos: int) -> None:
+    """one token through every layer; its keys and values at pos"""
+    embed(m, tok)
+    for l in range(m.nlayers):
+        attn(m, l, pos)
+        mlp(m, l)
+
+
+def pack(m: Model, ids: list[int]) -> bytes:
+    """the coded bytes of the tokens (BLOCK a segment, OVERLAP re-fed)"""
+    st = [0, TOP - 1, 0, 0, 0]
+    out: list[int] = []
+    start = 0
+    while start < len(ids):
+        seg = min(BLOCK, len(ids) - start)
+        warm = ids[max(0, start - OVERLAP):start]
+        pos = 0
+        for t in warm:
+            feed(m, t, pos)
+            pos += 1
+        have = len(warm) > 0
+        if have:
+            head(m)
+        for j in range(seg):
+            t = ids[start + j]
+            if have:
+                c = cdf(m, t)
+                enc_sym(st, out, c[0], c[1], c[2])
+            else:
+                enc_sym(st, out, t, 1, m.vocab)
+                have = True
+            if j + 1 < seg:
+                feed(m, t, pos)
+                pos += 1
+                head(m)
+        start += seg
+    enc_flush(st, out)
+    return bytes(out)
+
+
+def unpack(m: Model, data: bytes, ntok: int, block: int, overlap: int) -> list[int]:
+    """the tokens of the coded bytes, by the same segments as pack()"""
+    st = dec_new(data)
+    ids: list[int] = []
+    while len(ids) < ntok:
+        start = len(ids)
+        seg = min(block, ntok - start)
+        warm = ids[max(0, start - overlap):start]
+        pos = 0
+        for t in warm:
+            feed(m, t, pos)
+            pos += 1
+        have = len(warm) > 0
+        if have:
+            head(m)
+        for j in range(seg):
+            t = 0
+            if have:
+                r = findcdf(m, dec_target(st, totalfreq(m)))
+                t = r[0]
+                dec_sym(st, data, r[1], r[2], r[3])
+            else:
+                t = dec_target(st, m.vocab)
+                dec_sym(st, data, t, 1, m.vocab)
+                have = True
+            ids.append(t)
+            if j + 1 < seg:
+                feed(m, t, pos)
+                pos += 1
+                head(m)
+    return ids
+
+
+def put64(out: list[int], v: int) -> None:
+    """8 bytes, little-endian, a digit at a time (256 ** 6 wraps a
+    27-trit word, so no powers)"""
+    for i in range(8):
+        out.append(v % 256)
+        v = v // 256
+
+
+def put16(out: list[int], v: int) -> None:
+    out.append(v % 256)
+    out.append((v // 256) % 256)
+
+
+def get64(data: bytes, i: int) -> int:
+    v = 0
+    k = 7
+    while k >= 0:
+        v = v * 256 + data[i + k]
+        k -= 1
+    return v
+
+
+def get16(data: bytes, i: int) -> int:
+    return data[i] + data[i + 1] * 256
+
+
+def header(mid: int, nchars: int, ntok: int) -> bytes:
+    out: list[int] = [84, 76, 90, 49]          # TLZ1
+    put64(out, mid)
+    put64(out, nchars)
+    put64(out, ntok)
+    put16(out, BLOCK)
+    put16(out, OVERLAP)
+    return bytes(out)
+
+
+def detext(m: Model, ids: list[int]) -> str:
+    parts: list[str] = []
+    for t in ids:
+        parts.append(piece(m, t))
+    return "".join(parts)
+
+
+def nchars_of(text: str) -> int:
+    """the text's length in characters (code points), the header's
+    count: len() on a byte machine (riscv64) counts UTF-8 bytes, so
+    count the lead bytes of the UTF-8 form, the same number in
+    trinix on both machines and under CPython"""
+    n = 0
+    for by in text.encode():
+        if by < 128 or by >= 192:
+            n += 1
+    return n
+
+
+def report(what: str, name: str, nchars: int, nbytes: int, ntok: int, cs: int) -> None:
+    """-v: sizes, the ratio, bits and trits per character, the speed"""
+    msg = name + ": " + str(nchars) + " chars, " + str(ntok) + " tokens, " + what + " " + str(nbytes) + " bytes"
+    if nchars > 0:
+        msg += " (" + fmt2(nbytes * 10000 // nchars) + "%, "
+        msg += fmt2(nbytes * 800 // nchars) + " bits/char, "
+        msg += fmt2(nbytes * 8 * 63093 // (nchars * 1000)) + " trits/char)"
+    if cs > 0 and ntok > 0:
+        msg += ", " + fmt2(cs) + " s, " + fmt2(ntok * 10000 // cs) + " tokens/s"
+    print(msg, file=sys.stderr)
+
+
+def cat_out(data: bytes) -> None:
+    """bytes to stdout: Tryton v1 has no sys.stdout.buffer, so a
+    temporary file and cat (both present on the host and in trinix)"""
+    tmp = ".tlz" + str(os.getpid()) + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    r = subprocess.run(["cat", tmp])
+    os.remove(tmp)
+    if r.returncode != 0:
+        die("cat " + tmp + " failed")
+
+
+def read_text(path: str) -> str:
+    try:
+        return open(path).read()
+    except OSError as e:
+        die(str(e))
+    except UnicodeDecodeError:
+        die(path + ": not UTF-8 text; only text can be packed")
+    return ""
+
+
+def read_bytes(path: str) -> bytes:
+    try:
+        return open(path, "rb").read()
+    except OSError as e:
+        die(str(e))
+    return b""
+
+
+def write_bytes(path: str, data: bytes) -> None:
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        die(str(e))
+
+
+def write_text(path: str, text: str) -> None:
+    try:
+        with open(path, "w") as f:
+            f.write(text)
+    except OSError as e:
+        die(str(e))
+
+
+def usage() -> None:
+    print("usage: tlz [-c] [-v] FILE | tlz -d [-c] [-v] FILE.tlz | tlz -t [-v] FILE.tlz", file=sys.stderr)
+    sys.exit(2)
+
+
+mode = 0                        # 0 pack, 1 unpack, 2 test
+tocat = False
+verb = False
+files: list[str] = []
+for w in sys.argv[1:]:
+    if w == "-d":
+        mode = 1
+    elif w == "-t":
+        mode = 2
+    elif w == "-c":
+        tocat = True
+    elif w == "-v":
+        verb = True
+    elif w.startswith("-") and len(w) > 1:
+        usage()
+    else:
+        files.append(w)
+if len(files) != 1:
+    usage()
+path = files[0]
+
+if not os.path.exists(MODEL):
+    die("the model " + MODEL + " is not installed (on the host: make trilm; "
+        "in trinix: ty /usr/share/nn/trilm.ty on a terminal downloads it)")
+m = load(MODEL)
+if BLOCK + OVERLAP > m.ctx:
+    die("the model's context (" + str(m.ctx) + ") holds no segment of "
+        + str(OVERLAP) + " + " + str(BLOCK) + " tokens")
+mid = modelid(m)
+
+if mode == 0:
+    if path.endswith(".tlz"):
+        die(path + ": already has the .tlz suffix")
+    outname = path + ".tlz"
+    if not tocat and os.path.exists(outname):
+        die(outname + " exists; not overwritten")
+    text = read_text(path)
+    ids = encode(m, text)
+    if detext(m, ids) != text:
+        die(path + ": the text does not round-trip through the model's "
+            "tokenizer (code points above 9841, NUL and non-text are not "
+            "supported); nothing written")
+    t0 = clock_cs()
+    coded = pack(m, ids) if len(ids) > 0 else b""
+    data = header(mid, nchars_of(text), len(ids)) + coded
+    if tocat:
+        cat_out(data)
+    else:
+        write_bytes(outname, data)
+        os.remove(path)
+    if verb:
+        report("->", path, nchars_of(text), len(data), len(ids), clock_cs() - t0)
+else:
+    data = read_bytes(path)
+    if len(data) < 32 or data[:4] != b"TLZ1":
+        die(path + ": not a tlz file (no TLZ1 header)")
+    if get64(data, 4) != mid:
+        die(path + ": packed with another model (id " + str(get64(data, 4))
+            + ", this one is " + str(mid) + "); the same .tlm must unpack it")
+    nchars = get64(data, 12)
+    ntok = get64(data, 20)
+    block = get16(data, 28)
+    overlap = get16(data, 30)
+    if block < 1 or block + overlap > m.ctx:
+        die(path + ": a bad segment size in the header")
+    outname = ""
+    if mode == 1 and not tocat:
+        if not path.endswith(".tlz"):
+            die(path + ": -d needs the .tlz suffix (or -c)")
+        outname = path[:-4]
+        if os.path.exists(outname):
+            die(outname + " exists; not overwritten")
+    t0 = clock_cs()
+    dids: list[int] = []
+    if ntok > 0:
+        dids = unpack(m, data[32:], ntok, block, overlap)
+    text = detext(m, dids)
+    if nchars_of(text) != nchars:
+        die(path + ": corrupt (the text is " + str(nchars_of(text))
+            + " characters, the header says " + str(nchars) + ")")
+    if mode == 2:
+        if verb:
+            report("ok,", path, nchars, len(data), ntok, clock_cs() - t0)
+        else:
+            print(path + ": ok", file=sys.stderr)
+    elif tocat:
+        sys.stdout.write(text)
+        if verb:
+            report("<-", path, nchars, len(data), ntok, clock_cs() - t0)
+    else:
+        write_text(outname, text)
+        os.remove(path)
+        if verb:
+            report("<-", path, nchars, len(data), ntok, clock_cs() - t0)

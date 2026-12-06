@@ -33,6 +33,10 @@ int main(void)
     show("r", r.vals[0] + r.vals[2]);
     show("lit", px(&(struct pt){ 4, 5 }) + sum((int[]){ 1, 2, 3 }, 3) * 100);
     struct pt *pp = &(struct pt){ .x = 1 };
+    struct rec nested = (struct rec){ .p = q, .name = "n" };
+    struct pt pair[] = { q, 6, 7 };
+    show("nested", px(&nested.p) + nested.name[0]);
+    show("pair", px(&pair[0]) * 100 + px(&pair[1]));
     show("litp", pp->x + pp->y);
     return 0;
 }
