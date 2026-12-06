@@ -30,6 +30,7 @@ void arch_cons_putc(long c);
 long arch_cons_getc(void);
 long arch_cons_rows(void);
 long arch_cons_cols(void);
+void arch_cons_onlcr(long on);
 long arch_clock_ms(void);
 long arch_epoch(void);
 void arch_timer_start(long ms);
@@ -39,6 +40,7 @@ void arch_irq_ack(long n);
 #define DISK_WRITE 1
 long arch_disk_io(long op, long blk, void *buf);
 long arch_disk_blocks(void);
+long arch_disk_flush(void);
 long arch_entropy(void);
 long arch_instret(void);
 long arch_uinstret(void);
@@ -80,6 +82,7 @@ void arch_set_frame(long tf);
 #define IRQ_CON     2
 #define IRQ_IPI     3
 #define IRQ_NET     4
+#define IRQ_POWER   5
 #define IRQ_MAX     8
 
 /* ---- memory ---- */
@@ -105,4 +108,8 @@ long arch_user_pc(long *tf);
 #define NCPU 8
 #define KSTACK_PAGES 4
 
+/* no SD boot partition on this machine (/dev/mmcblk1p1, dev.c) */
+#define arch_boot_sectors()             0L
+#define arch_panic_reboot()             0L
+#define arch_boot_sector(op, s, buf)    (-1L)
 #endif

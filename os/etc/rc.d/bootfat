@@ -1,0 +1,61 @@
+# A kernel update on a board's boot partition (bootfat(8)): sysupdate
+# wrote a file TRIALn naming the new kernel slot, then the new Image
+# (the old one kept as Image.old). U-Boot boots the new Image once and,
+# if that boot did not get here, Image.old. This boot decides, by the
+# slot the kernel matched the loaded Image to (kernel.bootslot): the new
+# slot keeps the update and TRIALn goes; any other means the new kernel
+# did not start, so the running kernel becomes Image again, its slot the
+# active one (kinstall -r), and TRIALn goes.
+. /etc/rc.subr
+
+name=bootfat
+start_cmd=bootfat_start
+stop_cmd=bootfat_stop
+
+bootfat_start()
+{
+    tmp=$(/bin/mktemp -d /tmp/bootfat.XXXXXX) || return 1
+    bootfat_settle
+    st=$?
+    /bin/rm -rf "$tmp"
+    return $st
+}
+
+bootfat_settle()
+{
+    marker=
+    for g in 1 2 3 4 5 6 7 8 9 0; do
+        if /sbin/bootfat get TRIAL$g "$tmp/trial" 2>/dev/null; then marker=TRIAL$g; break; fi
+    done
+    [ -n "$marker" ] || return 0
+    want=$(cat "$tmp/trial")
+    slot=$(cat /proc/sys/kernel/bootslot)
+    if [ "$want" = "$slot" ]; then
+        /sbin/bootfat rm $marker && /bin/logger -t bootfat -p daemon.notice "the new kernel started in slot $slot: it stays"
+        return
+    fi
+    # the running kernel back as Image: the running tree's copy, else Image.old
+    kernel=/usr/lib/visionfive2.Image
+    if [ ! -f $kernel ]; then
+        /sbin/bootfat get Image.old "$tmp/old" && kernel="$tmp/old"
+    fi
+    if [ -f "$kernel" ] && /sbin/bootfat put Image "$kernel" && /sbin/kinstall -r > /dev/null && /sbin/bootfat rm $marker; then
+        /bin/logger -s -t bootfat -p daemon.warning "the new kernel (slot $want) did not start; slot $slot and its kernel are back"
+    else
+        /bin/logger -s -t bootfat -p daemon.err "the new kernel (slot $want) did not start, and the previous one could not be put back fully"
+    fi
+}
+
+bootfat_stop()
+{
+    return 0
+}
+
+load_rc_config
+if [ "$bootfat_enable" = AUTO ]; then
+    bootfat_enable=NO
+    if /sbin/bootfat ls > /dev/null 2>&1; then
+        bootfat_enable=YES
+    fi
+fi
+run_rc_command "$1"

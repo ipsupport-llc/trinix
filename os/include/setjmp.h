@@ -13,8 +13,13 @@
 #endif
 int setjmp(jmp_buf env);
 void longjmp(jmp_buf env, int val);
-#define sigsetjmp(env, save) setjmp(env)
-#define siglongjmp(env, val) longjmp(env, val)
-#define _setjmp(env) setjmp(env)              /* no signal mask is saved anyway */
+/* sigsetjmp(env, save): setjmp that, when save is not 0, also keeps the
+ * signal mask, which siglongjmp then puts back (leaving a handler by
+ * siglongjmp unblocks its signal). setjmp and longjmp leave the mask
+ * alone. env's last two words hold the flag and the mask */
+void __sigjmp_save(sigjmp_buf env, int save);
+#define sigsetjmp(env, save) (__sigjmp_save((env), (save)), setjmp(env))
+void siglongjmp(sigjmp_buf env, int val);
+#define _setjmp(env) setjmp(env)
 #define _longjmp(env, val) longjmp(env, val)
 #endif

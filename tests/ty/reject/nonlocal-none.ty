@@ -1,0 +1,7 @@
+# error: no binding for nonlocal 'x' found
+def outer() -> int:
+    def inner() -> int:
+        nonlocal x
+        return x
+    return inner()
+print(outer())

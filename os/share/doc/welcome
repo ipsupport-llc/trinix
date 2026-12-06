@@ -59,9 +59,11 @@ Where things are
   /usr/share/doc/handbook   the trinix handbook: mdv /usr/share/doc/handbook/README.md
   /usr/share/doc/reference  how the parts work (OS.md, NET.md, TRYTON.md...)
   /usr/share/doc/examples  small programs to read and run
+  /usr/share/doc/AGENTS.md  the programming guide for coding agents
   /var/www      what httpd serves on port 80 (service httpd enable)
   /proc         processes, harts, memory, network
   help          the shell's syntax and builtins; ls /bin for programs
+  man           a page for every command: man ls, man -k WORD, man intro
 
 Leaving
 -------

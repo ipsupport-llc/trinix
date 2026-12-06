@@ -233,6 +233,42 @@ void tlm_dense1(const long *w, long rows, long nw, const long *pl, int np, long 
     }
 }
 
+#ifndef __trivm__
+/* a byte machine's dense product over weights unpacked at load
+ * (a->t8, t->hq: one signed char each): acc[r] = row r . q, the same
+ * exact sum the packed planes and t_dot give, split by rows as
+ * tlm_dense splits them */
+struct mv8 { const signed char *w; long cols; const long *q; long *acc; };
+
+static void mv8_rows(void *a, int k, long r0, long r1)
+{
+    struct mv8 *p = a;
+    (void)k;
+    for (long r = r0; r < r1; r++) {
+        const signed char *row = p->w + r * p->cols, *e = row + p->cols;
+        const long *q = p->q;
+        long s = 0;
+        for (; row < e; row++, q++) {
+            long w = *row;
+            if (w) s += w * *q;
+        }
+        p->acc[r] = s;
+    }
+}
+
+static void mv8(const signed char *w, long rows, long cols, const long *q, long *acc)
+{
+    struct mv8 p;
+    p.w = w; p.cols = cols; p.q = q; p.acc = acc;
+    if (rows < 64) mv8_rows(&p, 0, 0, rows);
+    else tlm_par(mv8_rows, &p, rows);
+}
+
+#define FAST8(t) ((t)->hq != 0)
+#else
+#define FAST8(t) 0
+#endif
+
 /* out = (the matrix . q8) * mat scale * step, in units of 3^-eo */
 static void matvec(struct tlm *t, struct tlm_mat *a, tf step, long eo, long *out)
 {
@@ -240,6 +276,10 @@ static void matvec(struct tlm *t, struct tlm_mat *a, tf step, long eo, long *out
     c.m = a->m;
     c.e = a->e;
     c = tf_mul(c, step);
+#ifndef __trivm__
+    if (a->t8) mv8(a->t8, a->rows, a->cols, t->q8, t->acc);
+    else
+#endif
     tlm_dense(a->w, a->rows, a->words, t->pl, (int)t->aplanes, t->acc);
     scalev(t->acc, a->rows, c, eo, out);
 }
@@ -247,13 +287,12 @@ static void matvec(struct tlm *t, struct tlm_mat *a, tf step, long eo, long *out
 int tlm_embed(struct tlm *t, long tok)
 {
     long *w = t->t2;
-    char *e = (char *)(w + 2);
     tf s;
-    if (lseek(t->fd, (t->off_emb + tok * t->erow) * 3, SEEK_SET) < 0 ||
-        read(t->fd, w, t->erow * 3) != t->erow * 3) return -1;
+    if (lseek(t->fd, (t->off_emb + tok * t->erow) * TLM_WBYTES, SEEK_SET) < 0 ||
+        tlm_rdw(t->fd, w, t->erow) < 0) return -1;
     s.m = w[0];
     s.e = w[1];
-    for (long i = 0; i < t->dim; i++) t->t1[i] = e[i];
+    for (long i = 0; i < t->dim; i++) t->t1[i] = tlm_tryte(w[2 + i / 3], (int)(i % 3));
     scalev(t->t1, t->dim, s, XU, t->x);
     return 0;
 }
@@ -307,7 +346,7 @@ void tlm_attn(struct tlm *t, long l, long pos)
     long *q = t->t2, *k = t->kc + (l * t->ctx + pos) * n, *v = t->vc + (l * t->ctx + pos) * n;
     long *c = t->cos + pos * half, *s = t->sin + pos * half, *o = t->t3;
     tf st = norm_quant(t, t->x, L->g1, L->g1e);
-    tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
+    if (!FAST8(t)) tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
     matvec(t, &L->mat[0], st, AU, q);
     matvec(t, &L->mat[1], st, AU, k);
     matvec(t, &L->mat[2], st, AU, v);
@@ -326,7 +365,7 @@ void tlm_attn(struct tlm *t, long l, long pos)
     else attn_heads(&ah, 0, 0, t->nheads);
     st = quant(o, n, t->qmax, t->q8);
     st.e -= AU;
-    tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
+    if (!FAST8(t)) tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
     matvec(t, &L->mat[3], st, XU, o);
     for (long i = 0; i < n; i++) t->x[i] += o[i];
 }
@@ -336,7 +375,7 @@ void tlm_mlp(struct tlm *t, long l)
     struct tlm_layer *L = &t->layer[l];
     long n = t->dim, f = t->ffn, *g = t->t2, *u = t->t3;
     tf st = norm_quant(t, t->x, L->g2, L->g2e);
-    tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
+    if (!FAST8(t)) tlm_planes(t->q8, n, (int)t->aplanes, t->pl);
     matvec(t, &L->mat[4], st, FU, g);
     matvec(t, &L->mat[5], st, FU, u);
     for (long i = 0; i < f; i++) {                     /* SiLU(g) * u, sigmoid from exp */
@@ -347,7 +386,7 @@ void tlm_mlp(struct tlm *t, long l)
     }
     st = quant(g, f, t->qmax, t->q8);
     st.e -= 2 * FU;
-    tlm_planes(t->q8, f, (int)t->aplanes, t->pl);
+    if (!FAST8(t)) tlm_planes(t->q8, f, (int)t->aplanes, t->pl);
     matvec(t, &L->mat[6], st, XU, u);
     for (long i = 0; i < n; i++) t->x[i] += u[i];
 }
@@ -380,7 +419,12 @@ long tlm_head(struct tlm *t)
     long nw = (t->dim + 26) / 27, V = t->vocab, best;
     struct hscale h;
     tf st = norm_quant(t, t->x, t->gf, t->gfe);
-    tlm_planes(t->q8, t->dim, (int)t->aplanes, t->pl);
+    if (!FAST8(t)) tlm_planes(t->q8, t->dim, (int)t->aplanes, t->pl);
+#ifndef __trivm__
+    if (FAST8(t))
+        mv8(t->hq, V, t->dim, t->q8, t->logits);
+    else
+#endif
     if (t->hplanes == 4 && t->aplanes == 5)
         tlm_head4(t->hw, V, nw, t->pl, t->logits);
     else {
@@ -416,4 +460,110 @@ long tlm_sample(struct tlm *t, long temp, long rnd)
         if (rnd < 0) return r;
     }
     return mx;
+}
+
+/* ---- the CDF of the last logits (<tnn.h>): the exp of tlm_sample at
+ * temperature 1, u = round((lmax - l) / 3^3) (logits in units of
+ * 3^-9, the table's argument in 3^-6), freq = 1 + e * 3^14 / S */
+#define CDFK 4782969L                  /* 3^14 */
+
+static long cdf_setup(struct tlm *t, long *lmaxp)
+{
+    long *lg = t->logits, lmax = lg[0], S = 0;
+    for (long r = 1; r < t->vocab; r++) if (lg[r] > lmax) lmax = lg[r];
+    for (long r = 0; r < t->vocab; r++) S += EXPU(t, rdiv(lmax - lg[r], 27));
+    *lmaxp = lmax;
+    return S;
+}
+
+static long cdf_freq(struct tlm *t, long lmax, long S, long r)
+{
+    long e = EXPU(t, rdiv(lmax - t->logits[r], 27));
+    return 1 + e * CDFK / S;           /* e * 3^14 <= 3^26 / 3 < the word */
+}
+
+void tlm_cdf(struct tlm *t, long tok, long *out)
+{
+    long lmax, S = cdf_setup(t, &lmax), cum = 0, freq = 0, total = 0;
+    for (long r = 0; r < t->vocab; r++) {
+        long f = cdf_freq(t, lmax, S, r);
+        if (r < tok) cum += f;
+        if (r == tok) freq = f;
+        total += f;
+    }
+    out[0] = cum;
+    out[1] = freq;
+    out[2] = total;
+}
+
+void tlm_findcdf(struct tlm *t, long cum, long *out)
+{
+    long lmax, S = cdf_setup(t, &lmax), acc = 0;
+    for (long r = 0; r < t->vocab; r++) {
+        long f = cdf_freq(t, lmax, S, r);
+        if (cum < acc + f) {
+            out[0] = r;
+            out[1] = acc;
+            out[2] = f;
+            acc += f;
+            for (r++; r < t->vocab; r++) acc += cdf_freq(t, lmax, S, r);
+            out[3] = acc;
+            return;
+        }
+        acc += f;
+    }
+    out[0] = t->vocab - 1;             /* cum out of range: the caller checks */
+    out[1] = acc - 1;
+    out[2] = 1;
+    out[3] = acc;
+}
+
+long tlm_totalfreq(struct tlm *t)
+{
+    long lmax, S = cdf_setup(t, &lmax), total = 0;
+    for (long r = 0; r < t->vocab; r++) total += cdf_freq(t, lmax, S, r);
+    return total;
+}
+
+/* a fingerprint of what tlm_load read (header, tables, the final
+ * norm, the head's scales, the layers' scales), modulo 3^20; the
+ * embeddings and the matrices' trits are not in it (the embeddings
+ * are read a row at a time), so it names a conversion of a model,
+ * which is what an arithmetic coder must match */
+#define IDMOD 3486784401L              /* 3^20 */
+
+static long idmix(long h, long v)
+{
+    long x = v % IDMOD;
+    if (x < 0) x += IDMOD;
+    return (h * 257 + x + 1) % IDMOD;
+}
+
+long tlm_modelid(struct tlm *t)
+{
+    long h = 0;
+    h = idmix(h, t->dim); h = idmix(h, t->nlayers); h = idmix(h, t->nheads);
+    h = idmix(h, t->hdim); h = idmix(h, t->ffn); h = idmix(h, t->vocab);
+    h = idmix(h, t->ctx0); h = idmix(h, t->aplanes); h = idmix(h, t->hplanes);
+    h = idmix(h, t->nexp); h = idmix(h, t->eos); h = idmix(h, t->ntok);
+    h = idmix(h, t->nmerge);
+    for (long i = 0; i < t->nexp; i++) h = idmix(h, t->eh[i]);
+    for (long i = 0; i < 729; i++) h = idmix(h, t->el[i]);
+    h = idmix(h, t->gfe);
+    for (long i = 0; i < t->dim; i++) h = idmix(h, t->gf[i]);
+    for (long i = 0; i < 2 * t->vocab; i++) h = idmix(h, t->htf[i]);
+    for (long l = 0; l < t->nlayers; l++) {
+        struct tlm_layer *L = &t->layer[l];
+        h = idmix(h, L->g1e);
+        h = idmix(h, L->g2e);
+        for (int i = 0; i < 7; i++) {
+            h = idmix(h, L->mat[i].m);
+            h = idmix(h, L->mat[i].e);
+            h = idmix(h, L->mat[i].rows);
+            h = idmix(h, L->mat[i].cols);
+        }
+    }
+    h = idmix(h, t->toff[t->ntok]);
+    h = idmix(h, t->nadded);
+    return h;
 }

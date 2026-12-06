@@ -6,10 +6,14 @@ fail=0
 D=${OS_IMG:-out/test-os.img}
 sh os/mkdisk.sh $D >/dev/null
 out/tfs put $D tests/lib/autologin /etc/autologin
-boot() { timeout 300 out/trivm -d $D out/bios.trx; }
+# syslogd is started by the suite itself (and a / it keeps open for
+# writing cannot be remounted read-only)
+printf '%s\n' 'syslogd_enable="NO"' > $D.rc.conf
+out/tfs put $D $D.rc.conf /etc/rc.conf
+boot() { timeout -k 5 300 out/trivm -d $D out/bios.trx; }
 # type into trinix when its output says so (tests/lib/drive.py): no
 # fixed sleeps, so a loaded host only makes the suite slower
-drive() { timeout 300 python3 -I tests/lib/drive.py -- out/trivm "$@" -d $D out/bios.trx; }
+drive() { timeout -k 5 300 python3 -I tests/lib/drive.py -- out/trivm "$@" -d $D out/bios.trx; }
 expect() {   # expect LABEL OUTPUT PATTERN...
     # A pattern must start an output line (after any shell prompt), so
     # the echo of the typed command never counts. "*text" = anywhere.
@@ -52,18 +56,37 @@ expect shell "$out4" "i=1" "i=3" "big" "n=3" "matched-h" "in f: a 2" "f returned
     "*ulimit: open files: cannot modify limit: Operation not permitted"
 printf '%s\n' "$out4" | grep -q "^not-reached" && { echo "FAIL shell: set -e did not stop"; fail=1; }
 
+sh tests/lib/host-power.sh "$D" out/trivm -c 4 out/bios.trx || fail=1
+
 # power loss: a killed emulator leaves the disk not clean; the next boot
 # runs fsck before mounting it read-write, and the data is there
 drive -q > /dev/null 2>&1 <<'EOS'
-echo survived > /home/powerloss; echo written-now
+mkdir -p /tmp/power-src/child /tmp/power-dst &&
+    echo survived > /tmp/power-dst/note &&
+    mv /tmp/power-src/child /tmp/power-dst/child &&
+    rmdir /tmp/power-src && echo written-now
 ?^written-now
 !kill
 EOS
-outp=$(printf 'cat /home/powerloss\nshutdown 0\n' | boot 2>&1)
+outp=$(printf 'cat /tmp/power-dst/child/../note\nshutdown 0\n' | boot 2>&1)
 expect powerloss "$outp" "*NOT CLEAN (needs fsck)" "*init: / was not cleanly unmounted; checking it" "marked clean" "survived" "trinix: shutdown"
 out/tfs fsck $D > /dev/null || { echo "FAIL powerloss: image not clean after shutdown"; fail=1; }
+# An unclean image with both directory failures is repaired at boot.
+F=$D.repair.img
+if cp "$D" "$F" && sh tests/fsck/dirs.sh "$F" trivm prepare; then
+    printf '?trivm: reboot\n?remounted read-write\nshutdown 0\n' |
+        timeout -k 5 600 python3 -I tests/lib/drive.py -t 250 -- out/trivm -d "$F" out/bios.trx > "$F.log" 2>&1 &&
+        grep -q 'has no "\.\.".*fixed' "$F.log" && grep -q 'is not in the tree.*moved' "$F.log" &&
+        sh tests/fsck/dirs.sh "$F" trivm verify &&
+        echo "ok   guest fsck -p restores .. and reconnects an orphan subtree" ||
+        { cat "$F.log"; echo "FAIL guest directory repair"; fail=1; }
+else
+    echo "FAIL prepare guest directory damage"
+    fail=1
+fi
+rm -f "$F" "$F.log"
 # single-user boot
-outs=$(printf 'runlevel\nshutdown 0\n' | timeout 60 out/trivm -q -B single -d $D out/bios.trx 2>&1)
+outs=$(printf 'runlevel\nshutdown 0\n' | timeout -k 5 60 out/trivm -q -B single -d $D out/bios.trx 2>&1)
 expect single "$outs" "*init: single-user mode" "N 1"
 
 # record locks (docs/OS.md "Record locks"): os/tests/locktest.c
@@ -116,7 +139,13 @@ echo "realpath $(readlink -f /tmp/rp/l/../abs/.)"
 mkdir /tmp/inc; echo '#define V 7' > /tmp/inc/v.h
 printf '#include "v.h"\nint main(void){return V + W;}\n' > /tmp/i.c
 cc -I /tmp/inc -D W=2 -o /tmp/i /tmp/i.c; /tmp/i; echo "cc-separate=$?"
-screen -dmS t sh; while ! screen -ls | grep -q '[.]t'; do sleep 1; done; screen -S t -X stuff 'echo stuffed > /tmp/stuffed\n'; while [ ! -s /tmp/stuffed ]; do sleep 1; done; screen -S t -X quit; while screen -ls | grep -q '[.]t'; do sleep 1; done; echo screen ok $(cat /tmp/stuffed)
+screen -dmS t sh
+i=0; while [ "$i" -lt 60 ] && ! screen -ls | grep -q '[.]t'; do sleep 1; i=$((i+1)); done
+screen -S t -X stuff 'echo stuffed > /tmp/stuffed\n'
+i=0; while [ "$i" -lt 60 ] && [ ! -s /tmp/stuffed ]; do sleep 1; i=$((i+1)); done
+screen -S t -X quit
+i=0; while [ "$i" -lt 60 ] && screen -ls | grep -q '[.]t'; do sleep 1; i=$((i+1)); done
+echo screen ok $(cat /tmp/stuffed)
 shutdown 0
 EOS
 )
@@ -126,30 +155,40 @@ expect services "$out7" "screen ok stuffed" "sysrc-long v=1100 v1100: 1100 v3: t
 
 # Wait for socket and log events before advancing to the next step.
 outlog=$(boot 2>&1 <<'EOS'
+waitfor() {
+    i=0
+    while [ "$i" -lt 60 ]; do
+        "$@" && return 0
+        sleep 1
+        i=$((i+1))
+    done
+    echo "log event timed out: $*"
+    return 1
+}
 mkdir -p /var/log/.syslog.cut123; echo half > /var/log/.syslog.cut123/log
 service syslogd onestart
-while [ ! -e /dev/log ]; do sleep 1; done
+waitfor test -e /dev/log
 test ! -e /var/log/.syslog.cut123 && echo log-tidied
 su user -c 'logger -t test -p local4.warning before-rotation'
-while ! grep -q '<164> test: before-rotation' /var/log/messages; do sleep 1; done
+waitfor grep -q '<164> test: before-rotation' /var/log/messages
 logger -t test -p local4.debug suppressed-debug
 logger -t test filter-barrier
-while ! grep -q '<13> test: filter-barrier' /var/log/messages; do sleep 1; done
+waitfor grep -q '<13> test: filter-barrier' /var/log/messages
 if ! grep -q 'suppressed-debug' /var/log/messages; then echo log-filtered; fi
 grep -q '<37> su\[[0-9]*\]: uid 0 became user' /var/log/messages && echo su-logged
 echo log-delivered
 mv /var/log/messages /var/log/messages.old
 kill -HUP $(cat /var/run/syslogd.pid)
-while [ ! -e /var/log/messages ]; do sleep 1; done
+waitfor test -e /var/log/messages
 logger -t test after-rotation
-while ! grep -q '<13> test: after-rotation' /var/log/messages; do sleep 1; done
+waitfor grep -q '<13> test: after-rotation' /var/log/messages
 echo log-rotated
 service syslogd stop
 sysrc syslogd_flags="-s 0 -l info"
 service syslogd onestart
 sysrc httpd_flags="-p 8088 -d /var/www -u httpd"
 service httpd onestart
-while ! grep -q 'serving /var/www on port 8088' /var/log/messages; do sleep 1; done
+waitfor grep -q 'serving /var/www on port 8088' /var/log/messages
 wget -q -O /tmp/health 'http://127.0.0.1:8088/health?private-query'
 if grep -q '"status": "ok"' /tmp/health &&
    grep -q '127.0.0.1 GET /health 200' /var/log/messages &&
@@ -160,15 +199,15 @@ rm /var/www/etc-link
 service httpd stop
 sysrc -x httpd_flags
 kill -USR1 $(cat /var/run/syslogd.pid)
-while ! grep -q '127.0.0.1 GET /health 200' /var/log/messages.1; do sleep 1; done
+waitfor grep -q '127.0.0.1 GET /health 200' /var/log/messages.1
 echo log-signal-rotated
 service syslogd stop
 sysrc syslogd_flags="-s 100 -n 1 -l info"
 service syslogd onestart
-while [ ! -e /dev/log ]; do sleep 1; done
+waitfor test -e /dev/log
 logger -t rotate -p local4.info archived-abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghij
 logger -t rotate -p local4.info current-abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghij
-while ! grep -q 'current-abcdefghij' /var/log/messages; do sleep 1; done
+waitfor grep -q 'current-abcdefghij' /var/log/messages
 grep -q 'archived-abcdefghij' /var/log/messages.1 && echo log-auto-rotated
 service syslogd stop
 sysrc -x syslogd_flags
@@ -180,6 +219,10 @@ if ! dmesg | grep -q 'user-offline'; then echo kernel-log-separate; fi
 shutdown 0
 EOS
 )
+if printf '%s\n' "$outlog" | grep -q '^log event timed out:'; then
+    echo "FAIL syslog: an event timed out"
+    fail=1
+fi
 expect syslog "$outlog" "log-tidied" "log-delivered" "log-filtered" "su-logged" "httpd-logged" "httpd-link-refused" "log-rotated" "log-signal-rotated" "log-auto-rotated" "log-socket-removed" "test: offline" "kernel-log-fallback" "kernel-log-separate"
 
 out5=$(boot 2>&1 <<'EOS'
@@ -221,7 +264,7 @@ expect persistence "$out3" "written before reboot"
 # pooled page table must come back all zero (uvm_free walks every
 # mapped page through uvm_next and pmap_next)
 outv=$(printf 'i=0; while [ $i -lt 40 ]; do /bin/true; i=$((i+1)); done; grep VmPages /proc/self/status; echo vm-ok\nshutdown 0\n' |
-    timeout 300 out/trivm -B vmcheck -d $D out/bios.trx 2>&1)
+    timeout -k 5 300 out/trivm -B vmcheck -d $D out/bios.trx 2>&1)
 expect vmcheck "$outv" "*vmcheck: free frames poisoned" "VmPages:" "vm-ok" "*trinix: shutdown"
 printf '%s\n' "$outv" | grep -q "panic" && { echo "FAIL vmcheck: a panic"; fail=1; }
 

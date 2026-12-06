@@ -4,6 +4,8 @@
 #define O_WRONLY 1
 #define O_RDWR   2
 #define O_CREAT  64
+#define O_EXCL   128
+#define O_NOFOLLOW 131072
 #define O_TRUNC  512
 #define O_APPEND 1024
 #define O_NONBLOCK 2048
@@ -11,7 +13,7 @@
 
 static struct file *getf(long fd) { return fd_get(cur->tg, fd); }
 
-static int getpath(long va, char *buf)
+int getpath(long va, char *buf)
 {
     int r = copyinstr(cur, buf, va, MAXPATH);
     if (r == -1) return -EFAULT;
@@ -20,7 +22,8 @@ static int getpath(long va, char *buf)
     return 0;
 }
 
-static struct inode *create_mode(char *path, long type, long major, long minor, long mode, int *err);
+static struct inode *create_x(char *path, long type, long major, long minor, long mode, int excl, int *err);
+#define create_mode(path, type, major, minor, mode, err) create_x(path, type, major, minor, mode, 0, err)
 
 static struct inode *create(char *path, long type, long major, long minor, int *err)
 {
@@ -39,11 +42,21 @@ struct inode *kcreate_node(char *path, long type, long mode, int *err)
     return create_mode(path, type, 0, 0, mode, err);
 }
 
-static struct inode *create_mode(char *path, long type, long major, long minor, long mode, int *err)
+/* a device node (mknod, fifo.c) */
+struct inode *kcreate_dev(char *path, long major, long minor, long mode, int *err)
+{
+    return create_mode(path, T_DEV, major, minor, mode, err);
+}
+
+/* make path a new inode of type; an existing regular file or device is
+ * returned instead for T_FILE unless excl (O_CREAT|O_EXCL: EEXIST for
+ * anything there, a symbolic link included, in the same lookup) */
+static struct inode *create_x(char *path, long type, long major, long minor, long mode, int excl, int *err)
 {
     char name[DIRSIZ];
     struct inode *dp = nameiparent(path, name), *ip;
     *err = 0;
+    if (is_proc(dp)) { iput(dp); *err = -EACCES; return 0; }   /* nothing is made in /proc */
     if (root_ro && dp && dp->inum < PROC_INO) {        /* creating on a read-only root */
         struct inode *ex = dirlookup(dp, name, 0);
         if (ex) iput(ex);
@@ -53,7 +66,7 @@ static struct inode *create_mode(char *path, long type, long major, long minor, 
     ip = dirlookup(dp, name, 0);
     if (ip) {
         iput(dp);
-        if (type == T_FILE && (ip->type == T_FILE || ip->type == T_DEV)) return ip;
+        if (type == T_FILE && !excl && (ip->type == T_FILE || ip->type == T_DEV)) return ip;
         iput(ip);
         *err = -EEXIST;
         return 0;
@@ -68,42 +81,57 @@ static struct inode *create_mode(char *path, long type, long major, long minor, 
     ip->major = major;
     ip->minor = minor;
     iupdate(ip);
+    int r = 0;
     if (type == T_DIR) {
-        dirlink(ip, ".", ip->inum);
-        dirlink(ip, "..", dp->inum);
-        dp->nlink++;
-        iupdate(dp);
+        r = dirlink(ip, ".", ip->inum);
+        if (!r) r = dirlink(ip, "..", dp->inum);
     }
-    int r = dirlink(dp, name, ip->inum);
-    iput(dp);
+    if (!r) r = dirlink(dp, name, ip->inum);
     if (r < 0) {
         ip->nlink = 0;
         iupdate(ip);
         iput(ip);
+        iput(dp);
         *err = r;
         return 0;
     }
+    if (type == T_DIR) { dp->nlink++; iupdate(dp); }
+    iput(dp);
     return ip;
 }
 
-static long sys_open(long pva, long flags, long mode)
+static long open_file(long pva, long flags, long mode)
 {
     char path[MAXPATH];
-    int err = getpath(pva, path);
     struct inode *ip;
-    int created = 0;
-    if (err) return err;
-    if ((flags & O_CREAT) && (ip = namei(path)) != 0) {
+    int created = 0, err = 0, acc = (int)(flags % 4);
+    if (cur->fifo_ip) {                    /* this open again after its FIFO wait: the same inode */
+        ip = idup(cur->fifo_ip);
+        goto opened;
+    }
+    if ((err = getpath(pva, path)) != 0) return err;
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {   /* a new file or EEXIST, never through a link */
+        ip = create_x(path, T_FILE, 0, 0, mode, 1, &err);
+        if (!ip) return err;
+        created = 1;
+    } else if (flags & O_NOFOLLOW) {               /* the last component must not be a link */
+        ip = namei_nofollow(path);
+        if (ip && ip->type == T_SYMLINK) { iput(ip); return -ELOOP; }
+        if (!ip && (flags & O_CREAT) && namei_err == ENOENT) {
+            ip = create_mode(path, T_FILE, 0, 0, mode, &err);
+            if (!ip) return err;
+            created = 1;
+        } else if (!ip) return -namei_err;
+    } else if ((flags & O_CREAT) && (ip = namei(path)) != 0) {
         /* exists (possibly through a symlink) */
     } else if (flags & O_CREAT) {
-        ip = create_mode(path, T_FILE, 0, 0, mode ? mode : 0666, &err);
+        ip = create_mode(path, T_FILE, 0, 0, mode, &err);
         if (!ip) return err;
         created = 1;
     } else {
         ip = namei(path);
         if (!ip) return -namei_err;
     }
-    int acc = (int)(flags % 4);
     if (ip->type == T_SOCK) { iput(ip); return -ENXIO; }     /* a socket is connected to, not opened */
     if (ip->type == T_DIR && acc != 0) { iput(ip); return -EISDIR; }
     if ((acc != 0 || (flags & O_TRUNC)) && fs_ro_inode(ip)) { iput(ip); return -EROFS; }
@@ -112,6 +140,7 @@ static long sys_open(long pva, long flags, long mode)
         iput(ip);
         return -EACCES;
     }
+opened:;
     struct file *f = file_alloc();
     if (!f) { iput(ip); return -ENFILE; }
     f->type = FD_INODE;
@@ -120,16 +149,30 @@ static long sys_open(long pva, long flags, long mode)
     f->writable = acc == O_WRONLY || acc == O_RDWR;
     f->append = (flags & O_APPEND) != 0;
     f->nonblock = (flags & O_NONBLOCK) != 0;
-    if (ip->type == T_DEV && (err = (int)dev_open(f, flags)) < 0) { file_close(f); return err; }
+    /* the descriptor first: a FIFO's peer must not be woken by an open
+     * that then fails for want of one */
     int fd = fdalloc(f);
     if (fd < 0) { file_close(f); return fd; }
+    if ((ip->type == T_FIFO && ((err = (int)fifo_attach(f, ip)) < 0 || blocked)) ||
+        (ip->type == T_DEV && (err = (int)dev_open(f, flags)) < 0)) {
+        fd_clear(cur->tg, fd);
+        file_close(f);
+        return err;
+    }
     cur->tg->cloexec[fd] = (flags & O_CLOEXEC) != 0;
     if ((flags & O_TRUNC) && f->writable && ip->type == T_FILE) itrunc(ip);
     return fd;
 }
 
+static long sys_open(long pva, long flags, long mode)
+{
+    long r = open_file(pva, flags, mode);
+    if (cur->fifo_ip && !blocked) fifo_cancel(cur);   /* a FIFO's wait that did not end in a file */
+    return r;
+}
+
 /* normalize a path against the cwd into out (absolute, no . or ..) */
-static int path_join(char *base, char *arg, char *out)
+int path_join(char *base, char *arg, char *out)
 {
     char tmp[MAXPATH * 2];
     long n = 0;
@@ -159,7 +202,7 @@ static int path_join(char *base, char *arg, char *out)
             }
             continue;
         }
-        if (o + len + 2 >= MAXPATH) return -ENAMETOOLONG;
+        if (o + (o > 1) + len >= MAXPATH) return -ENAMETOOLONG;   /* the slash, the name and the NUL fit */
         if (o > 1) out[o++] = '/';
         kmemcpy(out + o, s, len);
         o += len;
@@ -181,85 +224,6 @@ static long sys_chdir(long pva)
     iput(cur->tg->cwd);
     cur->tg->cwd = ip;
     safestrcpy(cur->tg->cwdpath, norm, MAXPATH);
-    return 0;
-}
-
-static long sys_unlink(long pva)
-{
-    char path[MAXPATH], name[DIRSIZ], de[DIRENT];
-    long off;
-    int err = getpath(pva, path);
-    if (err) return err;
-    struct inode *dp = nameiparent(path, name);
-    if (!dp) return -ENOENT;
-    if (!kstrcmp(name, ".") || !kstrcmp(name, "..")) { iput(dp); return -EINVAL; }
-    if (is_proc_dir(dp) || !permitted(dp, 2)) { iput(dp); return -EACCES; }
-    struct inode *ip = dirlookup(dp, name, &off);
-    if (!ip) { iput(dp); return -ENOENT; }
-    if (ip->type == T_DIR && !dir_isempty(ip)) { iput(ip); iput(dp); return -ENOTEMPTY; }
-    kmemset(de, 0, DIRENT);
-    writei(dp, 0, (long)de, off, DIRENT);
-    if (ip->type == T_DIR) { dp->nlink--; iupdate(dp); }   /* its ".." is gone */
-    ip->nlink--;
-    iupdate(ip);
-    iput(ip);
-    iput(dp);
-    return 0;
-}
-
-static long sys_rename(long ova, long nva)
-{
-    char op[MAXPATH], np[MAXPATH], oname[DIRSIZ], nname[DIRSIZ], de[DIRENT];
-    long ooff;
-    int err = getpath(ova, op);
-    if (err) return err;
-    if ((err = getpath(nva, np)) != 0) return err;
-    struct inode *odp = nameiparent(op, oname);
-    if (!odp) return -namei_err;
-    if (!permitted(odp, 2)) { iput(odp); return -EACCES; }
-    struct inode *ip = dirlookup(odp, oname, &ooff);
-    if (!ip || !kstrcmp(oname, ".") || !kstrcmp(oname, "..")) {
-        if (ip) iput(ip);
-        iput(odp);
-        return ip ? -EINVAL : -ENOENT;
-    }
-    struct inode *ndp = nameiparent(np, nname);
-    if (!ndp || ndp == ip) {
-        if (ndp) iput(ndp);
-        iput(ip);
-        iput(odp);
-        return ndp ? -EINVAL : -ENOENT;
-    }
-    struct inode *old = dirlookup(ndp, nname, 0);
-    if (old) {
-        int bad = old->type == T_DIR || ip->type == T_DIR;
-        iput(old);
-        if (bad) { iput(ndp); iput(ip); iput(odp); return -EEXIST; }
-        iput(ndp);
-        iput(ip);
-        iput(odp);
-        if ((err = (int)sys_unlink(nva)) < 0) return err;
-        return sys_rename(ova, nva);
-    }
-    if ((err = dirlink(ndp, nname, ip->inum)) < 0) { iput(ndp); iput(ip); iput(odp); return err; }
-    kmemset(de, 0, DIRENT);
-    writei(odp, 0, (long)de, ooff, DIRENT);
-    if (ip->type == T_DIR && odp != ndp) {
-        long doff;
-        struct inode *dd = dirlookup(ip, "..", &doff);
-        if (dd) iput(dd);
-        kmemset(de, 0, DIRENT);
-        putword(de, ndp->inum);
-        safestrcpy(de + WORD, "..", DIRSIZ);
-        writei(ip, 0, (long)de, doff, DIRENT);
-        odp->nlink--;
-        iupdate(odp);
-        ndp->nlink++;
-        iupdate(ndp);
-    }
-    iput(ndp);
-    iput(ip);
-    iput(odp);
     return 0;
 }
 
@@ -287,10 +251,10 @@ static long sys_link(long ova, long nva)
     if ((err = getpath(nva, np)) != 0) return err;
     struct inode *ip = namei(op);
     if (!ip) return -ENOENT;
-    if (ip->type == T_DIR) { iput(ip); return -EPERM; }
+    if (ip->type == T_DIR || is_proc(ip)) { iput(ip); return -EPERM; }   /* no link to a file of /proc */
     struct inode *dp = nameiparent(np, name);
     if (!dp) { iput(ip); return -namei_err; }
-    if (!permitted(dp, 2)) { iput(dp); iput(ip); return -EACCES; }
+    if (!permitted(dp, 2) || is_proc(dp)) { iput(dp); iput(ip); return -EACCES; }
     err = dirlink(dp, name, ip->inum);
     iput(dp);
     if (err == 0) { ip->nlink++; iupdate(ip); }
@@ -334,7 +298,7 @@ long sys_file(long num, long a1, long a2, long a3)
     int err, fd;
     /* calls that change the file system: not on a read-only root */
     if (root_ro && (num == 16 || num == 28 || num == 30 || num == 46 || num == 47 ||
-                    (num >= 50 && num <= 54)))
+                    (num >= 50 && num <= 54) || num == 80))
         return -EROFS;
     switch (num) {
     case 3:
@@ -385,7 +349,7 @@ long sys_file(long num, long a1, long a2, long a3)
     case 16: return sys_unlink(a1);
     case 17: {
         if (!(f = getf(a1))) return -EBADF;
-        if (f->type == FD_INODE) return stat_inode(f->ip, a2);
+        if (f->type == FD_INODE || (f->type == FD_PIPE && f->ip)) return stat_inode(f->ip, a2);
         long st[9];
         kmemset((char *)st, 0, sizeof st);
         st[2] = f->type == FD_SOCKET ? 6 : 4;         /* T_SOCK, T_FIFO (libc typebits) */
@@ -398,10 +362,11 @@ long sys_file(long num, long a1, long a2, long a3)
     case 21:
         if (!(f = getf(a1))) return -EBADF;
         if (f->type != FD_INODE) return -ESPIPE;
-        if (f->ip->type == T_DEV && f->ip->major != DEV_DISK) return -ESPIPE;
+        if (f->ip->type == T_DEV && f->ip->major != DEV_DISK && f->ip->major != DEV_SDBOOT) return -ESPIPE;
         if (a3 == 0) f->off = a2;
         else if (a3 == 1) f->off += a2;
-        else if (a3 == 2) f->off = f->ip->size + a2;
+        else if (a3 == 2) f->off = (f->ip->type == T_DEV && f->ip->major == DEV_SDBOOT ? arch_boot_sectors() * 512
+                                    : f->ip->size) + a2;
         else return -EINVAL;
         if (f->off < 0) f->off = 0;
         return f->off;
@@ -420,12 +385,24 @@ long sys_file(long num, long a1, long a2, long a3)
         cur->tg->cloexec[a2] = 0;
         return a2;
     case 28: return sys_rename(a1, a2);
+    case 77: case 78: case 79: return sys_proc2(num, a1, a2, a3);   /* chroot, get/setpriority */
+    case 80: return sys_mknod(a1, a2, a3);                          /* fifo.c */
+    case 81:                                                        /* flock(fd, op) */
+        if (!(f = getf(a1))) return -EBADF;
+        return flock_file(f, a2);
+    case 82:                                   /* fsync(fd), -1: sync(); the whole disk either way (bio.c) */
+        if (a1 != -1 && !(f = getf(a1))) return -EBADF;
+        if (a1 != -1 && f->type == FD_INODE && f->ip->type == T_DEV && f->ip->major == DEV_SDBOOT)
+            return 0;                          /* each sector write waits for the card (rv_sd_boot_sector) */
+        if (a1 != -1 && (f->type != FD_INODE || (f->ip->type == T_DEV && f->ip->major != DEV_DISK))) return -EINVAL;
+        return bflush();
     case 46: case 47: case 49: {
         char path[MAXPATH];
         if ((err = getpath(a1, path)) != 0) return err;
         struct inode *ip = namei(path);
         if (!ip) return -namei_err;
         long r = 0;
+        if (num != 49 && is_proc(ip)) { iput(ip); return -EPERM; }   /* /proc's modes and owners are the kernel's */
         if (num == 46) {                              /* chmod */
             if (cur->uid != 0 && cur->uid != ip->uid) r = -EPERM;
             else { ip->mode = a2 % 4096; iupdate(ip); }
@@ -451,14 +428,14 @@ long sys_file(long num, long a1, long a2, long a3)
     }
     case 50:                                          /* ftruncate */
         if (!(f = getf(a1))) return -EBADF;
-        if (f->type != FD_INODE || f->ip->type != T_FILE || !f->writable) return -EINVAL;
+        if (f->type != FD_INODE || f->ip->type != T_FILE || !f->writable || is_proc(f->ip)) return -EINVAL;
         return itrunc_to(f->ip, a2);
     case 51: {                                        /* truncate */
         char path[MAXPATH];
         if ((err = getpath(a1, path)) != 0) return err;
         struct inode *ip = namei(path);
         if (!ip) return -namei_err;
-        long r = ip->type != T_FILE ? -EISDIR : !permitted(ip, 2) ? -EACCES : itrunc_to(ip, a2);
+        long r = ip->type != T_FILE ? -EISDIR : !permitted(ip, 2) || is_proc(ip) ? -EACCES : itrunc_to(ip, a2);
         iput(ip);
         return r;
     }
@@ -474,7 +451,7 @@ long sys_file(long num, long a1, long a2, long a3)
             if (!ip) return -namei_err;
         }
         long r = 0;
-        if (cur->uid != 0 && cur->uid != ip->uid) r = -EPERM;
+        if ((cur->uid != 0 && cur->uid != ip->uid) || is_proc(ip)) r = -EPERM;
         else if (num == 52) { ip->mtime = a2 >= 0 ? a2 : epoch(); iupdate(ip); }
         else { ip->mode = a2 % 4096; iupdate(ip); }
         iput(ip);
@@ -482,17 +459,18 @@ long sys_file(long num, long a1, long a2, long a3)
     }
     case 53:                                          /* futimens(fd, mtime) */
         if (!(f = getf(a1)) || f->type != FD_INODE) return -EBADF;
-        if (cur->uid != 0 && cur->uid != f->ip->uid) return -EPERM;
+        if ((cur->uid != 0 && cur->uid != f->ip->uid) || is_proc(f->ip)) return -EPERM;
         f->ip->mtime = a2 >= 0 ? a2 : epoch();
         iupdate(f->ip);
         return 0;
     case 30: return sys_link(a1, a2);
     case 31: return sys_symlink(a1, a2);
     case 32: return sys_readlink(a1, a2, a3);
-    case 33: {
+    case 33:                                          /* lstat(path, st) */
+    case 102: {                                       /* stat(path, st): following a last symlink */
         char path[MAXPATH];
         if ((err = getpath(a1, path)) != 0) return err;
-        struct inode *ip = namei_nofollow(path);
+        struct inode *ip = num == 102 ? namei(path) : namei_nofollow(path);
         if (!ip) return -ENOENT;
         long r = stat_inode(ip, a2);
         iput(ip);
@@ -501,6 +479,7 @@ long sys_file(long num, long a1, long a2, long a3)
     case 29: {
         if (!(f = getf(a1))) return -EBADF;
         if (f->type == FD_SOCKET) return sock_ioctl(f, a2, a3);
+        if (f->type == FD_INODE && f->ip->type == T_DEV && f->ip->major == DEV_BPF) return bpf_ioctl(f, a2, a3);
         if (a2 == 21537) {                            /* FIONBIO */
             long on;
             if (copyin(cur, (char *)&on, a3, WORD) < 0) return -EFAULT;
@@ -523,7 +502,7 @@ long sys_mount(long pva, long flags)
     char path[MAXPATH];
     int err = getpath(pva, path);
     if (err) return err;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     struct inode *ip = namei(path);
     if (!ip) return -namei_err;
     long inum = ip->inum;

@@ -5,7 +5,7 @@
  * PROC_INO) that never touch the disk:
  *   /proc/{cpuinfo,meminfo,loadavg,stat,interrupts,uptime,version,
  *          mounts,partitions,filesystems,devices,self,bootinfo}
- *   /proc/<pid>/{status,cmdline,cwd,limits,fd/<n>}
+ *   /proc/<pid>/{status,stat,cmdline,cwd,limits,fd/<n>}
  *   /proc/sys/...: the sysctls (sysctl.c)
  * A virtual inode is PROC_INO + pid * VSTRIDE + kind; kinds from K_FD
  * on are the descriptors (K_FD + fd), up to NR_OPEN_CAP of them.
@@ -35,12 +35,20 @@ long proc_root_ino;
 #define K_KMSG    20
 #define K_SYS     21             /* /proc/sys */
 #define K_LIMITS  22             /* /proc/<pid>/limits */
+#define K_PSTAT   23             /* /proc/<pid>/stat, Linux's leading layout */
 #define K_MODULES 7
 #define K_BOOTINFO 29
 #define K_SYSD    40             /* /proc/sys/<dir>: + index into sysdirs (sysctl.c) */
 #define K_SCTL    100            /* a sysctl: + index into sysctls */
 #define K_FD      729            /* /proc/<pid>/fd/<n>: + n */
 #define VSTRIDE   177147         /* 3^11 kinds a pid: K_FD + NR_OPEN_CAP fit */
+
+#ifndef arch_cpuinfo_per_hart
+#define arch_cpuinfo_per_hart() 0
+#define arch_cpuinfo_hart(h) ((void)(h))
+#define arch_instret_available() 1
+#define arch_uinstret_available() 1
+#endif
 
 static char *sysfiles[] = { "cpuinfo", "meminfo", "loadavg", "stat", "interrupts", "uptime",
     "version", "mounts", "partitions", "filesystems", "devices", "kmsg", "sys", "self", "modules",
@@ -50,10 +58,30 @@ static long syskinds[] = { K_CPUINFO, K_MEMINFO, K_LOADAVG, K_STAT, K_INTR, K_UP
 
 static int sys_dir(long k) { return k == K_SYS || (k >= K_SYSD && k < K_SCTL); }
 
+/* in a jail, /proc has the jail's processes and none of the machine's
+ * own (the kernel log, sysctl, the disk, devices, modules, the boot) */
+static int hidden(long kind)
+{
+    return jailed() && (kind == K_KMSG || kind == K_SYS || kind == K_PARTS || kind == K_DEVICES ||
+                        kind == K_MODULES || kind == K_BOOTINFO || kind == K_INTR);
+}
+
+static int seen(long pid)
+{
+    struct proc *p = find_pid((int)pid);
+    return p && jail_sees(p);
+}
+
 static long vino(long pid, long kind) { return PROC_INO + pid * VSTRIDE + kind; }
 static long v_pid(long ino) { return (ino - PROC_INO) / VSTRIDE; }
 static long v_kind(long ino) { return (ino - PROC_INO) % VSTRIDE; }
 static long sysdir_ino(long d) { return vino(0, d < 0 ? K_SYS : K_SYSD + d); }   /* -1: /proc/sys */
+
+struct inode *proc_root(void) { return proc_root_ino ? iget(proc_root_ino) : 0; }
+
+/* /proc or a file the kernel makes in it: nothing changes them (no
+ * mode, owner, time, name, link or size; nothing made in them) */
+int is_proc(struct inode *ip) { return ip && (ip->inum >= PROC_INO || (proc_root_ino && ip->inum == proc_root_ino)); }
 
 int is_proc_dir(struct inode *ip)
 {
@@ -67,10 +95,15 @@ static struct proc *pid_proc(long pid) { return find_pid((int)pid); }
 
 /* ---- text generation ---- */
 
-static char tbuf[6561];
+#ifdef __riscv
+#define PROC_TEXT_MAX 12288        /* FDT ISA strings for all eight harts */
+#else
+#define PROC_TEXT_MAX 6560
+#endif
+static char tbuf[PROC_TEXT_MAX + 1];
 static long tlen;
 
-static void put(char *s) { while (*s && tlen < 6560) tbuf[tlen++] = *s++; }
+static void put(const char *s) { while (*s && tlen < PROC_TEXT_MAX) tbuf[tlen++] = *s++; }
 
 static void putn(long v)
 {
@@ -79,7 +112,7 @@ static void putn(long v)
     if (neg) v = -v;
     do { b[i++] = '0' + v % 10; v /= 10; } while (v);
     if (neg) b[i++] = '-';
-    while (i > 0 && tlen < 6560) tbuf[tlen++] = b[--i];
+    while (i > 0 && tlen < PROC_TEXT_MAX) tbuf[tlen++] = b[--i];
 }
 
 static void kv(char *k, long v) { put(k); put(":\t"); putn(v); put("\n"); }
@@ -114,19 +147,27 @@ static void mc(char *k, long v) { mi_n(k, v); put("\n"); }
 
 static void ci(char *k, char *v) { put(k); pad(16 - kstrlen(k)); put(": "); put(v); put("\n"); }
 
+static void cpu_mips(char *key, long mips)
+{
+    put(key); pad(16 - kstrlen(key)); put(": ");
+    if (mips) { putfix(mips, 2); put(" (measured while busy)\n"); }
+    else put("not measured yet (needs a busy second)\n");
+}
+
 /* for the machine's lines (arch_cpuinfo, arch_meminfo) */
-void procfs_put(char *s) { put(s); }
+void procfs_put(const char *s) { put(s); }
 void procfs_putn(long v) { putn(v); }
 void procfs_key(char *k) { put(k); pad(16 - kstrlen(k)); put(": "); }
 
 static long count_state(int a, int b)
 {
     long n = 0;
-    for (int i = 0; i < NPROC; i++) if (proc[i].state == a || proc[i].state == b) n++;
+    for (int i = 0; i < NPROC; i++)
+        if ((proc[i].state == a || proc[i].state == b) && (a != P_RUNNABLE || !proc_parked(&proc[i]))) n++;
     return n;
 }
 
-static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)" };
+static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)", "T (stopped)" };
 
 static void fd_target(struct proc *p, long fd)
 {
@@ -156,7 +197,7 @@ static int generate(long ino)
     if (pid == 0) {
         switch (k) {
         case K_MEMINFO: {
-            long buffers = NBUF;
+            long buffers = nbuf;
             mi("MemTotal", nframes * PAGE);
             mi("MemFree", frames_free() * PAGE);
             mi("MemUsed", (nframes - frames_free()) * PAGE);
@@ -166,6 +207,9 @@ static int generate(long ino)
             mc("Frames", nframes);
             mc("FramesFree", frames_free());
             mc("Processes", NPROC - count_state(P_UNUSED, P_UNUSED));
+            mc("BufferHits", bio_hits);     /* block reads the cache answered */
+            mc("BufferMisses", bio_misses); /* block reads from the disk */
+            mc("BufferWrites", bio_writes); /* block writes (write-through) */
             arch_meminfo();
             return 1;
         }
@@ -176,19 +220,29 @@ static int generate(long ino)
             return 1;
         }
         case K_CPUINFO: {
-            for (int h = 1; h < ncpu; h++) {          /* the other harts first, briefly */
+            int per_hart = arch_cpuinfo_per_hart();
+            for (int h = !per_hart; h < ncpu; h++) {
                 put("processor"); pad(7); put(": "); putn(h); put("\n");
-                ci("model name", CPU_MODEL);
+                if (per_hart) {
+                    arch_cpuinfo_hart(h);
+                    cpu_mips("hart MIPS", cpus[h].mips_x100);
+                }
+                else ci("model name", CPU_MODEL);
                 put("\n");
             }
             put("harts"); pad(11); put(": "); putn(ncpu); put("\n");
-            ci("processor", "0");
+            if (!per_hart) ci("processor", "0");
             arch_cpuinfo(0);                          /* mdev.c: the machine */
-            put("cpu MIPS"); pad(8); put(": ");
-            if (kst.mips_x100) { putfix(kst.mips_x100, 2); put(" (measured while busy)\n"); }
-            else put("not measured yet (needs a busy second)\n");
+            cpu_mips("cpu MIPS", kst.mips_x100);
             put("bogomips"); pad(8); put(": "); putfix(kst.bogo_x100, 2); put("\n");
-            put("instructions"); pad(4); put(": "); putn(arch_instret()); put("k ("); putn(arch_uinstret()); put("k user)\n");
+            procfs_key("instructions");
+            if (arch_instret_available()) {
+                putn(arch_instret()); put("k");
+                if (arch_uinstret_available()) {
+                    put(" ("); putn(arch_uinstret()); put("k user)");
+                }
+                put("\n");
+            } else put("not available on this machine\n");
             put("timer"); pad(11); put(": "); putn(TICK_MS); put(" ms ("); putn(1000 / TICK_MS); put(" Hz)\n");
             arch_cpuinfo(1);
             return 1;
@@ -227,7 +281,7 @@ static int generate(long ino)
             put("processes "); putn(kst.forks); put("\n");
             put("procs_running "); putn(count_state(P_RUNNABLE, P_RUNNING)); put("\n");
             put("procs_blocked 0\n");
-            put("procs_sleeping "); putn(count_state(P_SLEEPING, P_SLEEPING)); put("\n");
+            put("procs_sleeping "); putn(count_state(P_SLEEPING, P_DISKWAIT)); put("\n");
             put("syscalls "); putn(kst.syscalls); put("\n");
             put("faults "); putn(kst.faults); put("\n");
             return 1;
@@ -272,7 +326,8 @@ static int generate(long ino)
     if (!p) return 0;
     if (k == K_STATUS) {
         put("Name:\t"); put(p->name); put("\n");
-        put("State:\t"); put(states[p->state]); put("\n");
+        int state = p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state;
+        put("State:\t"); put(states[state == P_DISKWAIT ? P_SLEEPING : state]); put("\n");
         kv("Pid", p->pid);
         kv("PPid", p->ppid);
         kv("PGid", p->pgid);
@@ -282,6 +337,20 @@ static int generate(long ino)
         kv("VmPages", pages);
         kv("VmTrytes", pages * PAGE);
         kv("CpuTicks", p->cputicks);
+        return 1;
+    }
+    if (k == K_PSTAT) {
+        int state = p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state;
+        char st = state == P_RUNNABLE || state == P_RUNNING ? 'R' :
+                  state == P_SLEEPING || state == P_DISKWAIT ? 'S' :
+                  state == P_ZOMBIE ? 'Z' : 'T';
+        long tpgid = p->ctty >= 0 ? ttys[p->ctty].fg : 0;
+        char ss[2]; ss[0] = st; ss[1] = 0;
+        putn(p->pid); put(" ("); put(p->name); put(") "); put(ss); put(" ");
+        putn(p->ppid); put(" "); putn(p->pgid); put(" "); putn(p->sid); put(" ");
+        putn(p->ctty); put(" "); putn(tpgid); put(" 0 0 0 0 0 ");
+        putn(p->cputicks); put(" 0 0 0 20 0 ");
+        putn(p->tg ? p->tg->nthreads : 1); put(" 0 "); putn(p->startticks); put("\n");
         return 1;
     }
     if (k == K_CMDLINE) { put(p->cmdline); put("\n"); return 1; }
@@ -342,13 +411,14 @@ struct inode *proc_lookup(struct inode *dp, char *name)
     long v;
     if (!kstrcmp(name, ".")) return idup(dp);
     if (dp->inum == proc_root_ino) {
-        if (!kstrcmp(name, "..")) return iget(ROOTINO);
+        if (!kstrcmp(name, "..")) return jail_root() ? idup(jail_root()) : iget(ROOTINO);   /* a jail's /proc is in its / */
         for (int i = 0; sysfiles[i]; i++)
-            if (!kstrcmp(name, sysfiles[i])) return iget(vino(0, syskinds[i]));
-        if (name_num(name, &v) && v > 0 && pid_proc(v)) return iget(vino(v, K_PIDDIR));
+            if (!kstrcmp(name, sysfiles[i]) && !hidden(syskinds[i])) return iget(vino(0, syskinds[i]));
+        if (name_num(name, &v) && v > 0 && seen(v)) return iget(vino(v, K_PIDDIR));
         return 0;
     }
     long pid = v_pid(dp->inum), k = v_kind(dp->inum);
+    if (pid == 0 && sys_dir(k) && jailed()) return 0;
     if (pid == 0 && sys_dir(k)) {                 /* /proc/sys and the dirs below it */
         long d = k == K_SYS ? -1 : k - K_SYSD;
         if (!kstrcmp(name, "..")) return iget(d < 0 ? proc_root_ino : sysdir_ino(sysdirs[d].parent));
@@ -358,10 +428,11 @@ struct inode *proc_lookup(struct inode *dp, char *name)
             if (sysctls[i].dir == d && !kstrcmp(name, sysctls[i].name)) return iget(vino(0, K_SCTL + i));
         return 0;
     }
-    if (!pid_proc(pid)) return 0;
+    if (!pid_proc(pid) || !seen(pid)) return 0;
     if (k == K_PIDDIR) {
         if (!kstrcmp(name, "..")) return iget(proc_root_ino);
         if (!kstrcmp(name, "status")) return iget(vino(pid, K_STATUS));
+        if (!kstrcmp(name, "stat")) return iget(vino(pid, K_PSTAT));
         if (!kstrcmp(name, "cmdline")) return iget(vino(pid, K_CMDLINE));
         if (!kstrcmp(name, "cwd")) return iget(vino(pid, K_CWD));
         if (!kstrcmp(name, "limits")) return iget(vino(pid, K_LIMITS));
@@ -396,10 +467,10 @@ static void list_dir(struct inode *dp)
     tlen = 0;
     dirent_put(".", dp->inum);
     if (dp->inum == proc_root_ino) {
-        dirent_put("..", ROOTINO);
-        for (int i = 0; sysfiles[i]; i++) dirent_put(sysfiles[i], vino(0, syskinds[i]));
+        dirent_put("..", jail_root() ? jail_root()->inum : ROOTINO);
+        for (int i = 0; sysfiles[i]; i++) if (!hidden(syskinds[i])) dirent_put(sysfiles[i], vino(0, syskinds[i]));
         for (int i = 0; i < NPROC; i++) {
-            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid) continue;   /* threads: once */
+            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid || !jail_sees(&proc[i])) continue;   /* threads: once */
             long t = 0, v = proc[i].pid, n = 0;
             char rev[16];
             do { rev[n++] = '0' + v % 10; v /= 10; } while (v);
@@ -423,6 +494,7 @@ static void list_dir(struct inode *dp)
     if (k == K_PIDDIR) {
         dirent_put("..", proc_root_ino);
         dirent_put("status", vino(pid, K_STATUS));
+        dirent_put("stat", vino(pid, K_PSTAT));
         dirent_put("cmdline", vino(pid, K_CMDLINE));
         dirent_put("cwd", vino(pid, K_CWD));
         dirent_put("limits", vino(pid, K_LIMITS));
@@ -441,8 +513,19 @@ static void list_dir(struct inode *dp)
     }
 }
 
+/* a jailed process reads only what its /proc shows, also through a
+ * descriptor it opened before it entered the jail */
+static int jail_may_read(struct inode *ip)
+{
+    if (!jailed() || ip->inum < PROC_INO) return 1;
+    long pid = v_pid(ip->inum), k = v_kind(ip->inum);
+    if (pid) return seen(pid);
+    return !hidden(k) && !(k >= K_SYSD) && k != K_SYS;
+}
+
 long proc_read(struct inode *ip, int user, long dst, long off, long n)
 {
+    if (!jail_may_read(ip)) return -EACCES;
     if (ip->inum >= PROC_INO && v_pid(ip->inum) == 0 && v_kind(ip->inum) == K_KMSG) {
         long len = klog_len(), k = 0;
         char tmp[243];
@@ -477,7 +560,7 @@ long proc_write(struct inode *ip, int user, long src, long off, long n)
     long pid = v_pid(ip->inum), k = v_kind(ip->inum);
     char v[MAXPATH];
     if (pid != 0 || k < K_SCTL || k >= K_FD || !sysctls[k - K_SCTL].rw) return -EACCES;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;     /* the machine's settings: not a jail's */
     if (off != 0 || n >= MAXPATH) return -EINVAL;
     if (user) { if (copyin(cur, v, src, n) < 0) return -EFAULT; }
     else kmemcpy(v, (char *)src, n);

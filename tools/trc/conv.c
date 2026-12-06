@@ -237,7 +237,7 @@ struct node *mk_bin(int op, struct node *a, struct node *b)
     if (ta->wide && is_ptr(tb) && op == OP_ADD) return mk_bin(op, mk_cast(a, ty_int), b);
     if (tb->wide && is_ptr(ta)) return mk_bin(op, a, mk_cast(b, ty_int));
     if (a->kind == N_NUM && b->kind == N_NUM && is_int(ta) && is_int(tb)) {
-        struct type *ct = arith_type(ta, tb);
+        struct type *ct = op == OP_SHL || op == OP_SHR ? promote(ta) : arith_type(ta, tb);
         long x = a->val, y = b->val;
         if (op >= OP_EQ && op <= OP_GE && is_unsigned(ct)) { x = wrap_const(x, ct); y = wrap_const(y, ct); }
         long v = fold(op, x, y, ct, &ok);

@@ -1,0 +1,4 @@
+# error: keyword argument repeated: b
+def f(a: int, b: int = 2) -> int:
+    return a
+print(f(1, b=2, b=3))

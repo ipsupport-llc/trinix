@@ -36,7 +36,9 @@ char *ty_lpiece(TyModel *m, long tok)
 {
     struct tlm *t = lm(m, "piece");
     range(tok, t->vocab, "token out of range");
-    char *s = ty_gcleaf(tok < t->ntok ? t->toff[tok + 1] - t->toff[tok] + 2 : 2);
+    /* on a byte machine a piece is UTF-8: a character completed from
+     * an earlier token can take 3 bytes for one token byte */
+    char *s = ty_gcleaf(tok < t->ntok ? 3 * (t->toff[tok + 1] - t->toff[tok]) + 4 : 4);
     tlm_piece(t, tok, s);
     return s;
 }
@@ -90,6 +92,30 @@ long ty_lsample(TyModel *m, long temp, long r)
     if (r < 0) ty_fail("ValueError", "sample(): the random number must be >= 0");
     return tlm_sample(t, temp, r);
 }
+
+/* cdf(m, tok): [cum, freq, total] of tok under the last head() */
+TyList *ty_lcdf(TyModel *m, long tok)
+{
+    struct tlm *t = lm(m, "cdf");
+    long v[3];
+    range(tok, t->vocab, "token out of range");
+    tlm_cdf(t, tok, v);
+    return ty_lit(3, v[0], v[1], v[2]);
+}
+
+/* findcdf(m, cum): [tok, cum, freq, total] holding cum */
+TyList *ty_lfindcdf(TyModel *m, long cum)
+{
+    struct tlm *t = lm(m, "findcdf");
+    long v[4];
+    range(cum, tlm_totalfreq(t), "cumulative frequency out of range");
+    tlm_findcdf(t, cum, v);
+    return ty_lit(4, v[0], v[1], v[2], v[3]);
+}
+
+long ty_ltotalfreq(TyModel *m) { return tlm_totalfreq(lm(m, "totalfreq")); }
+
+long ty_lmodelid(TyModel *m) { return tlm_modelid(lm(m, "modelid")); }
 
 /* slots(m, n, ctx): the KV cache as n sequences of ctx positions each */
 long ty_lslots(TyModel *m, long n, long ctx)

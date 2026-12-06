@@ -9,3 +9,7 @@ machines = trivm riscv64
 depends =
 file = bin/kilo {build}/ports/kilo/kilo.{x}
 link = bin/kilo
+file = share/man/man1/kilo.md man/man1/kilo.md
+link = share/man/man1/kilo.md
+file = share/licenses/kilo ports/kilo/LICENSE
+link = share/licenses/kilo

@@ -13,7 +13,8 @@ mkdir -p $O
 D=${SELF_IMG:-out/test-rv64self.img}
 K=out/riscv64/bios.elf
 [ -f $K ] || { echo "FAIL rv64self: no $K (make buildworld TARGET=riscv64)"; exit 1; }
-MACHINE=riscv64 sh os/mkdisk.sh $D > /dev/null || { echo "FAIL rv64self: mkdisk"; exit 1; }
+# room for the build: its directories have entries of 264 bytes
+MACHINE=riscv64 sh os/mkdisk.sh $D 65536 > /dev/null || { echo "FAIL rv64self: mkdisk"; exit 1; }
 out/tfs put $D tests/lib/autologin /etc/autologin
 # TRIVM_CPUS and MAKEJ: the smp suite runs this on four harts with -j4
 sed -e "s|@J@|${MAKEJ:-}|g" <<'EOS' | timeout -s USR1 -k 10 2700 out/trivm -m rv64 --no-host-calls -c ${TRIVM_CPUS:-1} -d $D $K > $O/console.raw 2>&1
