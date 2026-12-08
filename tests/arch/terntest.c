@@ -149,6 +149,8 @@ void tlm_par(void (*fn)(void *a, int k, long r0, long r1), void *a, long rows)
     fn(a, 0, 0, rows);
 }
 
+void tlm_threads(void) {}              /* tlmtok.c's load makes no pool here */
+
 static int tlm_test(void)
 {
     enum { ROWS = 37, COLS = 300, NW = (COLS + 26) / 27 };

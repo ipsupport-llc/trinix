@@ -1,0 +1,5 @@
+# error: would be zlib's class of that name
+import zlib
+
+class error(Exception):
+    pass

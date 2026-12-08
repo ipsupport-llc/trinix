@@ -41,3 +41,25 @@ def swap(p: tuple[int, int]) -> tuple[int, int]:
 
 
 print(swap((1, 2)), swap(swap((3, 4))))
+
+# a tuple whose elements are of one type iterates like a list
+def pair34() -> tuple[int, int]:
+    return 3, 4
+
+
+for f in ("a.gz", "b", "c.tar"):
+    print(f)
+for x in pair34():
+    print(x * 2)
+for p2 in [(1, 2), (5, 6)]:
+    for y in p2:
+        print(y)
+tot = 0
+for v in (1, 2, 3):
+    tot += v
+print(tot)
+print([s.upper() for s in ("x", "y")])
+for f in ("l1", "l2"):
+    if f == "l2":
+        break
+    print("first", f)

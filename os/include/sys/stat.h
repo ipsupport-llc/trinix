@@ -68,6 +68,8 @@ int chmod(char *path, long mode);
 int fchmod(int fd, long mode);
 long umask(long mask);
 int mkfifo(char *path, long mode);
+/* mknod: S_IFIFO (a named pipe), or S_IFCHR for root with dev =
+ * makedev(major, minor), minor below 81; other types fail with EINVAL */
 int mknod(char *path, long mode, long dev);
 int utimensat(int dirfd, char *path, struct timespec *t, int flags);
 int futimens(int fd, struct timespec *t);

@@ -7,11 +7,13 @@ quantization step and exact integer arithmetic. The weights and test
 data are in /var/db/nn (data, outside the base trees); the programs that
 run them are part of the base, in /usr/share/nn and /usr/bin.
 
-This chapter is about the ternary machine, trivm. The model files hold
-trits packed 27 to a word, the machine's own format, and only trivm's
-disk gets them. On binary machines libtnn and the programs build
-(`<tern.h>` does the ternary operations in C), but no model is
-installed there and none is tested: that is future work.
+The model files hold trits packed 27 to a word. On trivm a file
+holds a word's 3 trytes and TDOT does the work; on riscv64 the same
+model is installed as its byte form (8 bytes of BCT a word, the form
+the converter writes on the host), libtnn computes through
+`<tern.h>`'s exact emulation, and the tokens and logits are the
+same -- far more slowly, which is the point of the comparison. The
+suites rv64trilm and rv64tlz check it there.
 
 ## A network that reads digits
 

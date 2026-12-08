@@ -23,7 +23,7 @@ static char *ip(long a)
     static char b[2][16];
     static int k;
     struct in_addr x;
-    x.s_addr = a;
+    x.s_addr = htonl((in_addr_t)a);       /* the ioctls' numbers are host order */
     k = 1 - k;
     inet_ntop(AF_INET, &x, b[k], 16);
     return b[k];
@@ -32,7 +32,7 @@ static char *ip(long a)
 static void show(char *name)
 {
     struct ifreq r;
-    long addr = 0, mask = 0, flags, mtu, st[6];
+    long addr = 0, mask = 0, flags, mtu, st[7];
     if (req(name, SIOCGIFFLAGS, &r) < 0) { perror(name); exit(1); }
     flags = r.ifr_v[0];
     req(name, SIOCGIFMTU, &r);
@@ -46,9 +46,9 @@ static void show(char *name)
     if (!(flags & IFF_LOOPBACK)) printf("        ether %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n", r.ifr_v[0], r.ifr_v[1], r.ifr_v[2],
            r.ifr_v[3], r.ifr_v[4], r.ifr_v[5]);
     req(name, SIOCGIFSTATS, &r);
-    for (int i = 0; i < 6; i++) st[i] = r.ifr_v[i];
+    for (int i = 0; i < 7; i++) st[i] = r.ifr_v[i];
     printf("        RX packets %ld  bytes %ld  dropped %ld\n", st[0], st[1], st[2]);
-    printf("        TX packets %ld  bytes %ld  errors %ld\n", st[3], st[4], st[5]);
+    printf("        TX packets %ld  bytes %ld  dropped %ld  errors %ld\n", st[3], st[4], st[6], st[5]);
 }
 
 int main(int argc, char **argv)
@@ -74,10 +74,10 @@ int main(int argc, char **argv)
             if (req(name, SIOCSIFFLAGS, &r) < 0) { perror(name); return 1; }
         } else if (!strcmp(argv[i], "netmask") && i + 1 < argc) {
             if (!inet_aton(argv[++i], &a)) { fprintf(stderr, "ifconfig: bad mask %s\n", argv[i]); return 1; }
-            r.ifr_v[0] = a.s_addr;
+            r.ifr_v[0] = (long)ntohl(a.s_addr);
             if (req(name, SIOCSIFNETMASK, &r) < 0) { perror(name); return 1; }
         } else if (inet_aton(argv[i], &a)) {
-            r.ifr_v[0] = a.s_addr;
+            r.ifr_v[0] = (long)ntohl(a.s_addr);
             if (req(name, SIOCSIFADDR, &r) < 0) { perror(name); return 1; }
         } else {
             fprintf(stderr, "usage: ifconfig [IFACE [ADDR] [netmask MASK] [up|down]]\n");

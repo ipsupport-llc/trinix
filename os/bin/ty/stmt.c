@@ -94,6 +94,23 @@ static void print_stmt(Node *n, Buf *o)
     pout(o, filec, endc);
 }
 
+/* a label after a loop's else block: break jumps there, while normal
+ * completion falls into the block. The label names are unique in the
+ * whole generated file (ntemp is never reset). */
+static Fn *deffn(Node *n)
+{
+    for (Fn *f = fns; f; f = f->next) if (f->def == n) return f;
+    return 0;
+}
+
+char *newloopend(void)
+{
+    Buf *b = newbuf();
+    bput(b, "_brk");
+    bputn(b, ++ntemp);
+    return bstr(b);
+}
+
 void gen_stmt(Node *n, Buf *o)
 {
     curline = n->line;
@@ -154,6 +171,12 @@ void gen_stmt(Node *n, Buf *o)
     case N_WHILE: {
         Buf *c = newbuf();
         cond(n->a, c);
+        char *end = 0;
+        if (n->d) {
+            end = newloopend();
+            if (loopdepth + 1 >= 100) err(n->line, "loops nested too deeply%s", "");
+            loopends[loopdepth + 1] = end;
+        }
         emit(o, "while (", bstr(c), ") {");
         depth++;
         loopdepth++;
@@ -161,6 +184,11 @@ void gen_stmt(Node *n, Buf *o)
         loopdepth--;
         depth--;
         emit(o, "}", 0, 0);
+        if (end) {
+            loopends[loopdepth + 1] = 0;
+            gen_block(n->d, o);
+            emit(o, end, ": ;", 0);
+        }
         return;
     }
     case N_FOR:
@@ -170,17 +198,24 @@ void gen_stmt(Node *n, Buf *o)
     case N_CONT:
         if (!loopdepth) err(n->line, "'%s' outside loop", n->k == N_BREAK ? "break" : "continue");
         exc_unwind_loop(o);
+        if (n->k == N_BREAK && loopends[loopdepth]) {
+            emit(o, "goto ", loopends[loopdepth], ";");
+            return;
+        }
         emit(o, n->k == N_BREAK ? "break;" : "continue;", 0, 0);
         return;
     case N_PASS:
         return;
     case N_IMPORT:
-        mod_import_stmt(n);
+        mod_import_stmt(n, o);
         return;
     case N_DEL:
         del_stmt(n, o);
         return;
     case N_GLOBAL:
+        return;                         /* collected by scan() */
+    case N_NONLOCAL:
+        if (!curfn) err(n->line, "nonlocal declaration not allowed at module level%s", "");
         return;                         /* collected by scan() */
     case N_RETURN: {
         if (!curfn) err(n->line, "'return' outside function%s", "");
@@ -235,8 +270,34 @@ void gen_stmt(Node *n, Buf *o)
         depth--;
         return;
     }
-    case N_DEF:
-        err(n->line, "a def inside a block or function is not in Tryton v1%s", "");
+    case N_DEF: {
+        /* The function itself is compile-time bound; executing its def
+         * statement evaluates the defaults, once per execution as in
+         * CPython. They live in globals so every call sees them (and
+         * the collector scans them). */
+        Fn *f = deffn(n);
+        int i = 0;
+        for (Node *p = n->a; p; p = p->next, i++) {
+            if (!p->b) continue;
+            curline = p->line;
+            Op v;
+            gop(&v, p->b, f->pt[i]);
+            need(p->b, v.t, f->pt[i], "default value");
+            indent(o);
+            if (curfn) {
+                Cap *c = findcap(curfn, defcapname(f, i));
+                Var *cell = capture_var(curfn, c, 0);
+                bput(o, cell->cname);
+            } else bput(o, defcname(f, i));
+            bput(o, " = ");
+            bput(o, bstr(v.b));
+            bput(o, ";\n");
+        }
+        return;
+    }
+    case N_COMPREST:
+        comp_rest(n, o);
+        return;
     }
     err(n->line, "unsupported statement%s", "");
 }
@@ -286,9 +347,15 @@ static void scan(Node *s)
         if ((s->k == N_ANN || s->k == N_AUG || s->k == N_FOR) && s->a->k == N_NAME) addname(&lnames, &nlnames, s->a->s);
         if (s->k == N_GLOBAL)
             for (Node *e = s->a; e; e = e->next) addname(&gnames, &ngnames, e->s);
+        if (s->k == N_NONLOCAL)
+            for (Node *e = s->a; e; e = e->next) {
+                if (inlist(lnames, nlnames, e->s))
+                    err(s->line, "name '%s' is assigned to before nonlocal declaration", e->s);
+                addname(&nonlocs, &nnonlocs, e->s);
+            }
         if (s->k == N_IF) { scan(s->b); scan(s->c); scan(s->d); }   /* d: an elif, a lone N_IF */
-        if (s->k == N_WHILE) scan(s->b);
-        if (s->k == N_FOR) scan(s->c);
+        if (s->k == N_WHILE) { scan(s->b); scan(s->d); }
+        if (s->k == N_FOR) { scan(s->c); scan(s->d); }
     }
 }
 
@@ -309,43 +376,96 @@ static int returns(Node *s)
     return 0;
 }
 
+static void putsig(Buf *out, Fn *f)
+{
+    bput(out, ctype(f->ret));
+    bput(out, f->cname);
+    bput(out, "(");
+    int count = 0;
+    if (f->parent) { bput(out, "TyEnv *_pe"); count = 1; }
+    int i = 0;
+    for (Node *p = f->def->a; p; p = p->next, i++) {
+        if (count++) bput(out, ", ");
+        bput(out, ctype(f->pt[i]));
+        bput(out, "v_");
+        bput(out, p->s);
+    }
+    if (!count) bput(out, "void");
+    bput(out, ")");
+}
+
+/* check the nonlocal declarations after scan(): a parent already
+ * generated has its bindings and cells. */
+static void check_nonlocal(Fn *f)
+{
+    for (int i = 0; i < nnonlocs; i++) {
+        char *s = nonlocs[i];
+        if (inlist(gnames, ngnames, s)) err(f->def->line, "name '%s' is nonlocal and global", s);
+        for (Node *p = f->def->a; p; p = p->next)
+            if (!strcmp(p->s, s)) err(f->def->line, "name '%s' is parameter and nonlocal", s);
+        int depth = 0;
+        Cap *c = 0;
+        if (!capture_owner(s, &depth, &c)) err(f->def->line, "no binding for nonlocal '%s' found", s);
+    }
+}
+
 static void gen_fn(Fn *f, Buf *out)
 {
     Node *d = f->def;
     Buf *body = newbuf();
     curfn = f;
     locals = 0;
-    lnames = gnames = 0;
-    nlnames = ngnames = 0;
+    lnames = gnames = nonlocs = 0;
+    nlnames = ngnames = nnonlocs = 0;
     decls = newbuf();
     loopdepth = 0;
     depth = 1;
     exc_reset();
+    scan(d->b);
+    f->lnames = lnames;
+    f->gnames = gnames;
+    f->nonlocs = nonlocs;
+    f->nlnames = nlnames;
+    f->ngnames = ngnames;
+    f->nnonlocs = nnonlocs;
+    check_nonlocal(f);
+    fn_caps(f);
     int i = 0;
     for (Node *p = d->a; p; p = p->next, i++) {
-        Var *v = xalloc(sizeof(Var));
-        v->name = p->s;
-        v->cname = mangle("v_", p->s);
-        v->t = f->pt[i];
+        Var *v;
+        Cap *c = findcap(f, p->s);
+        if (c) v = capture_var(f, c, 0);
+        else {
+            v = xalloc(sizeof(Var));
+            v->name = p->s;
+            v->cname = mangle("v_", p->s);
+            v->t = f->pt[i];
+            v->cell = -1;
+        }
         v->next = locals;
         locals = v;
     }
-    scan(d->b);
     gen_block(d->b, body);
-    bput(out, ctype(f->ret));
-    bput(out, "f_");
-    bput(out, f->name);
-    bput(out, "(");
-    i = 0;
-    for (Node *p = d->a; p; p = p->next, i++) {
-        if (i) bput(out, ", ");
-        bput(out, ctype(f->pt[i]));
-        bput(out, "v_");
-        bput(out, p->s);
-    }
-    if (!f->np) bput(out, "void");
-    bput(out, ")\n{\n");
+    putsig(out, f);
+    bput(out, "\n{\n");
+    if (f->child) bput(decls, "    TyEnv *_e;\n");
     bput(out, bstr(decls));
+    if (f->child) {
+        bput(out, "    _e = ty_envnew(");
+        bputn(out, f->envslots);
+        bput(out, f->parent ? ", _pe);\n" : ", 0);\n");
+        i = 0;
+        for (Node *p = d->a; p; p = p->next, i++) {
+            Cap *c = findcap(f, p->s);
+            if (!c) continue;
+            Var *v = capture_var(f, c, 0);
+            bput(out, "    ");
+            bput(out, v->cname);
+            bput(out, " = v_");
+            bput(out, p->s);
+            bput(out, ";\n");
+        }
+    }
     bput(out, bstr(body));
     if (f->ret->k != TY_NONE && !returns(d->b)) {
         bput(out, "    ty_fatal(\"TypeError\", \"");
@@ -357,82 +477,152 @@ static void gen_fn(Fn *f, Buf *out)
     bput(out, "}\n\n");
 }
 
-void gen_program(Node *prog, Buf *out)
+static int fnid;
+
+/* Python's shared-default trap is not emulated: a mutable object is
+ * not a valid default in Tryton. Tuples are immutable themselves, but
+ * one that holds a mutable object shares it too. */
+static int mutable_type(Type *t)
 {
+    if (t->k == TY_LIST || t->k == TY_DICT || t->k == TY_SET) return 1;
+    if (t->k == TY_TUPLE) for (int i = 0; i < t->n; i++) if (mutable_type(t->el[i])) return 1;
+    return 0;
+}
+
+static Fn *one_def(Node *s, Fn *parent)
+{
+    curline = s->line;
+    for (Fn *x = fns; x; x = x->next)
+        if (x->parent == parent && !strcmp(x->name, s->s)) err(s->line, "function '%s' is defined twice", s->s);
+    if (mod_isname(s->s)) err(s->line, "function '%s' has the name of an imported one", s->s);
+    Fn *f = xalloc(sizeof(Fn));
+    f->name = s->s;
+    f->def = s;
+    f->parent = parent;
+    f->ret = annot(s->ann);
+    for (Node *p = s->a; p; p = p->next) f->np++;
+    f->pt = xalloc((f->np + 1) * sizeof(Type *));
+    int i = 0;
+    for (Node *p = s->a; p; p = p->next) {
+        curline = p->line;
+        f->pt[i] = annot(p->ann);
+        if (f->pt[i]->k == TY_NONE) err(p->line, "parameter '%s' cannot have type None", p->s);
+        if (p->b && mutable_type(f->pt[i])) {
+            Buf *m = newbuf();
+            bput(m, "mutable default for parameter '");
+            bput(m, p->s);
+            bput(m, "' is not in Tryton v1: CPython would share one object between calls");
+            err(p->line, "%s", bstr(m));
+        }
+        if (mod_isname(p->s)) err(p->line, "parameter '%s' has the name of an imported function or module", p->s);
+        for (Node *q = s->a; q != p; q = q->next) if (!strcmp(q->s, p->s)) err(p->line, "duplicate parameter '%s'", p->s);
+        i++;
+    }
+    char num[24];
+    sprintf(num, "f%d_", ++fnid);
+    f->cname = mangle(num, s->s);
+    if (!parent) {
+        UMSym *sym = umod_add(curmod, s->s, UM_FN, 0);
+        sym->fn = f;
+    }
+    return f;
+}
+
+static void collect_defs(Node *s, Fn *parent, Fn **last);
+
+static void collect_one(Node *s, Fn *parent, Fn **last)
+{
+    if (!s) return;
+    if (s->k == N_DEF) {
+        Fn *f = one_def(s, parent);
+        if (*last) (*last)->next = f; else fns = f;
+        *last = f;
+        if (parent) {
+            f->sibling = parent->child;
+            parent->child = f;
+        }
+        collect_defs(s->b, f, last);
+        return;
+    }
+    if (s->k == N_IF) { collect_defs(s->b, parent, last); collect_defs(s->c, parent, last); collect_one(s->d, parent, last); }
+    if (s->k == N_WHILE) { collect_defs(s->b, parent, last); collect_defs(s->d, parent, last); }
+    if (s->k == N_FOR) { collect_defs(s->c, parent, last); collect_defs(s->d, parent, last); }
+    if (s->k == N_WITH) collect_defs(s->c, parent, last);
+    if (s->k == N_TRY) {
+        collect_defs(s->a, parent, last);
+        for (Node *h = s->b; h; h = h->next) collect_defs(h->b, parent, last);
+        collect_defs(s->c, parent, last);
+        collect_defs(s->d, parent, last);
+    }
+}
+
+/* collect every def, parents before the functions nested in them */
+static void collect_defs(Node *s, Fn *parent, Fn **last)
+{
+    for (; s; s = s->next) collect_one(s, parent, last);
+}
+
+/* compile one module into its pieces; umod.c links the pieces of every
+ * module into one generated C file */
+void gen_module(UMod *m)
+{
+    Node *prog = m->prog;
     Fn *last = 0;
     Buf *init = newbuf();
+    curmod = m;
+    srcname = m->path;
+    globals = 0;
+    fns = 0;
+    locals = 0;
+    curfn = 0;
+    mod_begin_unit();
     mod_imports(prog);
     exc_classes(prog, init);
-    /* 1. signatures */
-    for (Node *s = prog; s; s = s->next) {
-        if (s->k != N_DEF) continue;
-        curline = s->line;
-        if (findfn(s->s)) err(s->line, "function '%s' is defined twice", s->s);
-        if (mod_isname(s->s)) err(s->line, "function '%s' has the name of an imported one", s->s);
-        Fn *f = xalloc(sizeof(Fn));
-        f->name = s->s;
-        f->def = s;
-        f->ret = annot(s->ann);
-        for (Node *p = s->a; p; p = p->next) f->np++;
-        f->pt = xalloc((f->np + 1) * sizeof(Type *));
-        int i = 0;
-        for (Node *p = s->a; p; p = p->next) {
-            curline = p->line;
-            f->pt[i] = annot(p->ann);
-            if (f->pt[i]->k == TY_NONE) err(p->line, "parameter '%s' cannot have type None", p->s);
-            if (mod_isname(p->s)) err(p->line, "parameter '%s' has the name of an imported function or module", p->s);
-            for (Node *q = s->a; q != p; q = q->next) if (!strcmp(q->s, p->s)) err(p->line, "duplicate parameter '%s'", p->s);
-            i++;
-        }
-        if (last) last->next = f; else fns = f;
-        last = f;
-    }
-    /* 2. module code: the globals get their types here */
-    Buf *mainb = newbuf(), *maind;
+    collect_defs(prog, 0, &last);
+    /* module code: the globals get their types here */
+    Buf *mainb = newbuf();
     curfn = 0;
     decls = newbuf();
+    loopdepth = 0;
     depth = 1;
     exc_reset();
     exc_strict = 1;
-    for (Node *s = prog; s; s = s->next) if (s->k != N_DEF) gen_stmt(s, mainb);
+    for (Node *s = prog; s; s = s->next) gen_stmt(s, mainb);
     exc_strict = 0;
-    maind = decls;
-    /* 3. functions */
+    m->initdecls = decls;
+    /* functions, parents before children so the captured cells are typed */
     Buf *fnb = newbuf();
     for (Fn *f = fns; f; f = f->next) gen_fn(f, fnb);
-    /* output */
-    bput(out, "/* generated by ty from ");
-    bput(out, srcname);
-    bput(out, " */\n#include <tryton.h>\n\n");
+    m->globals = globals;
+    m->fns = fns;
+    m->funcs = fnb;
+    Buf *body = newbuf();
+    bput(body, bstr(init));
+    bput(body, bstr(mainb));
+    m->initbody = body;
+    /* data and prototypes of this module */
+    m->data = newbuf();
     for (Var *v = globals; v; v = v->next) {
-        bput(out, ctype(v->t));
-        bput(out, v->cname);
-        bput(out, " = ");
-        bput(out, czero(v->t));
-        bput(out, ";\n");
+        bput(m->data, ctype(v->t));
+        bput(m->data, v->cname);
+        bput(m->data, " = ");
+        bput(m->data, czero(v->t));
+        bput(m->data, ";\n");
     }
     for (Fn *f = fns; f; f = f->next) {
-        bput(out, ctype(f->ret));
-        bput(out, "f_");
-        bput(out, f->name);
-        bput(out, "(");
         int i = 0;
         for (Node *p = f->def->a; p; p = p->next, i++) {
-            if (i) bput(out, ", ");
-            bput(out, ctype(f->pt[i]));
-            bput(out, "v_");
-            bput(out, p->s);
+            if (!p->b || f->parent) continue;
+            bput(m->data, ctype(f->pt[i]));
+            bput(m->data, defcname(f, i));
+            bput(m->data, " = ");
+            bput(m->data, czero(f->pt[i]));
+            bput(m->data, ";\n");
         }
-        if (!f->np) bput(out, "void");
-        bput(out, ");\n");
     }
-    bput(out, "\n");
-    bput(out, bstr(fnb));
-    bput(out, "int main(int argc, char **argv)\n{\n");
-    bput(out, bstr(maind));
-    bput(out, "    ty_init(argc, argv);\n");
-    if (uses_tls) bput(out, "    ty_ssl_init();\n");
-    bput(out, bstr(init));
-    bput(out, bstr(mainb));
-    bput(out, "    return 0;\n}\n");
+    m->protos = newbuf();
+    for (Fn *f = fns; f; f = f->next) {
+        putsig(m->protos, f);
+        bput(m->protos, ";\n");
+    }
 }

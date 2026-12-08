@@ -17,6 +17,20 @@ half is out/pkg-key.pub, which install.sh puts into the image's
 /usr/share/pkg/keys). The release is os/release, or --release R (a new
 release's set, before os/release moves to it).
 
+A recipe's `source = PATH` (a GPL package's) makes the file PATH in
+the package: where its Corresponding Source is. With
+$TRINIX_SOURCE_COMMIT and $TRINIX_SOURCE_URL (a release's build sets
+them) it names that commit and that archive of the source tree;
+without them, a fixed text saying the package was built from a
+development tree. Such a package changes with every build only by that
+note, so when the release's index already lists the same version-
+revision and its package, less the note, is the same as the new one,
+the old package stays (its note names the older commit's source, which
+the mirror keeps): pkg upgrade fetches it only when it changed. The
+old package comes from OUT/files or, when $TRINIX_PREVIOUS_MIRROR
+names the published mirror (a URL or a directory; build.py sets it),
+from there, checked against the index's hash.
+
 A file's contents travel in their byte view: on riscv64 the built
 file's bytes; on trivm what `tfs tbytes` gives, the file as trinix
 holds it (a program's words as trytes) in <tbytes.h>'s mapping, which
@@ -27,10 +41,14 @@ import gzip
 import hashlib
 import io
 import os
+import time
 import re
 import subprocess
 import sys
 import tarfile
+import tempfile
+import textwrap
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "pkg"))
@@ -47,8 +65,8 @@ def die(msg):
 
 
 def read_recipe(path):
-    """key = value lines; file, dir and link may repeat"""
-    r = {"file": [], "dir": [], "link": []}
+    """key = value lines; file, dir, link and setuid may repeat"""
+    r = {"file": [], "dir": [], "link": [], "setuid": []}
     for n, line in enumerate(open(path, encoding="utf-8"), 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -56,7 +74,7 @@ def read_recipe(path):
         if "=" not in line:
             die(f"{path}:{n}: not key = value")
         k, v = (s.strip() for s in line.split("=", 1))
-        if k in ("file", "dir", "link"):
+        if k in ("file", "dir", "link", "setuid"):
             r[k].append(v.split())
         else:
             r[k] = v
@@ -88,6 +106,25 @@ def byte_view(path, machine):
     return r.stdout
 
 
+def source_note(rec):
+    """the text of a package's source = PATH file (docs/PKG.md)"""
+    n = rec["name"]
+    lead = (f"{n} {rec['version']}-{rec['revision']} is under {rec['license']}; its text is "
+            f"share/licenses/{n}, beside this file. Its Corresponding Source is the trinix source tree "
+            "the package was built from")
+    commit, url = os.environ.get("TRINIX_SOURCE_COMMIT", ""), os.environ.get("TRINIX_SOURCE_URL", "")
+    if commit and url:
+        paras = [lead + ":", f"    commit   {commit}\n    archive  {url}",
+                 "The mirror that offers this package keeps that archive for as long as it offers the package."]
+    else:
+        paras = [lead + ", a development tree, not a release: its source is that tree. A release's "
+                 "package names here the commit and the archive of the source tree."]
+    paras.append(f"In that tree, ports/{n} holds the program's sources with the changes "
+                 f"ports/{n}/TRINIX.md lists; pkg/recipes/{n}.recipe, the Makefile and the toolchain "
+                 "(tools/, os/) build it.")
+    return "\n\n".join(p if p.startswith("    ") else textwrap.fill(p, 72) for p in paras) + "\n"
+
+
 def collect(rec, machine):
     """(path in the package, contents, mode) for each file, sorted"""
     build, ext = MACHINES[machine]
@@ -112,6 +149,23 @@ def collect(rec, machine):
             for name in sorted(os.listdir(src)):
                 if os.path.isfile(os.path.join(src, name)) and not name.startswith("."):
                     add(w[0] + "/" + name, os.path.join(src, name))
+    for words in rec["setuid"]:
+        if not words or not re.fullmatch(r"bin/[0-9A-Za-z_+.-]+", words[0]) or words[0] in ("bin/.", "bin/.."):
+            die(f"{rec['name']}: setuid needs a path of the form bin/NAME")
+        w = for_machine(words, machine, 1)
+        if w:
+            dest = w[0]
+            if dest not in out:
+                die(f"{rec['name']} ({machine}): no file for setuid path {dest}")
+            out[dest] = (out[dest][0], 0o4755)
+    if rec.get("source"):
+        with tempfile.NamedTemporaryFile("w", dir=os.path.join(ROOT, "out"), suffix=".source",
+                                         encoding="utf-8", delete=False) as f:
+            f.write(source_note(rec))
+        try:
+            add(rec["source"], f.name)
+        finally:
+            os.remove(f.name)
     return sorted((d, c, m) for d, (c, m) in out.items())
 
 
@@ -137,10 +191,13 @@ def manifest(rec, machine, release, files):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def package(rec, machine, release):
-    files = collect(rec, machine)
+def package(rec, machine, release, files=None, man=None):
+    if files is None:
+        files = collect(rec, machine)
     if not files:
         return None
+    if man is None:
+        man = manifest(rec, machine, release, files)
     tar = io.BytesIO()
     with tarfile.open(fileobj=tar, mode="w", format=tarfile.USTAR_FORMAT) as t:
         def member(name, data, mode):
@@ -151,11 +208,97 @@ def package(rec, machine, release):
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             t.addfile(info, io.BytesIO(data))
-        member("+MANIFEST", manifest(rec, machine, release, files), 0o644)
+        member("+MANIFEST", man, 0o644)
         for dest, data, mode in files:
             member("root/" + dest, data, mode)
     tpk = gzip.compress(tar.getvalue(), compresslevel=9, mtime=0)
     return tpk, sum(len(d) for _, d, _ in files)
+
+
+def package_manifest(tpk):
+    """the +MANIFEST of a package file"""
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(tpk))) as t:
+        return t.extractfile("+MANIFEST").read()
+
+
+def local_package(out, h):
+    """the package file h of OUT/files, checked against h; None when absent"""
+    path = os.path.join(out, "files", h + ".tpk")
+    if not os.path.exists(path):
+        return None
+    data = open(path, "rb").read()
+    return data if b27(data) == h else None
+
+
+def without_note(tpk, note):
+    """a package's contents less its source note (the file note and its
+    manifest line), for comparing two builds of one version"""
+    out = []
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(tpk))) as t:
+        for m in t.getmembers():
+            data = t.extractfile(m).read()
+            if m.name == "+MANIFEST":
+                data = b"\n".join(l for l in data.split(b"\n") if not l.endswith(b" " + note.encode()))
+            elif m.name == "root/" + note:
+                continue
+            out.append((m.name, m.mode, data))
+    return out
+
+
+def old_entries(ipath):
+    """{name: entry} of the index at ipath (its own format, index_text)"""
+    out, cur = {}, None
+    if not os.path.exists(ipath):
+        return out
+    for line in open(ipath, encoding="utf-8").read().split("\n"):
+        k, _, v = line.partition(" ")
+        if k == "package":
+            cur = {"name": v}
+        elif cur is not None and k in ("version", "summary", "license", "depends"):
+            cur[k] = v
+        elif cur is not None and k == "file":
+            cur["hash"], cur["size"] = v.split()[0], int(v.split()[1])
+        elif cur is not None and k == "size":
+            cur["isize"] = int(v)
+        elif cur is not None and k == "end":
+            out[cur["name"]] = cur
+            cur = None
+    return out
+
+
+def old_package(out, h):
+    """the published package file h: from OUT/files, or from
+    $TRINIX_PREVIOUS_MIRROR; None when it cannot be had or its hash is
+    not h"""
+    path = os.path.join(out, "files", h + ".tpk")
+    data = open(path, "rb").read() if os.path.exists(path) else None
+    prev = os.environ.get("TRINIX_PREVIOUS_MIRROR", "")
+    if data is None and prev and prev != "none":
+        if prev.startswith(("http://", "https://")):
+            # the published index names it, so the mirror has it: a fetch
+            # that fails is the network, and a build that went on without
+            # it would make a package of its own where the other build
+            # keeps the old one (rc.16: not reproducible). Tried again,
+            # then the build stops.
+            url = prev.rstrip("/") + "/files/" + h + ".tpk"
+            for t in range(3):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "trinix-release"})
+                    data = urllib.request.urlopen(req, None, 120).read()
+                    if b27(data) == h:
+                        break
+                except OSError as e:
+                    print(f"mkmirror: {url}: {e} (try {t + 1} of 3)", file=sys.stderr)
+                data = None
+                time.sleep(5)
+            if data is None:
+                sys.exit(f"mkmirror: the published {h}.tpk cannot be had from {prev}: stopped")
+        else:
+            try:
+                data = open(os.path.join(prev, "files", h + ".tpk"), "rb").read()
+            except OSError:
+                data = None
+    return data if data is not None and b27(data) == h else None
 
 
 def index_text(release, machine, serial, entries):
@@ -175,9 +318,12 @@ def key():
         os.write(fd, (os.urandom(32).hex() + "\n").encode())
         os.close(fd)
     sk = bytes.fromhex(open(sk_path).read().strip())
-    pub = ed25519.public_key(sk)
-    with open(sk_path + ".pub", "w") as f:
-        f.write(pub.hex() + "\n")
+    pub = ed25519.public_key(sk).hex() + "\n"
+    if not os.path.exists(sk_path + ".pub") or open(sk_path + ".pub").read() != pub:
+        tmp = f"{sk_path}.pub.{os.getpid()}"       # renamed into place: suites read it meanwhile
+        with open(tmp, "w") as f:
+            f.write(pub)
+        os.rename(tmp, sk_path + ".pub")
     return sk
 
 
@@ -206,13 +352,29 @@ def main():
     fcntl.flock(lockf, fcntl.LOCK_EX)
     for machine in machines:
         entries = []
+        before = old_entries(os.path.join(out, "releases", release, machine, "index"))
         for rec in recipes:
             if machine not in rec["machines"].split():
                 continue
-            built = package(rec, machine, release)
-            if not built:
+            files = collect(rec, machine)
+            if not files:
                 continue
-            tpk, isize = built
+            man = manifest(rec, machine, release, files)
+            isize = sum(len(d) for _, d, _ in files)
+            prev = before.get(rec["name"])
+            tpk = None
+            if prev:
+                old = local_package(out, prev["hash"])
+                if old is not None and package_manifest(old) == man:
+                    tpk = old                           # byte for byte what this recipe makes now
+                    print(f"mkmirror: {release}/{machine}: {rec['name']} unchanged: kept")
+            if tpk is None:
+                tpk, isize = package(rec, machine, release, files, man)
+                if rec.get("source") and prev and prev["version"] == rec["version"] + "-" + rec["revision"]:
+                    old = old_package(out, prev["hash"])
+                    if old is not None and without_note(old, rec["source"]) == without_note(tpk, rec["source"]):
+                        tpk = old                       # the same package but for its note: the old one stays
+                        print(f"mkmirror: {release}/{machine}: {rec['name']} unchanged but for its source note: kept")
             h = b27(tpk)
             path = os.path.join(out, "files", h + ".tpk")
             if not os.path.exists(path):

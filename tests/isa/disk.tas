@@ -1,4 +1,6 @@
-; disk.tas - sector write/read round trip, size and error status.
+; disk.tas - sector write/read round trip, size and error status; the
+; flush (command 0) twice: the second has nothing to write (run.sh reads
+; $TRIVM_FLUSH_LOG: "guest", "guest clean", then "halt clean").
         .text
         .global _start
         .extern puts, putn, putnl
@@ -22,6 +24,14 @@ f_lp:   MUL   r4, r3, r3
         STW   r2, -12(r0)
         MOVI  r1, -1
         STW   r1, -10(r0)           ; write
+        LDW   r1, -13(r0)
+        CMPI  r1, 0
+        B     ne, fail
+        STW   r0, -10(r0)           ; flush: the write onto the host's disk
+        LDW   r1, -13(r0)
+        CMPI  r1, 0
+        B     ne, fail
+        STW   r0, -10(r0)           ; again: nothing to write, still 0
         LDW   r1, -13(r0)
         CMPI  r1, 0
         B     ne, fail

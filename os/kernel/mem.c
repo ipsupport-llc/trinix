@@ -6,26 +6,80 @@
  * up and unmaps pages only through pmap_*.
  */
 #include "kernel.h"
+#include <limits.h>
 
-#define MAXFRAMES 59049             /* 3^10 frames = 3^17 trytes of RAM */
+#ifndef MAXFRAMES
+#define MAXFRAMES 59049             /* 3^10 frames = 3^17 trytes of RAM (machine.h may raise it) */
+#endif
 
 long nframes, first_frame;
-static refcnt_t fref[MAXFRAMES];       /* machine.h: char is enough only where it is a tryte */
+/* a reference count per frame (machine.h: char is enough only where it
+ * is a tryte), in frames of its own taken at boot, as many as the RAM
+ * needs: the first run of free frames after the kernel that no reserved
+ * range (firmware, FDT, initrd) touches */
+static refcnt_t *fref;
 static long hint, nfree;               /* frames with no reference */
+
+/* the ranges reserved before fref exists, in frames [lo, hi) */
+#define NRESV 256                       /* an FDT may list many reserved ranges */
+static long resv_lo[NRESV], resv_hi[NRESV];
+static int nresv, booting;
+
+static int resv_frames(long base, long size, long *lo, long *hi)
+{
+    if (base < 0 || size <= 0 || size > LONG_MAX - base) return 0;
+    long a = V2P((char *)base), b = V2P((char *)(base + size));
+    if (b <= 0 || a >= nframes * PAGE) return 0;
+    if (b > nframes * PAGE) b = nframes * PAGE;
+    *lo = a <= 0 ? 0 : a / PAGE;
+    *hi = (b + PAGE - 1) / PAGE;
+    return 1;
+}
 
 void mem_init(long kernel_end)
 {
     nframes = bootinfo_memsz() / PAGE;
     if (nframes > MAXFRAMES) nframes = MAXFRAMES;
     first_frame = (kernel_end + PAGE - 1) / PAGE;
-    for (long f = 0; f < nframes; f++) fref[f] = f < first_frame ? 1 : 0;
-    hint = first_frame;
-    nfree = nframes - first_frame;
+    /* collect the reserved ranges first: the table must miss them */
+    booting = 1;
     long rb, rs;                         /* the firmware's own RAM (riscv64's SBI part) */
     bootinfo_resv(&rb, &rs);
-    if (rs > 0)
-        for (long f = V2P((char *)rb) / PAGE; f < (V2P((char *)rb + rs) + PAGE - 1) / PAGE && f < nframes; f++)
-            if (f >= first_frame && !fref[f]) { fref[f] = 1; nfree--; }
+    mem_reserve(rb, rs);
+#ifdef arch_mem_reserve
+    arch_mem_reserve();
+#endif
+    booting = 0;
+    long tab = ((long)sizeof(refcnt_t) * nframes + PAGE - 1) / PAGE;
+    long at = first_frame;
+    for (int moved = 1; moved; ) {
+        moved = 0;
+        for (int i = 0; i < nresv; i++)
+            if (at < resv_hi[i] && resv_lo[i] < at + tab) { at = resv_hi[i]; moved = 1; }
+    }
+    if (at + tab > nframes) panic("mem: no room for the frame table");
+    fref = (refcnt_t *)P2V(at * PAGE);
+    for (long f = 0; f < nframes; f++) fref[f] = f < first_frame ? 1 : 0;
+    nfree = nframes - first_frame;
+    for (long f = at; f < at + tab; f++) if (!fref[f]) { fref[f] = 1; nfree--; }
+    for (int i = 0; i < nresv; i++)
+        for (long f = resv_lo[i]; f < resv_hi[i]; f++) if (!fref[f]) { fref[f] = 1; nfree--; }
+    hint = first_frame;
+}
+
+/* Keep a boot-time range of real addresses out of the frame allocator. */
+void mem_reserve(long base, long size)
+{
+    long lo, hi;
+    if (!resv_frames(base, size, &lo, &hi)) return;
+    if (booting) {
+        if (nresv == NRESV) panic("mem: too many reserved ranges");
+        resv_lo[nresv] = lo;
+        resv_hi[nresv++] = hi;
+        return;
+    }
+    for (long f = lo; f < hi; f++)
+        if (!fref[f]) { fref[f] = 1; nfree--; }
 }
 
 long frames_free(void) { return nfree; }
@@ -103,9 +157,11 @@ void frame_unref(long f)
     }
 }
 
-/* n contiguous zeroed frames: the kernel's address of them, 0 if none */
+/* n contiguous zeroed frames: the kernel's address of them, 0 if none
+ * (also for n 0 or less) */
 char *frames_alloc(int n)
 {
+    if (n <= 0) return 0;
     for (long f = first_frame; f + n <= nframes; f++) {
         int ok = 1;
         for (int k = 0; k < n; k++) if (fref[f + k]) { ok = 0; f += k; break; }
@@ -134,14 +190,16 @@ int uvm_map_zero(struct proc *p, long va_lo, long va_hi)
 }
 
 /* The mapped pages of p in order, from uvm_next(p, -1) on, -1 after
- * the last. Pages lie below the break (text, data, heap) or in the
- * stack; the hole between is not looked at. A process without those set
- * up yet (stack_lo 0) is looked at whole. The machine finds the mapped
- * pages of a range (pmap_next). */
+ * the last. Pages lie below the break (text, data, heap), in the
+ * memory mappings (mmap.c, from mmap_lo up) or in the stack; the hole
+ * between the break and the lowest of those is not looked at. A
+ * process without those set up yet (stack_lo 0) is looked at whole.
+ * The machine finds the mapped pages of a range (pmap_next). */
 long uvm_next(struct proc *p, long pg)
 {
     long pt = p->tg->pt, top = USTACK_TOP / PAGE;
-    long lo = (p->tg->brk + PAGE - 1) / PAGE, hi = p->tg->stack_lo / PAGE;   /* the hole */
+    long lo = (p->tg->brk + PAGE - 1) / PAGE;                      /* the hole */
+    long hi = (p->tg->mmap_lo ? p->tg->mmap_lo : p->tg->stack_lo) / PAGE;
     pg++;
     if (lo < hi && pg < lo) {
         pg = pmap_next(pt, pg, lo);
@@ -181,11 +239,14 @@ void uvm_free(struct proc *p)
     p->tg->pt = 0;
 }
 
-/* duplicate an address space: read-only (text) pages are shared */
+/* duplicate an address space: read-only (text) pages are shared. The
+ * pages of memory mappings are mm_fork's: the child maps them again
+ * from its own mappings when it touches them. */
 int uvm_copy(struct proc *dst, struct proc *src)
 {
     for (long pg = uvm_next(src, -1); pg >= 0; pg = uvm_next(src, pg)) {
         int prot;
+        if (src->tg->nvma && mm_in(src->tg, pg * PAGE)) continue;
         long sf = pmap_lookup(src->tg->pt, pg, &prot);
         if (prot == PROT_R) {
             frame_ref(sf);
@@ -218,8 +279,8 @@ long va2pa(struct proc *p, long va, int write)
     if (va < 0 || va >= USTACK_TOP) return -1;
     int prot;
     long f = pmap_lookup(p->tg->pt, va / PAGE, &prot);
-    if (!f) {
-        if (grow_stack(p, va) < 0) return -1;
+    if (!f) {                          /* a mapping's page not touched yet, or the stack's */
+        if (mm_fault(p, va, write) < 0 && grow_stack(p, va) < 0) return -1;
         f = pmap_lookup(p->tg->pt, va / PAGE, &prot);
     }
     if (prot != PROT_RW && write) return -1;

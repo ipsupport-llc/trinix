@@ -5,7 +5,7 @@
  * PROC_INO) that never touch the disk:
  *   /proc/{cpuinfo,meminfo,loadavg,stat,interrupts,uptime,version,
  *          mounts,partitions,filesystems,devices,self,bootinfo}
- *   /proc/<pid>/{status,cmdline,cwd,limits,fd/<n>}
+ *   /proc/<pid>/{status,stat,cmdline,cwd,limits,fd/<n>}
  *   /proc/sys/...: the sysctls (sysctl.c)
  * A virtual inode is PROC_INO + pid * VSTRIDE + kind; kinds from K_FD
  * on are the descriptors (K_FD + fd), up to NR_OPEN_CAP of them.
@@ -35,42 +35,84 @@ long proc_root_ino;
 #define K_KMSG    20
 #define K_SYS     21             /* /proc/sys */
 #define K_LIMITS  22             /* /proc/<pid>/limits */
+#define K_PSTAT   23             /* /proc/<pid>/stat, Linux's leading layout */
 #define K_MODULES 7
 #define K_BOOTINFO 29
+#define K_BUS     30             /* /proc/bus */
+#define K_BUSPCI  31             /* /proc/bus/pci */
+#define K_BUSUSB  32             /* /proc/bus/usb */
+#define K_VT      33             /* /proc/vt: the text the screen shows (vt.c) */
 #define K_SYSD    40             /* /proc/sys/<dir>: + index into sysdirs (sysctl.c) */
 #define K_SCTL    100            /* a sysctl: + index into sysctls */
 #define K_FD      729            /* /proc/<pid>/fd/<n>: + n */
 #define VSTRIDE   177147         /* 3^11 kinds a pid: K_FD + NR_OPEN_CAP fit */
 
+#ifndef arch_cpuinfo_per_hart
+#define arch_cpuinfo_per_hart() 0
+#define arch_cpuinfo_hart(h) ((void)(h))
+#define arch_instret_available() 1
+#define arch_uinstret_available() 1
+#endif
+#ifndef arch_bus_pci
+#define arch_bus_pci()
+#define arch_bus_usb()
+#endif
+
 static char *sysfiles[] = { "cpuinfo", "meminfo", "loadavg", "stat", "interrupts", "uptime",
     "version", "mounts", "partitions", "filesystems", "devices", "kmsg", "sys", "self", "modules",
-    "bootinfo", 0 };
+    "bootinfo", "bus", "vt", 0 };
 static long syskinds[] = { K_CPUINFO, K_MEMINFO, K_LOADAVG, K_STAT, K_INTR, K_UPTIME,
-    K_VERSION, K_MOUNTS, K_PARTS, K_FSYS, K_DEVICES, K_KMSG, K_SYS, K_SELF, K_MODULES, K_BOOTINFO };
+    K_VERSION, K_MOUNTS, K_PARTS, K_FSYS, K_DEVICES, K_KMSG, K_SYS, K_SELF, K_MODULES, K_BOOTINFO, K_BUS, K_VT };
 
 static int sys_dir(long k) { return k == K_SYS || (k >= K_SYSD && k < K_SCTL); }
+
+/* in a jail, /proc has the jail's processes and none of the machine's
+ * own (the kernel log, sysctl, the disk, devices, modules, the boot) */
+static int hidden(long kind)
+{
+    return jailed() && (kind == K_KMSG || kind == K_SYS || kind == K_PARTS || kind == K_DEVICES ||
+                        kind == K_MODULES || kind == K_BOOTINFO || kind == K_INTR ||
+                        kind == K_BUS || kind == K_BUSPCI || kind == K_BUSUSB || kind == K_VT);
+}
+
+static int seen(long pid)
+{
+    struct proc *p = find_pid((int)pid);
+    return p && jail_sees(p);
+}
 
 static long vino(long pid, long kind) { return PROC_INO + pid * VSTRIDE + kind; }
 static long v_pid(long ino) { return (ino - PROC_INO) / VSTRIDE; }
 static long v_kind(long ino) { return (ino - PROC_INO) % VSTRIDE; }
 static long sysdir_ino(long d) { return vino(0, d < 0 ? K_SYS : K_SYSD + d); }   /* -1: /proc/sys */
 
+struct inode *proc_root(void) { return proc_root_ino ? iget(proc_root_ino) : 0; }
+
+/* /proc or a file the kernel makes in it: nothing changes them (no
+ * mode, owner, time, name, link or size; nothing made in them) */
+int is_proc(struct inode *ip) { return ip && (ip->inum >= PROC_INO || (proc_root_ino && ip->inum == proc_root_ino)); }
+
 int is_proc_dir(struct inode *ip)
 {
     if (ip->inum == proc_root_ino && proc_root_ino) return 1;
     if (ip->inum < PROC_INO) return 0;
     long k = v_kind(ip->inum);
-    return k == K_PIDDIR || k == K_FDDIR || (v_pid(ip->inum) == 0 && sys_dir(k));
+    return k == K_PIDDIR || k == K_FDDIR || k == K_BUS || (v_pid(ip->inum) == 0 && sys_dir(k));
 }
 
 static struct proc *pid_proc(long pid) { return find_pid((int)pid); }
 
 /* ---- text generation ---- */
 
-static char tbuf[6561];
+#ifdef __riscv
+#define PROC_TEXT_MAX 12288        /* FDT ISA strings for all eight harts */
+#else
+#define PROC_TEXT_MAX 6560
+#endif
+static char tbuf[PROC_TEXT_MAX + 1];
 static long tlen;
 
-static void put(char *s) { while (*s && tlen < 6560) tbuf[tlen++] = *s++; }
+static void put(const char *s) { while (*s && tlen < PROC_TEXT_MAX) tbuf[tlen++] = *s++; }
 
 static void putn(long v)
 {
@@ -79,7 +121,7 @@ static void putn(long v)
     if (neg) v = -v;
     do { b[i++] = '0' + v % 10; v /= 10; } while (v);
     if (neg) b[i++] = '-';
-    while (i > 0 && tlen < 6560) tbuf[tlen++] = b[--i];
+    while (i > 0 && tlen < PROC_TEXT_MAX) tbuf[tlen++] = b[--i];
 }
 
 static void kv(char *k, long v) { put(k); put(":\t"); putn(v); put("\n"); }
@@ -114,19 +156,41 @@ static void mc(char *k, long v) { mi_n(k, v); put("\n"); }
 
 static void ci(char *k, char *v) { put(k); pad(16 - kstrlen(k)); put(": "); put(v); put("\n"); }
 
+static void cpu_mips(char *key, long mips)
+{
+    put(key); pad(16 - kstrlen(key)); put(": ");
+    if (mips) { putfix(mips, 2); put(" (measured while busy)\n"); }
+    else put("not measured yet (needs a busy second)\n");
+}
+
 /* for the machine's lines (arch_cpuinfo, arch_meminfo) */
-void procfs_put(char *s) { put(s); }
+void procfs_put(const char *s) { put(s); }
 void procfs_putn(long v) { putn(v); }
 void procfs_key(char *k) { put(k); pad(16 - kstrlen(k)); put(": "); }
+
+/* lowercase hex, zero-padded to width when the number is shorter */
+void procfs_puthex(long v, int width)
+{
+    char b[24];
+    int i = 0;
+    do {
+        int d = (int)(v & 15);
+        b[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        v = (unsigned long)v >> 4;
+    } while (v && i < (int)sizeof b);
+    while (width-- > i) put("0");
+    while (i > 0 && tlen < PROC_TEXT_MAX) { char c[2]; c[0] = b[--i]; c[1] = 0; put(c); }
+}
 
 static long count_state(int a, int b)
 {
     long n = 0;
-    for (int i = 0; i < NPROC; i++) if (proc[i].state == a || proc[i].state == b) n++;
+    for (int i = 0; i < NPROC; i++)
+        if ((proc[i].state == a || proc[i].state == b) && (a != P_RUNNABLE || !proc_parked(&proc[i]))) n++;
     return n;
 }
 
-static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)" };
+static char *states[] = { "unused", "R (runnable)", "R (running)", "S (sleeping)", "Z (zombie)", "T (stopped)" };
 
 static void fd_target(struct proc *p, long fd)
 {
@@ -156,7 +220,7 @@ static int generate(long ino)
     if (pid == 0) {
         switch (k) {
         case K_MEMINFO: {
-            long buffers = NBUF;
+            long buffers = nbuf;
             mi("MemTotal", nframes * PAGE);
             mi("MemFree", frames_free() * PAGE);
             mi("MemUsed", (nframes - frames_free()) * PAGE);
@@ -166,6 +230,9 @@ static int generate(long ino)
             mc("Frames", nframes);
             mc("FramesFree", frames_free());
             mc("Processes", NPROC - count_state(P_UNUSED, P_UNUSED));
+            mc("BufferHits", bio_hits);     /* block reads the cache answered */
+            mc("BufferMisses", bio_misses); /* block reads from the disk */
+            mc("BufferWrites", bio_writes); /* block writes (write-through) */
             arch_meminfo();
             return 1;
         }
@@ -176,19 +243,29 @@ static int generate(long ino)
             return 1;
         }
         case K_CPUINFO: {
-            for (int h = 1; h < ncpu; h++) {          /* the other harts first, briefly */
+            int per_hart = arch_cpuinfo_per_hart();
+            for (int h = !per_hart; h < ncpu; h++) {
                 put("processor"); pad(7); put(": "); putn(h); put("\n");
-                ci("model name", CPU_MODEL);
+                if (per_hart) {
+                    arch_cpuinfo_hart(h);
+                    cpu_mips("hart MIPS", cpus[h].mips_x100);
+                }
+                else ci("model name", CPU_MODEL);
                 put("\n");
             }
             put("harts"); pad(11); put(": "); putn(ncpu); put("\n");
-            ci("processor", "0");
+            if (!per_hart) ci("processor", "0");
             arch_cpuinfo(0);                          /* mdev.c: the machine */
-            put("cpu MIPS"); pad(8); put(": ");
-            if (kst.mips_x100) { putfix(kst.mips_x100, 2); put(" (measured while busy)\n"); }
-            else put("not measured yet (needs a busy second)\n");
+            cpu_mips("cpu MIPS", kst.mips_x100);
             put("bogomips"); pad(8); put(": "); putfix(kst.bogo_x100, 2); put("\n");
-            put("instructions"); pad(4); put(": "); putn(arch_instret()); put("k ("); putn(arch_uinstret()); put("k user)\n");
+            procfs_key("instructions");
+            if (arch_instret_available()) {
+                putn(arch_instret()); put("k");
+                if (arch_uinstret_available()) {
+                    put(" ("); putn(arch_uinstret()); put("k user)");
+                }
+                put("\n");
+            } else put("not available on this machine\n");
             put("timer"); pad(11); put(": "); putn(TICK_MS); put(" ms ("); putn(1000 / TICK_MS); put(" Hz)\n");
             arch_cpuinfo(1);
             return 1;
@@ -211,56 +288,112 @@ static int generate(long ino)
             putn(proc_lastpid()); put("\n");
             return 1;
         case K_STAT: {
-            /* each hart splits its busy ticks into user and system as
-             * they happen (timer_tick): the counters never go back */
-            long ut = 0, bt = 0;
-            for (int h = 0; h < ncpu; h++) { ut += cpus[h].user_m / 1000; bt += cpus[h].busy; }
-            put("cpu  "); putn(ut); put(" 0 "); putn(bt - ut); put(" "); putn(kst.idle); put(" 0 0 0 0 0 0\n");
+            /* in ticks: idle is the time each hart slept in smp_idle
+             * (measured, not sampled: the kernel's work on interrupts
+             * runs in the idle context, so the tick that lands there
+             * says nothing), user the user-mode share timer_tick took
+             * from the instruction counters, system the rest of the
+             * time since boot */
+            long now = clock_ms() / TICK_MS, tu = 0, ts = 0, ti = 0;
+            long u[NCPU], sy[NCPU], id[NCPU];
             for (int h = 0; h < ncpu; h++) {
-                long u = cpus[h].user_m / 1000;
-                put("cpu"); putn(h); put(" "); putn(u); put(" 0 "); putn(cpus[h].busy - u); put(" ");
-                putn(cpus[h].idle_ticks); put(" 0 0 0 0 0 0\n");
+                id[h] = cpus[h].idle_ms / TICK_MS;
+                u[h] = cpus[h].user_m / 1000;
+                sy[h] = now - id[h] - u[h];
+                if (sy[h] < 0) sy[h] = 0;
+                tu += u[h]; ts += sy[h]; ti += id[h];
+            }
+            put("cpu  "); putn(tu); put(" 0 "); putn(ts); put(" "); putn(ti); put(" 0 0 0 0 0 0\n");
+            for (int h = 0; h < ncpu; h++) {
+                put("cpu"); putn(h); put(" "); putn(u[h]); put(" 0 "); putn(sy[h]); put(" ");
+                putn(id[h]); put(" 0 0 0 0 0 0\n");
             }
             put("intr "); putn(kst.irq_timer + kst.irq_con); put(" "); putn(kst.irq_timer); put(" "); putn(kst.irq_con); put("\n");
             put("ctxt "); putn(kst.ctxt); put("\n");
+            /* threads made runnable by an event, by how long until they ran:
+             * under 1 ms, 1, 2-4, 5-9, 10-19, 20 ms and more */
+            put("wakelat");
+            for (int i = 0; i < 6; i++) { put(" "); putn(kst.wakelat[i]); }
+            put("\n");
             put("btime "); putn(kst.boot_epoch); put("\n");
             put("processes "); putn(kst.forks); put("\n");
             put("procs_running "); putn(count_state(P_RUNNABLE, P_RUNNING)); put("\n");
             put("procs_blocked 0\n");
-            put("procs_sleeping "); putn(count_state(P_SLEEPING, P_SLEEPING)); put("\n");
+            put("procs_sleeping "); putn(count_state(P_SLEEPING, P_DISKWAIT)); put("\n");
             put("syscalls "); putn(kst.syscalls); put("\n");
             put("faults "); putn(kst.faults); put("\n");
             return 1;
         }
-        case K_INTR:
-            put("           CPU0\n");
-            put("  1:"); pad(11 - ndig(kst.irq_timer)); putn(kst.irq_timer); put("  " MACHINE_NAME "-irq   timer ("); putn(TICK_MS); put(" ms)\n");
-            put("  2:"); pad(11 - ndig(kst.irq_con)); putn(kst.irq_con); put("  " MACHINE_NAME "-irq   console\n");
+        case K_INTR: {
+            put("    ");
+            for (int h = 0; h < ncpu; h++) { put("       CPU"); putn(h); }
+            put("\n  1:");                    /* the timer: every hart's ticks */
+            for (int h = 0; h < ncpu; h++) {
+                long t = ncpu == 1 ? kst.irq_timer : cpus[h].user + cpus[h].sys + cpus[h].idle_ticks;
+                pad(11 - ndig(t)); putn(t);
+            }
+            put("  " MACHINE_NAME "-irq   timer ("); putn(TICK_MS); put(" ms)\n");
+            put("  2:"); pad(11 - ndig(kst.irq_con)); putn(kst.irq_con);
+            for (int h = 1; h < ncpu; h++) { pad(10); put("-"); }
+            put("  " MACHINE_NAME "-irq   console input (all harts)\n");
+            /* the devices' interrupts by the hart that took them, with the
+             * hart kernel.irq.* sends each to (a board's PLIC) */
+            long irq, cnt[NCPU];
+            char *name;
+            for (int i = 0; arch_irq_row(i, &irq, &name, cnt); i++) {
+                if (!irq) continue;
+                pad(irq < 10 ? 2 : irq < 100 ? 1 : 0); putn(irq); put(":");
+                for (int h = 0; h < ncpu; h++) { pad(11 - ndig(cnt[h])); putn(cnt[h]); }
+                put("  PLIC   "); put(name); put(" (kernel.irq hart "); putn(irq_hart[i]); put(")\n");
+            }
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+            char *label, *desc;
+            for (int r = 0; rv_irq_diag(r, &label, &desc, cnt); r++) {
+                put(label); put(":");
+                for (int h = 0; h < ncpu; h++) { pad(11 - ndig(cnt[h])); putn(cnt[h]); }
+                put("  "); put(desc); put("\n");
+            }
+#endif
             put("SYS:"); pad(11 - ndig(kst.syscalls)); putn(kst.syscalls); put("  trap        system calls\n");
             put("FLT:"); pad(11 - ndig(kst.faults)); putn(kst.faults); put("  exception   page faults and traps\n");
             return 1;
+        }
         case K_MOUNTS:
             put(root_ro ? "/dev/disk / tfs ro 0 0\n" : "/dev/disk / tfs rw 0 0\n");
             put("proc /proc proc rw 0 0\n");
             return 1;
         case K_PARTS:
             put("major minor  #blocks  name\n\n");
-            put("   5        0"); pad(9 - ndig(arch_disk_blocks())); putn(arch_disk_blocks()); put(" disk\n");
+            put("   5        0 "); pad(11 - ndig(arch_disk_blocks())); putn(arch_disk_blocks()); put(" disk\n");
+            for (int i = 0; i < NBLKDEV; i++) {         /* raw disks, #blocks in KiB as Linux counts */
+                struct blkdev *b = blkdev_at(i);
+                if (!b) continue;
+                int sd = b->name[0] == 's';
+                long kib = b->sectors / 2, minor = sd ? b->name[2] - 'a' : 0;
+                put(sd ? "  12" : "  10"); pad(9 - ndig(minor)); putn(minor);
+                put(" "); pad(11 - ndig(kib)); putn(kib); put(" "); put(b->name); put("\n");
+            }
             put("(a block is "); putn(BWORDS); put(" words = "); putn(BSIZE); put(" " UNITS ")\n");
             return 1;
         case K_FSYS:
             put("nodev\tproc\n\ttfs\n");
             return 1;
         case K_DEVICES:
-            put("Character devices:\n  1 console\n  2 null\n  3 zero\n  4 random\n\nBlock devices:\n  5 disk\n");
+            put("Character devices:\n  1 console\n  2 null\n  3 zero\n  4 random\n 13 ttyv\n\nBlock devices:\n  5 disk\n 10 mmcblk\n 12 sd\n");
             return 1;
         case K_VERSION:
             put("trinix version " TRINIX_RELEASE " (trc, the trinix C compiler) " TRINIX_BUILD "\n");
             return 1;
-        case K_KMSG:
-            return 1;                  /* read straight from the ring */
+        case K_KMSG: case K_VT:
+            return 1;                  /* read straight from the ring, the screen */
         case K_BOOTINFO:
             tlen = bootinfo_text(tbuf, 6560);
+            return 1;
+        case K_BUSPCI:
+            arch_bus_pci();
+            return 1;
+        case K_BUSUSB:
+            arch_bus_usb();
             return 1;
         case K_SELF:
             putn(cur->pid);
@@ -272,7 +405,8 @@ static int generate(long ino)
     if (!p) return 0;
     if (k == K_STATUS) {
         put("Name:\t"); put(p->name); put("\n");
-        put("State:\t"); put(states[p->state]); put("\n");
+        int state = p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state;
+        put("State:\t"); put(states[state == P_DISKWAIT ? P_SLEEPING : state]); put("\n");
         kv("Pid", p->pid);
         kv("PPid", p->ppid);
         kv("PGid", p->pgid);
@@ -282,6 +416,20 @@ static int generate(long ino)
         kv("VmPages", pages);
         kv("VmTrytes", pages * PAGE);
         kv("CpuTicks", p->cputicks);
+        return 1;
+    }
+    if (k == K_PSTAT) {
+        int state = p->tg && p->tg->stopped && p->state != P_ZOMBIE ? P_STOPPED : p->state;
+        char st = state == P_RUNNABLE || state == P_RUNNING ? 'R' :
+                  state == P_SLEEPING || state == P_DISKWAIT ? 'S' :
+                  state == P_ZOMBIE ? 'Z' : 'T';
+        long tpgid = p->ctty >= 0 ? ttys[p->ctty].fg : 0;
+        char ss[2]; ss[0] = st; ss[1] = 0;
+        putn(p->pid); put(" ("); put(p->name); put(") "); put(ss); put(" ");
+        putn(p->ppid); put(" "); putn(p->pgid); put(" "); putn(p->sid); put(" ");
+        putn(p->ctty); put(" "); putn(tpgid); put(" 0 0 0 0 0 ");
+        putn(p->cputicks); put(" 0 0 0 20 0 ");
+        putn(p->tg ? p->tg->nthreads : 1); put(" 0 "); putn(p->startticks); put("\n");
         return 1;
     }
     if (k == K_CMDLINE) { put(p->cmdline); put("\n"); return 1; }
@@ -313,7 +461,7 @@ void proc_fill(struct inode *ip)
 {
     long k = v_kind(ip->inum);
     long pid = v_pid(ip->inum);
-    ip->type = k == K_PIDDIR || k == K_FDDIR || (pid == 0 && sys_dir(k)) ? T_DIR :
+    ip->type = k == K_PIDDIR || k == K_FDDIR || k == K_BUS || (pid == 0 && sys_dir(k)) ? T_DIR :
                (k == K_SELF || k == K_CWD || (k >= K_FD && pid != 0)) ? T_SYMLINK : T_FILE;
     ip->nlink = 1;
     ip->size = 0;
@@ -342,13 +490,21 @@ struct inode *proc_lookup(struct inode *dp, char *name)
     long v;
     if (!kstrcmp(name, ".")) return idup(dp);
     if (dp->inum == proc_root_ino) {
-        if (!kstrcmp(name, "..")) return iget(ROOTINO);
+        if (!kstrcmp(name, "..")) return jail_root() ? idup(jail_root()) : iget(ROOTINO);   /* a jail's /proc is in its / */
         for (int i = 0; sysfiles[i]; i++)
-            if (!kstrcmp(name, sysfiles[i])) return iget(vino(0, syskinds[i]));
-        if (name_num(name, &v) && v > 0 && pid_proc(v)) return iget(vino(v, K_PIDDIR));
+            if (!kstrcmp(name, sysfiles[i]) && !hidden(syskinds[i])) return iget(vino(0, syskinds[i]));
+        if (name_num(name, &v) && v > 0 && seen(v)) return iget(vino(v, K_PIDDIR));
         return 0;
     }
     long pid = v_pid(dp->inum), k = v_kind(dp->inum);
+    if (pid == 0 && k == K_BUS) {
+        if (jailed()) return 0;
+        if (!kstrcmp(name, "..")) return iget(proc_root_ino);
+        if (!kstrcmp(name, "pci")) return iget(vino(0, K_BUSPCI));
+        if (!kstrcmp(name, "usb")) return iget(vino(0, K_BUSUSB));
+        return 0;
+    }
+    if (pid == 0 && sys_dir(k) && jailed()) return 0;
     if (pid == 0 && sys_dir(k)) {                 /* /proc/sys and the dirs below it */
         long d = k == K_SYS ? -1 : k - K_SYSD;
         if (!kstrcmp(name, "..")) return iget(d < 0 ? proc_root_ino : sysdir_ino(sysdirs[d].parent));
@@ -358,10 +514,11 @@ struct inode *proc_lookup(struct inode *dp, char *name)
             if (sysctls[i].dir == d && !kstrcmp(name, sysctls[i].name)) return iget(vino(0, K_SCTL + i));
         return 0;
     }
-    if (!pid_proc(pid)) return 0;
+    if (!pid_proc(pid) || !seen(pid)) return 0;
     if (k == K_PIDDIR) {
         if (!kstrcmp(name, "..")) return iget(proc_root_ino);
         if (!kstrcmp(name, "status")) return iget(vino(pid, K_STATUS));
+        if (!kstrcmp(name, "stat")) return iget(vino(pid, K_PSTAT));
         if (!kstrcmp(name, "cmdline")) return iget(vino(pid, K_CMDLINE));
         if (!kstrcmp(name, "cwd")) return iget(vino(pid, K_CWD));
         if (!kstrcmp(name, "limits")) return iget(vino(pid, K_LIMITS));
@@ -396,10 +553,10 @@ static void list_dir(struct inode *dp)
     tlen = 0;
     dirent_put(".", dp->inum);
     if (dp->inum == proc_root_ino) {
-        dirent_put("..", ROOTINO);
-        for (int i = 0; sysfiles[i]; i++) dirent_put(sysfiles[i], vino(0, syskinds[i]));
+        dirent_put("..", jail_root() ? jail_root()->inum : ROOTINO);
+        for (int i = 0; sysfiles[i]; i++) if (!hidden(syskinds[i])) dirent_put(sysfiles[i], vino(0, syskinds[i]));
         for (int i = 0; i < NPROC; i++) {
-            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid) continue;   /* threads: once */
+            if (proc[i].state == P_UNUSED || proc[i].tid != proc[i].pid || !jail_sees(&proc[i])) continue;   /* threads: once */
             long t = 0, v = proc[i].pid, n = 0;
             char rev[16];
             do { rev[n++] = '0' + v % 10; v /= 10; } while (v);
@@ -411,6 +568,12 @@ static void list_dir(struct inode *dp)
     }
     long pid = v_pid(dp->inum), k = v_kind(dp->inum);
     struct proc *p = pid_proc(pid);
+    if (pid == 0 && k == K_BUS) {
+        dirent_put("..", proc_root_ino);
+        dirent_put("pci", vino(0, K_BUSPCI));
+        dirent_put("usb", vino(0, K_BUSUSB));
+        return;
+    }
     if (pid == 0 && sys_dir(k)) {
         long d = k == K_SYS ? -1 : k - K_SYSD;
         dirent_put("..", d < 0 ? proc_root_ino : sysdir_ino(sysdirs[d].parent));
@@ -423,6 +586,7 @@ static void list_dir(struct inode *dp)
     if (k == K_PIDDIR) {
         dirent_put("..", proc_root_ino);
         dirent_put("status", vino(pid, K_STATUS));
+        dirent_put("stat", vino(pid, K_PSTAT));
         dirent_put("cmdline", vino(pid, K_CMDLINE));
         dirent_put("cwd", vino(pid, K_CWD));
         dirent_put("limits", vino(pid, K_LIMITS));
@@ -441,8 +605,19 @@ static void list_dir(struct inode *dp)
     }
 }
 
+/* a jailed process reads only what its /proc shows, also through a
+ * descriptor it opened before it entered the jail */
+static int jail_may_read(struct inode *ip)
+{
+    if (!jailed() || ip->inum < PROC_INO) return 1;
+    long pid = v_pid(ip->inum), k = v_kind(ip->inum);
+    if (pid) return seen(pid);
+    return !hidden(k) && !(k >= K_SYSD) && k != K_SYS;
+}
+
 long proc_read(struct inode *ip, int user, long dst, long off, long n)
 {
+    if (!jail_may_read(ip)) return -EACCES;
     if (ip->inum >= PROC_INO && v_pid(ip->inum) == 0 && v_kind(ip->inum) == K_KMSG) {
         long len = klog_len(), k = 0;
         char tmp[243];
@@ -455,6 +630,19 @@ long proc_read(struct inode *ip, int user, long dst, long off, long n)
             else kmemcpy((char *)dst + k, tmp, c);
             k += c;
         }
+        return n;
+    }
+    if (ip->inum >= PROC_INO && v_pid(ip->inum) == 0 && v_kind(ip->inum) == K_VT) {
+        static char *text;
+        if (cur->uid != 0) return -EACCES;  /* what someone else's screen shows */                  /* made at offset 0, read in pieces after */
+        static long tlen_vt;
+        if (!text && vt_text_size()) text = frames_alloc((int)((vt_text_size() + PAGE - 1) / PAGE));
+        if (!text) return 0;
+        if (off == 0) tlen_vt = vt_text(text, vt_text_size());
+        if (off >= tlen_vt) return 0;
+        if (off + n > tlen_vt) n = tlen_vt - off;
+        if (user) { if (copyout(cur, dst, text + off, n) < 0) return -EFAULT; }
+        else kmemcpy((char *)dst, text + off, n);
         return n;
     }
     if (ip->type == T_DIR) {                    /* fixed-size entries: start at the one asked for */
@@ -477,7 +665,7 @@ long proc_write(struct inode *ip, int user, long src, long off, long n)
     long pid = v_pid(ip->inum), k = v_kind(ip->inum);
     char v[MAXPATH];
     if (pid != 0 || k < K_SCTL || k >= K_FD || !sysctls[k - K_SCTL].rw) return -EACCES;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;     /* the machine's settings: not a jail's */
     if (off != 0 || n >= MAXPATH) return -EINVAL;
     if (user) { if (copyin(cur, v, src, n) < 0) return -EFAULT; }
     else kmemcpy(v, (char *)src, n);

@@ -1,0 +1,116 @@
+# comprehensions: list, dict, set, nesting, scoping, and generator expressions
+
+grid = [[0, 1, 0, 0], [1, 0, 0, 1], [0, 0, 1, 0]]
+cells = [(r, c) for r in range(3) for c in range(4) if grid[r][c] == 0 if c != 2]
+print(cells)
+print([x * x for x in range(6) if x % 2])
+print([(r, c) for r in range(2) for c in range(3)])
+print([[0 for _ in range(2)] for _ in range(3)])
+print([[y + x for y in range(3)] for x in range(2)])
+print([[(r, c) for c in range(r + 1)] for r in range(3)])
+
+pairs = [("a", 1), ("b", 2), ("c", 3)]
+print([s * n for s, n in pairs])
+print([(s, n) for s, n in pairs if n != 2])
+d0 = {"a": 1, "b": 2, "c": 3}
+print({k: v * 2 for k, v in d0.items()})
+print({k: v for k, v in d0.items() if v > 1})
+print(sorted({k for k, v in d0.items() if v != 2}))
+print({(r, c): r * c for r in range(3) for c in range(3) if r != c})
+print(sorted({x % 3 for x in range(12) if x % 2 == 0}))
+print(sorted({len(w) for w in "a bb ccc dd".split()}))
+
+# the targets are local to the comprehension: they shadow, but never replace,
+# a name of the enclosing scope
+x = "outer"
+xs = [x for x in [1, 2]]
+print(xs, x)
+print([x for x in [len(x)]], x)
+print([y for x in [1] for y in [x]], x)
+
+
+def capture(n: int) -> list[int]:
+    mul = 3
+    return [mul * x for x in range(n)]
+
+
+def shadow() -> list[int]:
+    x = 9
+    ys = [x for x in range(2)]
+    x = 7
+    return ys + [x]
+
+
+def nested() -> list[list[int]]:
+    base = 5
+    return [[base + x + y for y in range(2)] for x in range(2)]
+
+
+def keep() -> str:
+    q = "keep"
+    out = [q for q in ["a", "b"]]
+    return q + ":" + str(len(out))
+
+
+def outerread() -> str:
+    x = "abcd"
+    ys = [x for x in [len(x)]]
+    return str(ys) + x
+
+
+print(capture(4), shadow(), nested(), keep(), outerread())
+blanks: list[list[int]] = [[] for _ in range(2)]
+dl: dict[str, list[int]] = {k: [] for k in ["a", "b"]}
+print(blanks, dl)
+
+# generator expressions in the calls that consume them
+nums = [0, 1, 2, 3]
+print(sum(x * x for x in nums))
+print(min(x + 1 for x in nums), max(x * 2 for x in nums))
+print(sorted(x * x for x in nums), list(x for x in nums if x))
+print(set(x % 2 for x in nums) == {0, 1})
+
+# the iterable is evaluated once, before the loop; a dict's key before its value
+order: list[int] = []
+
+
+def notei(x: int) -> int:
+    order.append(x)
+    return x
+
+
+def notel(xs: list[int]) -> list[int]:
+    order.append(0)
+    return xs
+
+
+print([notei(x) for x in notel([1, 2])], order)
+order = []
+print({notei(1): notei(2) for x in [0]}, order)
+print(", ".join(str(n) for n in nums))
+print(sum((x * 2 for x in nums)), list((x for x in nums)))
+
+# any and all stop at the first decisive element
+seen: list[int] = []
+
+
+def mark(x: int) -> int:
+    seen.append(x)
+    return x
+
+
+emptyints: list[int] = []
+print(any(x for x in emptyints), all(x for x in emptyints))
+print(any(x for x in ["", "a"]), all(x for x in ["a", "b"]))
+print(any(mark(x) == 2 for x in nums), seen)
+seen = []
+print(all(mark(x) < 2 for x in nums), seen)
+seen = []
+print(any(mark(x) > 9 for x in nums), all(mark(x) < 9 for x in nums), seen)
+
+# iteration itself is a side effect here: the first comprehension must run first
+with open("_comp-lines.txt", "w") as wf:
+    wf.write("one\ntwo\n")
+rf = open("_comp-lines.txt")
+print([x for x in rf], [y for y in rf])
+rf.close()

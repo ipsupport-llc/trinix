@@ -1,10 +1,13 @@
 /* trc.h - trivm C compiler: shared declarations.
  *
- * trc compiles a C subset to tas assembly. It is itself written in that
- * subset, so it can compile itself inside trinix. Subset rules for the
- * compiler's own source: no unions, no unsigned arithmetic, no floating
+ * trc compiles a C subset to tas assembly. It compiles itself inside
+ * trinix. Two schemes (owner, 2026-12-07): the shared parts and the
+ * trivm back end are written in the subset that means the same on the
+ * ternary machine: no unions, no unsigned arithmetic, no floating
  * point, no bit tricks (& | ^ ~ << >> are tritwise on trivm), no struct
- * values (pass pointers).
+ * values (pass pointers). The binary back ends (rv64/ and what follows
+ * it) are plain C and are left out of a trc built for trivm
+ * (nobin/stubs.c), which then compiles for trivm only.
  *
  * Pipeline: lex.c (tokens) + cpp.c (preprocessor) -> parse.c/decl.c/stmt.c
  * (types, symbols, expression trees, statements) -> the back end's be_*
@@ -172,6 +175,8 @@ void expect(char *s);
 char *intern(char *s);
 void define_macro_str(char *name, char *val);
 void error(char *msg, char *arg);
+void warning(char *msg, char *arg);
+void warning_at(char *file, int line, char *msg, char *arg);
 void fatal(char *msg, char *arg);
 
 /* types.c */
@@ -245,6 +250,7 @@ void regs_param(char *name);
 int regs_mark(void);
 void regs_release(int mark);
 int regs_saved(int *list);
+int regs_off(void);
 struct node *compound_literal(struct type *t);
 
 /* stmt.c */
@@ -262,6 +268,16 @@ long out_mark(void);
 int out_since(long mark);
 void out_cut(long mark);
 char *out_take(long *n);
+void named_label(char *name);
+struct out_hooks {
+    void (*label)(int l);
+    void (*jump)(int l);
+    void (*named)(char *name);
+    long (*mark)(void);
+    int (*since)(long mark);
+    void (*cut)(long mark);
+};
+extern struct out_hooks *out_hook;      /* set while a function goes to an IR */
 char *peephole(char *body, long *n);      /* peep.c */
 
 /* types.c: two-word types (trivm's long long and double) */

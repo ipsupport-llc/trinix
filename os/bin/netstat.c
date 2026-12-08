@@ -1,4 +1,5 @@
-/* netstat - the Internet sockets (SIOCGSOCKTAB on any socket) */
+/* netstat [-s] - the Internet sockets, or the IPv4 statistics
+ * (SIOCGSOCKTAB/SIOCGIPSTATS on a socket) */
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -12,18 +13,31 @@ static char *states[] = { "CLOSED", "LISTEN", "SYN_SENT", "SYN_RECV", "ESTABLISH
 static char *ep(long addr, long port, char *b)
 {
     struct in_addr a;
-    a.s_addr = addr;
+    a.s_addr = htonl((in_addr_t)addr);   /* the socket table's numbers are host order */
     if (port) sprintf(b, "%s:%ld", addr ? inet_ntoa(a) : "*", port);
     else sprintf(b, "%s:*", addr ? inet_ntoa(a) : "*");
     return b;
 }
 
-int main(void)
+static int stats(int fd)
+{
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    if (ioctl(fd, SIOCGIPSTATS, &r) < 0) { perror("netstat"); return 1; }
+    printf("ip:\n");
+    printf("        %ld packets forwarded\n", r.ifr_v[0]);
+    printf("        %ld packets dropped: no route\n", r.ifr_v[1]);
+    printf("        %ld packets dropped: TTL exceeded\n", r.ifr_v[2]);
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     struct ifreq r;
     char l[32], f[32];
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) { perror("netstat: socket (is inet4 loaded?)"); return 1; }
+    if (argc == 2 && !strcmp(argv[1], "-s")) return stats(fd);
     printf("Proto Recv-Q Send-Q Local Address          Foreign Address        State\n");
     for (long i = 0;; i++) {
         memset(&r, 0, sizeof r);

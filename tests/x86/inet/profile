@@ -1,0 +1,16 @@
+# /root/.profile for the x86inet suite: run by the autologin shell.
+# The checks are the run.sh greps on the console log; no console
+# input is involved, so a slow guest cannot lose typed bytes.
+echo INET-START
+ifconfig eth0
+ping -c 2 127.0.0.1
+ping -c 2 10.0.2.2
+seq 1 500 > /tmp/a
+nc -l 7777 < /dev/null > /tmp/got &
+while ! nc localhost 7777 < /tmp/a; do sleep 1; done
+echo nc-done
+wait
+cmp /tmp/a /tmp/got && echo same-lo
+wget -q -O - http://10.0.2.2:18081/hi.txt
+echo INET-DONE
+poweroff

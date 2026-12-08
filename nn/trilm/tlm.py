@@ -5,8 +5,10 @@ the same integers, computed with numpy instead of TDOT. Every operation
 is defined on integers only (nn/README.md lists them), so trinix
 and this file give the same logits, bit for bit.
 
-The file is a stream of 27-trit words; on the host each word is a
-little-endian u64 of BCT trits (tools/wio.h), inside trinix 3 trytes.
+The file is a stream of 27-trit words; on the host (and in trinix on
+a byte machine: its loader reads the same bytes) each word is a
+little-endian u64 of BCT trits (tools/wio.h), inside trinix on trivm
+3 trytes.
 """
 import math
 import numpy as np
@@ -435,6 +437,68 @@ class Model:
         self.logits = scale_v(acc, m, e, LU)
         out = self.logits
         return int(np.argmax(out))
+
+    # -- the CDF of the last logits, for arithmetic coding (tlz) --
+    def _freqs(self):
+        """freq[i] = 1 + exp(-(lmax - l[i])) * 3^14 // S, S the exp sum:
+        an integer softmax (the exp of sample() at temperature 1,
+        u = round((lmax - l) / 3^3) since logits are in units of 3^-9
+        and the table's argument in 3^-6), scaled so the total is
+        between vocab and vocab + 3^14; every token keeps freq >= 1"""
+        lg = self.logits
+        e = self.exp(rdiv(int(lg.max()) - lg, 27))
+        return 1 + e * 3 ** 14 // int(e.sum())
+
+    def cdf(self, tok):
+        """[cum, freq, total] of token tok under the last logits"""
+        f = self._freqs()
+        return [int(f[:tok].sum()), int(f[tok]), int(f.sum())]
+
+    def findcdf(self, cum):
+        """[tok, cum, freq, total]: the token whose interval holds cum"""
+        f = self._freqs()
+        c = np.cumsum(f)
+        tok = int(np.searchsorted(c, cum, side="right"))
+        return [tok, int(c[tok] - f[tok]), int(f[tok]), int(c[-1])]
+
+    def totalfreq(self):
+        return int(self._freqs().sum())
+
+    def modelid(self):
+        """a fingerprint of the loaded model (what load() read from the
+        file: header, tables, final norm, head scales, layer scales),
+        modulo 3^20; the same in os/lib/tlm.c"""
+        mod = 3 ** 20
+        h = 0
+
+        def mix(v):
+            nonlocal h
+            h = (h * 257 + int(v) % mod + 1) % mod
+
+        for v in (self.dim, self.nlayers, self.nheads, self.hdim, self.ffn,
+                  self.vocab, self.ctx0, self.aplanes, self.hplanes,
+                  len(self.exp.eh), self.eos, self.ntok, self.nmerge):
+            mix(v)
+        for v in self.exp.eh:
+            mix(v)
+        for v in self.exp.el:
+            mix(v)
+        mix(self.gf[0])
+        for v in self.gf[1]:
+            mix(v)
+        for v in self.htf.reshape(-1):
+            mix(v)
+        for (G1, _), (G2, _), mats in self.layers:
+            mix(G1)
+            mix(G2)
+            for a in mats:
+                mix(a.tf[0])
+                mix(a.tf[1])
+                mix(a.rows)
+                mix(a.cols)
+        mix(sum(len(t) for t in self.tok_bytes))
+        mix(len(self.added))
+        return h
 
     def sample(self, temp, rnd):
         """temp in thousandths; rnd >= 0 picks the token, 0 <= temp: argmax"""

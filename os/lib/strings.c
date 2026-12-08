@@ -7,3 +7,11 @@
 char *index(const char *s, int c) { return strchr((char *)s, c); }
 char *rindex(const char *s, int c) { return strrchr((char *)s, c); }
 int bcmp(const void *a, const void *b, size_t n) { return memcmp((void *)a, (void *)b, n) != 0; }
+
+int ffs(int x)
+{
+    int n = 1;
+    if (!x) return 0;
+    while (!(x & 1)) { x >>= 1; n++; }
+    return n;
+}

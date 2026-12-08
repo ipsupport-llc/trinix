@@ -7,6 +7,7 @@
  */
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
@@ -17,6 +18,7 @@
 #include <errno.h>
 #include <strings.h>
 #include <unistd.h>
+#include <time.h>
 
 long _socketcall(long n, long *args);
 
@@ -61,29 +63,78 @@ ssize_t recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *a, soc
 ssize_t send(int fd, const void *buf, size_t n, int flags) { return sendto(fd, buf, n, flags, 0, 0); }
 ssize_t recv(int fd, void *buf, size_t n, int flags) { return recvfrom(fd, buf, n, flags, 0, 0); }
 
+/* Socket options travel to the kernel as one long (two for a timeout,
+ * three for SO_PEERCRED's struct ucred), whatever the caller's type:
+ * an int (most options), a long, a struct timeval (SO_RCVTIMEO,
+ * SO_SNDTIMEO: milliseconds for the kernel) or a struct linger (its
+ * l_linger, or -1 when it is off). What comes back is given in the
+ * caller's type the same way. An option the socket does not have is
+ * ENOPROTOOPT, from the kernel. */
+static int timeout_opt(int level, int name)
+{
+    return level == SOL_SOCKET && (name == SO_RCVTIMEO || name == SO_SNDTIMEO);
+}
+
 int setsockopt(int fd, int level, int name, const void *val, socklen_t len)
 {
-    if (level != SOL_SOCKET || (name != SO_RCVTIMEO && name != SO_SNDTIMEO)) return 0;
-    long ms = 0;
-    if (val && len >= (socklen_t)(2 * sizeof(long))) {     /* struct timeval */
-        long *tv = (long *)val;
-        ms = tv[0] * 1000 + tv[1] / 1000;
-    }
-    return (int)sc(14, fd, level, name, (long)&ms, sizeof ms, 0);
+    long v;
+    if (!val) { errno = EFAULT; return -1; }
+    if (timeout_opt(level, name)) {
+        if (len < (socklen_t)sizeof(struct timeval)) { errno = EINVAL; return -1; }
+        const struct timeval *tv = val;
+        if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000) { errno = EDOM; return -1; }
+        v = tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000;
+    } else if (level == SOL_SOCKET && name == SO_LINGER) {
+        if (len < (socklen_t)sizeof(struct linger)) { errno = EINVAL; return -1; }
+        const struct linger *l = val;
+        v = l->l_onoff ? (l->l_linger < 0 ? 0 : l->l_linger) : -1;
+    } else if (len == (socklen_t)sizeof(long)) v = *(const long *)val;
+    else if (len == (socklen_t)sizeof(int)) v = *(const int *)val;
+    else if (len == 1) v = *(const unsigned char *)val;
+    else { errno = EINVAL; return -1; }
+    return (int)sc(14, fd, level, name, (long)&v, sizeof v, 0);
 }
 
 int getsockopt(int fd, int level, int name, void *val, socklen_t *len)
 {
-    if (level == SOL_SOCKET && name == SO_PEERCRED)        /* the kernel's: AF_UNIX */
-        return (int)sc(15, fd, level, name, (long)val, (long)len, 0);
-    if (val && len && *len >= (socklen_t)sizeof(int)) {
-        *(int *)val = 0;                       /* SO_ERROR: connect reports its own */
-        *len = sizeof(int);
+    long v[4];
+    long room = sizeof v;
+    if (!val || !len) { errno = EFAULT; return -1; }
+    if (level == SOL_SOCKET && name == SO_PEERCRED) {   /* AF_UNIX: struct ucred as it is */
+        long r = sizeof(struct ucred);
+        if (*len < (socklen_t)r) { errno = EINVAL; return -1; }
+        int e = (int)sc(15, fd, level, name, (long)val, (long)&r, 0);
+        if (!e) *len = (socklen_t)r;
+        return e;
     }
+    int e = (int)sc(15, fd, level, name, (long)v, (long)&room, 0);
+    if (e < 0) return e;
+    if (timeout_opt(level, name)) {
+        if (*len < (socklen_t)sizeof(struct timeval)) { errno = EINVAL; return -1; }
+        struct timeval *tv = val;
+        tv->tv_sec = v[0] / 1000;
+        tv->tv_usec = v[0] % 1000 * 1000;
+        *len = sizeof(struct timeval);
+    } else if (level == SOL_SOCKET && name == SO_LINGER) {
+        if (*len < (socklen_t)sizeof(struct linger)) { errno = EINVAL; return -1; }
+        struct linger *l = val;
+        l->l_onoff = v[0] >= 0;
+        l->l_linger = v[0] >= 0 ? (int)v[0] : 0;
+        *len = sizeof(struct linger);
+    } else if (*len >= (socklen_t)sizeof(int) && *len < (socklen_t)sizeof(long)) {
+        *(int *)val = (int)v[0];
+        *len = sizeof(int);
+    } else if (*len >= (socklen_t)sizeof(long)) {
+        *(long *)val = v[0];
+        *len = sizeof(long);
+    } else { errno = EINVAL; return -1; }
     return 0;
 }
 
 /* ---- addresses ---- */
+
+const struct in6_addr in6addr_any = IN6ADDR_ANY_INIT;
+const struct in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
 
 /* a.b.c.d, and the old short forms: a.b.c (c is 16 bits), a.b (b is
  * 24 bits), a (32 bits); so 127.1 is 127.0.0.1 */
@@ -111,7 +162,7 @@ int inet_aton(const char *s, struct in_addr *a)
         for (int k = i; k < 3; k++) w *= 256;
         v += part[i] * w;
     }
-    if (a) a->s_addr = v;
+    if (a) a->s_addr = htonl((in_addr_t)v);    /* network order */
     return 1;
 }
 
@@ -124,7 +175,7 @@ in_addr_t inet_addr(const char *s)
 const char *inet_ntop(int family, const void *a, char *dst, socklen_t n)
 {
     if (family != AF_INET) { errno = EAFNOSUPPORT; return 0; }
-    long v = ((const struct in_addr *)a)->s_addr;
+    long v = (long)ntohl(((const struct in_addr *)a)->s_addr);
     char b[INET_ADDRSTRLEN];
     snprintf(b, sizeof b, "%ld.%ld.%ld.%ld", v / 16777216 % 256, v / 65536 % 256, v / 256 % 256, v % 256);
     if ((socklen_t)strlen(b) >= n) { errno = ENOSPC; return 0; }
@@ -168,7 +219,7 @@ static int hosts_lookup(const char *name, long *addr)
             while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
             if (*p) *p++ = 0;
             struct in_addr a;
-            if (!strcasecmp(w, name) && inet_aton(ip, &a)) { *addr = a.s_addr; fclose(f); return 1; }
+            if (!strcasecmp(w, name) && inet_aton(ip, &a)) { *addr = (long)ntohl(a.s_addr); fclose(f); return 1; }
         }
     }
     fclose(f);
@@ -188,7 +239,7 @@ static int nameservers(long *ns, int max)
             while (*e && *e != '\n' && *e != ' ') e++;
             *e = 0;
             struct in_addr a;
-            if (inet_aton(p, &a)) ns[n++] = a.s_addr;
+            if (inet_aton(p, &a)) ns[n++] = (long)ntohl(a.s_addr);
         }
         fclose(f);
     }
@@ -219,20 +270,21 @@ static int dns_query(long ns, const char *name, long *addr)
     q[n++] = 0;
     q[n++] = 0; q[n++] = 1;                    /* type A */
     q[n++] = 0; q[n++] = 1;                    /* class IN */
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = 53;
-    sa.sin_addr.s_addr = ns;
+    sa.sin_port = htons(53);
+    sa.sin_addr.s_addr = htonl((in_addr_t)ns);
     int result = -1;
     for (int tries = 0; tries < 3 && result < 0; tries++) {
         if (sendto(fd, q, n, 0, (struct sockaddr *)&sa, sizeof sa) < 0) break;
         struct pollfd pf;
         pf.fd = fd;
         pf.events = POLLIN;
-        while (poll(&pf, 1, 1000) > 0) {
+        long started = uptime(), left;
+        while ((left = 1000 - (uptime() - started)) > 0 && poll(&pf, 1, (int)left) > 0) {
             long m = recv(fd, r, sizeof r, 0);
             if (m < 12 || (r[0] & 255) * 256 + (r[1] & 255) != id) continue;
             int rcode = r[3] % 16, qd = r[4] * 256 + r[5], an = r[6] * 256 + r[7];
@@ -270,7 +322,7 @@ static int resolve(const char *name, long *addr)
 {
     struct in_addr a;
     long ns[3];
-    if (inet_aton(name, &a)) { *addr = a.s_addr; return 0; }
+    if (inet_aton(name, &a)) { *addr = (long)ntohl(a.s_addr); return 0; }
     if (!strcmp(name, "localhost")) { *addr = INADDR_LOOPBACK; return 0; }
     if (hosts_lookup(name, addr)) return 0;
     int n = nameservers(ns, 3), again = 0;
@@ -282,22 +334,31 @@ static int resolve(const char *name, long *addr)
     return again ? EAI_AGAIN : EAI_NONAME;
 }
 
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int family)
+{
+    (void)addr; (void)len; (void)family;
+    h_errno = HOST_NOT_FOUND;
+    return 0;
+}
+
 struct hostent *gethostbyname(const char *name)
 {
     static struct hostent h;
     static char hname[256];
     static long addr;
+    static struct in_addr in;               /* h_addr_list holds network-order in_addrs */
     static char *list[2], *aliases[1];
     int r = resolve(name, &addr);
     if (r) { h_errno = r == EAI_AGAIN ? TRY_AGAIN : HOST_NOT_FOUND; return 0; }
     snprintf(hname, sizeof hname, "%s", name);
-    list[0] = (char *)&addr;
+    in.s_addr = htonl((in_addr_t)addr);
+    list[0] = (char *)&in;
     list[1] = 0;
     aliases[0] = 0;
     h.h_name = hname;
     h.h_aliases = aliases;
     h.h_addrtype = AF_INET;
-    h.h_length = sizeof(long);
+    h.h_length = sizeof(struct in_addr);
     h.h_addr_list = list;
     return &h;
 }
@@ -322,7 +383,7 @@ int getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints
         if (flags & AI_NUMERICHOST) {
             struct in_addr a;
             if (!inet_aton(host, &a)) return EAI_NONAME;
-            addr = a.s_addr;
+            addr = (long)ntohl(a.s_addr);
         } else {
             int r = resolve(host, &addr);
             if (r) return r;
@@ -332,8 +393,8 @@ int getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints
     if (!ai) return EAI_MEMORY;
     struct sockaddr_in *sa = (struct sockaddr_in *)(ai + 1);
     sa->sin_family = AF_INET;
-    sa->sin_port = (int)port;
-    sa->sin_addr.s_addr = addr;
+    sa->sin_port = htons((in_port_t)port);
+    sa->sin_addr.s_addr = htonl((in_addr_t)addr);
     ai->ai_family = AF_INET;
     ai->ai_socktype = type ? type : SOCK_STREAM;
     ai->ai_protocol = hints ? hints->ai_protocol : 0;
@@ -367,6 +428,6 @@ int getnameinfo(const struct sockaddr *sa, socklen_t salen, char *host, socklen_
     const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
     if (sa->sa_family != AF_INET) return EAI_FAMILY;
     if (host && hlen && !inet_ntop(AF_INET, &in->sin_addr, host, hlen)) return EAI_SYSTEM;
-    if (serv && slen) snprintf(serv, slen, "%d", in->sin_port);
+    if (serv && slen) snprintf(serv, slen, "%d", (int)ntohs(in->sin_port));
     return 0;
 }

@@ -51,26 +51,36 @@ static long move_blocks(long lo, long hi, long *nbm, long n)
     return moved;
 }
 
-/* grow the image to n blocks. The bitmap (a unit per block) may need
- * more blocks: they come right after it, where the first data blocks
- * are, so those move to the new space and every pointer to them (an
- * inode's direct and indirect slots, the indirect blocks' entries) is
- * rewritten. */
-static void cmd_grow(long n)
+/* grow the disk to n blocks and, with ninodes above what it has, its
+ * inode table: the table grows in place, the bitmap and the start of
+ * the data move up, and the used blocks in the way move to free ones
+ * further on (move_blocks), every pointer to them changed */
+static void cmd_grow(long n, long ninodes)
 {
-    long oldn = sb[1], oldmap = sb[6], newmap = (n + BT - 1) / BT;
-    if (n <= oldn) { fprintf(stderr, "tfs: the disk has %ld blocks already\n", oldn); return; }
+    long oldn = sb[1], oldmap = sb[6], oldib = sb[4], olddata = sb[7], oldino = sb[2];
+    if (n < oldn) n = oldn;
+    long newib = ninodes > oldino ? (ninodes + IPB - 1) / IPB : oldib;
+    if (n == oldn && newib == oldib) {
+        fprintf(stderr, "tfs: the disk has %ld blocks and %ld inodes already\n", oldn, oldino);
+        return;
+    }
+    long newmap = (n + BT - 1) / BT;
     bmap_load();
     long z[BW], w[BW];
     memset(z, 0, sizeof z);
     for (long b = oldn; b < n; b++) bwrite(b, z);
-    long newdata = sb[5] + newmap;
+    long newbmap = sb[3] + newib, newdata = newbmap + newmap;
+    if (newdata >= n) die("too many inodes for the disk", 0);
     long *nbm = calloc(newmap * BT, sizeof(long));
     if (!nbm) die("out of memory", 0);
     for (long b = 0; b < oldn; b++) nbm[b] = bm[b];
     for (long b = 0; b < newdata; b++) nbm[b] = 1;
-    long moved = move_blocks(sb[7], newdata, nbm, n);
+    long moved = move_blocks(olddata, newdata, nbm, n);
+    for (long b = sb[3] + oldib; b < newbmap; b++) bwrite(b, z);   /* the new inodes: free (after the move) */
     sb[1] = n;
+    sb[2] = newib * IPB;
+    sb[4] = newib;
+    sb[5] = newbmap;
     sb[6] = newmap;
     sb[7] = newdata;
     bread(sbno, w);
@@ -80,8 +90,9 @@ static void cmd_grow(long n)
     free(bm);                                    /* the old bitmap is gone: nothing to flush */
     free(bm_dirty);
     bm = 0;
-    printf("tfs: %ld -> %ld blocks (%ld more bitmap blocks, %ld data blocks moved)\n",
-           oldn, n, newmap - oldmap, moved);
+    printf("tfs: %ld -> %ld blocks (%ld more bitmap blocks, %ld data blocks moved)", oldn, n, newmap - oldmap, moved);
+    if (sb[2] != oldino) printf(", %ld -> %ld inodes", oldino, sb[2]);
+    printf("\n");
     free(nbm);
 }
 

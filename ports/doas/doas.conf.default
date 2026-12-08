@@ -1,0 +1,5 @@
+# doas's default policy (doas.conf(5)), from the doas package. It is
+# used while /etc/doas.conf does not exist: copy it there to change it.
+# Members of the wheel group may run any command as root after their own
+# password, which they are not asked again for five minutes.
+permit persist :wheel

@@ -1,0 +1,107 @@
+# tasks.ty - a to-do list kept in SQLite: sqlite3, os and sys from
+# Tryton (docs/TRYTON-LIB.md). Run: ty tasks.ty help
+import os
+import sqlite3
+import sys
+
+
+def usage() -> None:
+    print("usage: ty tasks.ty [COMMAND [ARGS]]")
+    print("")
+    print("  list            Show open tasks (default)")
+    print("  all             Show open and completed tasks")
+    print("  add TEXT        Add a task, for example: ty tasks.ty add 'test the board'")
+    print("  done ID         Mark a task as completed")
+    print("  reopen ID       Mark a completed task as open again")
+    print("  find TEXT       Search all tasks (case-sensitive)")
+    print("  help, -h, --help  Show this help")
+    print("")
+    print("Use the number after # in the list as ID (for example: ty tasks.ty done 1).")
+    print("Database: ~/.tasks/tasks.sqlite (override with TASKS_DB).")
+
+
+def error(message: str) -> int:
+    sys.stderr.write("tasks: " + message + "\n")
+    return 2
+
+
+def main() -> int:
+    action = "list"
+    if len(sys.argv) > 1:
+        action = sys.argv[1]
+    args = sys.argv[2:]
+    text = ""
+    task_id = ""
+    if action == "help" or action == "--help" or action == "-h":
+        usage()
+        return 0
+    if action == "add" or action == "find":
+        text = " ".join(args).strip()
+        if not text:
+            return error(action + " needs some text")
+    elif action == "done" or action == "reopen":
+        if len(args) != 1:
+            return error(action + " needs one task ID")
+        task_id = args[0]
+        if not task_id or task_id[0] == "0":
+            return error("expected a positive task ID")
+        for digit in task_id:
+            if digit not in "0123456789":
+                return error("expected a positive task ID")
+    elif action == "list" or action == "all":
+        if args:
+            return error(action + " does not take arguments")
+    else:
+        return error("unknown command: " + action + " (see help)")
+
+    path = os.getenv("TASKS_DB", "")
+    if not path:
+        home = os.getenv("HOME", "")
+        if not home:
+            return error("HOME is not set")
+        directory = os.path.join(home, ".tasks")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        path = os.path.join(directory, "tasks.sqlite")
+    con = sqlite3.connect(path)
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)))")
+        if action == "add":
+            cur = con.execute("INSERT INTO tasks (title) VALUES (?)", (text,))
+            con.commit()
+            print(f"Added #{cur.lastrowid}: {text}")
+        elif action == "done" or action == "reopen":
+            state = 0
+            if action == "done":
+                state = 1
+            cur = con.execute("UPDATE tasks SET done = ? WHERE id = ?", (state, task_id))
+            con.commit()
+            if cur.rowcount == 0:
+                sys.stderr.write(f"tasks: no task #{task_id}\n")
+                return 1
+            if state == 1:
+                print(f"Completed #{task_id}")
+            else:
+                print(f"Reopened #{task_id}")
+        else:
+            rows: list[tuple[int, str, int]] = []
+            if action == "find":
+                rows = con.execute("SELECT id, title, done FROM tasks WHERE instr(title, ?) > 0 ORDER BY done, id", (text,)).fetchall()
+            else:
+                rows = con.execute("SELECT id, title, done FROM tasks WHERE done = 0 OR ? = 'all' ORDER BY done, id", (action,)).fetchall()
+            if not rows:
+                print("No matching tasks.")
+            for ident, title, done in rows:
+                mark = " "
+                if done:
+                    mark = "x"
+                print(f"[{mark}] #{ident} {title}")
+    finally:
+        con.close()
+    return 0
+
+
+try:
+    sys.exit(main())
+except (OSError, sqlite3.Error) as exc:
+    sys.stderr.write(f"tasks: {exc}\n")
+    sys.exit(1)

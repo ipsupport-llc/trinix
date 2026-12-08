@@ -1,0 +1,18 @@
+# /root/.profile for the x86disk suite: run by the autologin shell
+# on both boots. The first boot (slot A) installs the running
+# kernel with kinstall, which writes slot B as a trial and makes
+# it active; the second boot must run from slot B, and the trial
+# must be confirmed good by then (init's kernel.bootok).
+echo DISK-START bootslot=$(sysctl -n kernel.bootslot)
+if [ -f /root/installed ]; then
+    echo BOOT2
+    kinstall -l
+    echo DISK-DONE
+else
+    echo BOOT1
+    kinstall /boot/kernel.elf /boot/kernel.map && echo KINSTALL-OK
+    kinstall -l
+    touch /root/installed
+    echo DISK-REBOOT
+fi
+poweroff

@@ -5,7 +5,7 @@
  *   service NAME enable|disable    set NAME_enable in /etc/rc.conf (sysrc)
  *   service -l                     the services
  *   service -e                     the enabled ones
- *   service -A start|stop          syslogd first, then the other enabled services
+ *   service -A start|stop          syslogd first, ntpdate next, then the other enabled services
  *                                  (stop: the running ones, in reverse);
  *                                  init runs these at boot and shutdown
  */
@@ -103,16 +103,23 @@ int main(int argc, char **argv)
         int start = !strcmp(argv[2], "start");
         if (!start && strcmp(argv[2], "stop")) usage();
         list(1);
-        /* Start the log socket before its clients. Stop it last. */
-        int log = 0;
+        /* First the log socket, then the clock (ntpdate: leases, logs and
+         * certificates after it see the real time), then the rest by
+         * name; stop in the reverse order. */
+        static const char *early[] = { "syslogd", "ntpdate" };
+        int ne = (int)(sizeof early / sizeof early[0]), have[2] = { 0, 0 };
         for (int k = 0; k < nnames; k++)
-            if (!strcmp(names[k], "syslogd")) log = 1;
-        if (start && log) run("syslogd", "start", 0);
+            for (int e = 0; e < ne; e++) if (!strcmp(names[k], early[e])) have[e] = 1;
+        if (start)
+            for (int e = 0; e < ne; e++) if (have[e]) run((char *)early[e], "start", 0);
         for (int k = 0; k < nnames; k++) {
             char *n = names[start ? k : nnames - 1 - k];
-            if (strcmp(n, "syslogd")) run(n, start ? "start" : "faststop", 0);
+            int is_early = 0;
+            for (int e = 0; e < ne; e++) if (!strcmp(n, early[e])) is_early = 1;
+            if (!is_early) run(n, start ? "start" : "faststop", 0);
         }
-        if (!start && log) run("syslogd", "faststop", 0);
+        if (!start)
+            for (int e = ne - 1; e >= 0; e--) if (have[e]) run((char *)early[e], "faststop", 0);
         return 0;
     }
     if (argc != 3 || argv[1][0] == '-') usage();
