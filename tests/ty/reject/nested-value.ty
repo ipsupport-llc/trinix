@@ -1,0 +1,7 @@
+# error: Tryton v1 has no function values
+def outer() -> int:
+    def inner() -> int:
+        return 1
+    return inner
+
+print(outer())

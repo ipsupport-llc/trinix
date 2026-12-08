@@ -19,8 +19,17 @@ struct cpu cpus[NCPU];
 static void load(long h);
 static void save(void);
 int this_cpu, ncpu = 1;
-static long bkl;                       /* 0 free, 1 taken: only CAS touches it */
+/* A ticket lock: a hart takes the next ticket and waits for its turn,
+ * so the lock goes round in the order it was asked for. A plain
+ * test-and-set lock let a hart that unlocked and locked again at once
+ * (the idle loop, woken at once) win every time on a host whose harts
+ * run truly in parallel (KVM, multi-threaded TCG): the others spun in
+ * bkl_lock forever and the machine stopped at its first login. Only
+ * CAS touches the two counters; both only grow. */
+static long bkl_next, bkl_turn;
 long bkl_owner;                        /* hart + 1 while one holds it (BKL_HELD checks) */
+long bkl_since;                        /* when the holder took it (the board's stall check) */
+int bkl_pid;                           /* the holder's process then */
 static struct proc idle_procs[NCPU];   /* curtf target while a hart idles */
 
 /* TLB shootdown requests, one word per hart: 1 = flush asked */
@@ -33,14 +42,24 @@ void bkl_lock(void)
 {
     if (ncpu < 2) return;
     long h = arch_hartid();
-    while (arch_cas(&bkl, 0, 1) != 0) {
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+    if (rv_board) rv_park_check(h);    /* before a ticket: a parked hart must hold none */
+#endif
+    long my;
+    for (;;) {
+        my = arch_cas(&bkl_next, 0, 0);
+        if (arch_cas(&bkl_next, my, my + 1) == my) break;
+    }
+    while (arch_cas(&bkl_turn, 0, 0) != my) {
         if (tlb_req[h]) {
             arch_tlb_flush();  /* writing PTBR flushes the TLB */
             arch_cas(&tlb_req[h], 1, 0);
         }
-        for (int i = 0; i < 30; i++) ;     /* back off before trying again */
+        for (int i = 0; i < 30; i++) ;     /* back off before looking again */
     }
     bkl_owner = h + 1;
+    bkl_since = arch_clock_ms();
+    bkl_pid = cur ? cur->pid : -1;
     arch_icache_check(h);              /* code another hart wrote (a module) */
 }
 
@@ -54,6 +73,12 @@ void tlb_shootdown(struct tgroup *g)
 {
     int asked[NCPU];
     arch_pt_load(g->pt);
+#ifdef arch_tlb_remote
+    long mask = 0;
+    for (int h = 0; h < ncpu; h++)
+        if (h != this_cpu && cpus[h].online && cpus[h].cur->tg == g) mask |= 1L << h;
+    if (arch_tlb_remote(mask)) return;
+#endif
     for (int h = 0; h < ncpu; h++) {
         asked[h] = h != this_cpu && cpus[h].online && cpus[h].cur->tg == g;
         if (!asked[h]) continue;
@@ -74,8 +99,13 @@ void ipi_thread(struct proc *p)
 void bkl_unlock(void)
 {
     if (ncpu < 2) return;
+    /* only the holder moves the turn on: an unlock of a lock this hart
+     * does not hold (the old lock took it as a no-op) must not hand a
+     * waiter's turn away */
+    if (bkl_owner != arch_hartid() + 1) return;
     bkl_owner = 0;
-    arch_cas(&bkl, 1, 0);
+    long t = arch_cas(&bkl_turn, 0, 0);
+    arch_cas(&bkl_turn, t, t + 1);         /* the next ticket's turn */
 }
 
 void bkl_not_held(char *where)
@@ -167,10 +197,21 @@ static void kick_idle(void)
     if (!idle) return;
     int runnable = 0;
     for (int i = 0; i < NPROC; i++)
-        if (proc[i].state == P_RUNNABLE) { runnable = 1; break; }
+        if (proc[i].state == P_RUNNABLE && !proc_parked(&proc[i])) { runnable = 1; break; }
     if (!runnable) return;
     for (int h = 0; h < ncpu; h++)
         if (h != this_cpu && cpus[h].online && cpus[h].idle) arch_ipi(h);
+}
+
+/* wakeup() made a thread runnable: an idle hart is told at once (one
+ * is enough: it takes the thread, or another runnable one), else the
+ * thread waited for some hart's next tick or return to user mode,
+ * half a tick on average (iperf3 on the VisionFive 2: thousands of
+ * 5-9 ms waits in /proc/stat's wakelat) */
+void smp_wake_idle(void)
+{
+    for (int h = 0; h < ncpu; h++)
+        if (h != this_cpu && cpus[h].online && cpus[h].idle) { arch_ipi(h); return; }
 }
 
 /* leaving the kernel: returns the trap frame to restore */
@@ -194,9 +235,12 @@ void smp_idle(void)
     arch_pt_idle();                    /* not the last process's table: another hart may free it */
     save();
     bkl_unlock();
+    long before = arch_clock_ms();
     arch_wfi();
+    long slept = arch_clock_ms() - before;
     bkl_lock();
     load(h);
+    cpus[h].idle_ms += slept;
     cpus[h].idle = 0;
 }
 
@@ -235,7 +279,8 @@ void ap_main(void)
     bkl_lock();
     load(h);
     cpus[h].online = 1;
+    arch_irq_spread();                 /* its share of the device interrupts (kernel.irq.*) */
     for (char *s = "smp: hart online\n"; *s; s++) klog_putc(*s);
     arch_timer_start(TICK_MS);
-    schedule();
+    scheduler();
 }

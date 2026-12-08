@@ -25,6 +25,24 @@
  * kernel.bootok = 1. A kernel installed by kinstall is on trial until
  * then; the BIOS falls back to the previous one after a few boots that
  * never got this far (docs/OS.md "Boot").
+ *
+ * Terminals: in level 3 init starts a login on each terminal that
+ * /etc/ttys names "on" (/etc/defaults/ttys when there is no /etc/ttys;
+ * the console alone when neither is there), and starts it again when it
+ * ends. A line is "name command type status": /dev/name, what runs
+ * there (quoted when it has spaces), TERM, on or off. A terminal other
+ * than the console gets its own session (setsid, then the open makes it
+ * the controlling terminal); one that cannot be opened because the
+ * machine has no such device (a screen terminal without a screen) is
+ * left alone. Level 1 is a shell on the console only.
+ *
+ * Device nodes: at boot init makes the nodes of /dev that a system
+ * installed by an older release lacks (an update brings no new nodes).
+ *
+ * Login records (<utmpx.h>, docs/OS.md "Login records"): at boot init
+ * empties /var/run/utmpx, leaving one BOOT_TIME record; login writes
+ * each terminal's USER_PROCESS record, and when that session ends init
+ * marks it DEAD_PROCESS.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,9 +53,23 @@
 #include <sys/wait.h>
 #include <syslog.h>
 #include <sys/mount.h>
+#include <sys/time.h>
+#include <utmpx.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 
-static volatile int want;               /* the runlevel asked for */
-static int level, rc_done, session, booted;
+static volatile int want = -1;         /* a request can arrive during boot */
+static int level = -1, rc_done, booted;
+
+#define NLINES 16
+static struct line {
+    char name[32], cmd[128], type[32];
+    int pid;                           /* its session, 0 when none runs */
+    int gone;                          /* no such device here: not started again */
+    long started, retry;               /* uptime of the last start; not before retry */
+} lines[NLINES];
+static int nlines, lines_level = -1;     /* the level the lines are for */
 
 static void say(char *msg)
 {
@@ -89,13 +121,16 @@ static void on_signal(int sig)
     int n = sig == SIGTERM ? 1 : sig == SIGHUP ? 3 : sig == SIGUSR1 ? 0 : 6;
     if (n == level) return;
     want = n;
-    if (session > 0) kill(session, SIGKILL);  /* end the current session */
+    for (int i = 0; i < nlines; i++)          /* end the sessions */
+        if (lines[i].pid > 0) kill(lines[i].pid, SIGKILL);
 }
 
-/* SIGTERM to everyone, a grace period, then SIGKILL */
+/* SIGTERM to everyone (SIGCONT: a stopped process takes it too), a
+ * grace period, then SIGKILL */
 static void kill_all(void)
 {
     kill(-1, SIGTERM);
+    kill(-1, SIGCONT);
     for (int i = 0; i < 30 && kill(-1, 0) == 0; i++) {
         int st;
         while (waitpid(-1, &st, WNOHANG) > 0) ;
@@ -125,6 +160,102 @@ static void shutdown_now(int lvl)
     for (;;) pause();
 }
 
+/* login records: a new file at boot, a session's record dead after it */
+static void utx_boot(void)
+{
+    struct utmpx u;
+    unlink(_PATH_UTMPX);
+    memset(&u, 0, sizeof u);
+    u.ut_type = BOOT_TIME;
+    gettimeofday(&u.ut_tv, 0);
+    pututxline(&u);
+    endutxent();
+}
+
+static void utx_dead(int pid)
+{
+    struct utmpx *r, u;
+    setutxent();
+    while ((r = getutxent()))
+        if (r->ut_type == USER_PROCESS && r->ut_pid == pid) {
+            u = *r;
+            u.ut_type = DEAD_PROCESS;
+            gettimeofday(&u.ut_tv, 0);
+            pututxline(&u);
+            break;
+        }
+    endutxent();
+}
+
+/* the nodes an older release's install did not make */
+static void make_devices(void)
+{
+    static const struct { const char *path; int major, minor; } dev[] = {
+        { "/dev/console", 1, 0 }, { "/dev/null", 2, 0 }, { "/dev/zero", 3, 0 },
+        { "/dev/random", 4, 0 }, { "/dev/urandom", 4, 0 }, { "/dev/disk", 5, 0 },
+        { "/dev/tty", 8, 0 }, { "/dev/bpf", 9, 0 }, { "/dev/mmcblk1p1", 10, 0 },
+        { "/dev/sda", 12, 0 }, { "/dev/sdb", 12, 1 }, { "/dev/sdc", 12, 2 }, { "/dev/sdd", 12, 3 },
+        { "/dev/sde", 12, 4 }, { "/dev/sdf", 12, 5 }, { "/dev/sdg", 12, 6 }, { "/dev/sdh", 12, 7 },
+        { "/dev/ttyv0", 13, 0 }, { "/dev/ttyv1", 13, 1 }, { "/dev/ttyv2", 13, 2 }, { "/dev/ttyv3", 13, 3 },
+    };
+    struct stat st;
+    char path[32];
+    for (unsigned i = 0; i < sizeof dev / sizeof dev[0]; i++)
+        if (stat(dev[i].path, &st) < 0) mknod((char *)dev[i].path, S_IFCHR | 0600, makedev(dev[i].major, dev[i].minor));
+    for (int i = 0; i < 8; i++) {             /* pseudo-terminals */
+        snprintf(path, sizeof path, "/dev/pty%d", i);
+        if (stat(path, &st) < 0) mknod(path, S_IFCHR | 0666, makedev(6, i));
+        snprintf(path, sizeof path, "/dev/pts/%d", i);
+        if (stat(path, &st) < 0) mknod(path, S_IFCHR | 0666, makedev(7, i));
+    }
+    chmod("/dev/null", 0666);
+}
+
+/* one word of a ttys line: quoted (with spaces) or not; 0 at its end */
+static char *word(char **p, char *out, long n)
+{
+    char *s = *p;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s || *s == '#' || *s == '\n') return 0;
+    long k = 0;
+    if (*s == '"') {
+        for (s++; *s && *s != '"' && *s != '\n'; s++) if (k < n - 1) out[k++] = *s;
+        if (*s == '"') s++;
+    } else
+        for (; *s && *s != ' ' && *s != '\t' && *s != '\n'; s++) if (k < n - 1) out[k++] = *s;
+    out[k] = 0;
+    *p = s;
+    return out;
+}
+
+/* the terminals: /etc/ttys, /etc/defaults/ttys, else the console */
+static void read_ttys(void)
+{
+    FILE *f = fopen("/etc/ttys", "r");
+    if (!f) f = fopen("/etc/defaults/ttys", "r");
+    nlines = 0;
+    if (f) {
+        char buf[256], status[16];
+        while (fgets(buf, sizeof buf, f) && nlines < NLINES) {
+            struct line *l = &lines[nlines];
+            char *p = buf;
+            memset(l, 0, sizeof *l);
+            if (!word(&p, l->name, sizeof l->name) || !word(&p, l->cmd, sizeof l->cmd) ||
+                !word(&p, l->type, sizeof l->type) || !word(&p, status, sizeof status)) continue;
+            if (strcmp(status, "on") || strchr(l->name, '/')) continue;
+            nlines++;
+        }
+        fclose(f);
+    }
+    if (nlines == 0) {
+        memset(&lines[0], 0, sizeof lines[0]);
+        strcpy(lines[0].name, "console");
+        strcpy(lines[0].cmd, "/sbin/login");
+        strcpy(lines[0].type, "xterm");
+        nlines = 1;
+    }
+}
+
 static void boot(void)
 {
     char v[16], args[128];
@@ -147,6 +278,70 @@ static void boot(void)
         }
     }
     if (remount("/", 0) < 0) say("init: cannot remount / read-write\n");
+    else make_devices();
+    utx_boot();
+}
+
+/* a terminal's session: its own (but the console's), TERM, the command */
+static void session_child(struct line *l)
+{
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+    if (strcmp(l->name, "console")) {
+        char path[48];
+        snprintf(path, sizeof path, "/dev/%s", l->name);
+        setsid();
+        int fd = open(path, O_RDWR);          /* the session's controlling terminal */
+        if (fd < 0) _exit(errno == ENXIO || errno == ENOENT ? 126 : 1);
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) close(fd);
+    }
+    setenv("TERM", l->type[0] ? l->type : "xterm", 1);
+    if (!strcmp(l->cmd, "-sh")) {                 /* single-user, or no login */
+        char *av[] = { "-sh", 0 };
+        chdir("/root");
+        execv("/bin/sh", av);
+    } else {
+        char *av[16], buf[128];
+        int n = 0;
+        strncpy(buf, l->cmd, sizeof buf - 1);
+        buf[sizeof buf - 1] = 0;
+        for (char *t = strtok(buf, " \t"); t && n < 15; t = strtok(0, " \t")) av[n++] = t;
+        av[n] = 0;
+        if (n) {
+            char *slash = strrchr(av[0], '/');
+            char *path = av[0];
+            av[0] = slash ? slash + 1 : av[0];
+            execv(path, av);
+        }
+    }
+    fprintf(stderr, "init: %s: cannot run %s\n", l->name, l->cmd);
+    _exit(127);
+}
+
+static void start_sessions(void)
+{
+    for (int i = 0; i < nlines; i++) {
+        struct line *l = &lines[i];
+        if (l->pid || l->gone || (want >= 0 && want != level) || uptime() < l->retry) continue;
+        int pid = fork();
+        if (pid < 0) { msleep(1000); return; }
+        if (pid == 0) session_child(l);
+        l->pid = pid;
+        l->started = uptime();
+    }
+}
+
+/* a terminal waits for its retry time: wait() must not block on it */
+static int throttled(void)
+{
+    for (int i = 0; i < nlines; i++)
+        if (!lines[i].pid && !lines[i].gone && lines[i].retry > uptime()) return 1;
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -174,13 +369,13 @@ int main(int argc, char **argv)
     signal(SIGUSR1, on_signal);
     signal(SIGUSR2, on_signal);
     boot();
-    want = level;
     for (;;) {
         char lv[4];
-        if (want != level) {                  /* leave the runlevel */
+        if (want >= 0 && want != level) {                  /* leave the runlevel */
             if (want == 0 || want == 6) shutdown_now(want);
-            kill_all();
+            kill_all();                       /* the sessions too */
             level = want;
+            lines_level = -1;
         }
         lv[0] = (char)('0' + level);
         lv[1] = 0;
@@ -190,8 +385,12 @@ int main(int argc, char **argv)
             char *av[] = { "/bin/sh", "/etc/rc.net", 0 };   /* the network, before /etc/rc */
             run(av);
         }
-        if (level == 3 && !rc_done && access("/pkg/db/pkg.sqlite", R_OK) == 0 && access("/bin/pkg", X_OK) == 0) {
-            char *av[] = { "/bin/pkg", "boot", 0 };   /* /pkg/bin: the running release's packages (docs/PKG.md) */
+        /* pkg boot: /pkg/bin for the running release's packages (docs/PKG.md),
+         * and what a reboot did to a base update sysupdate left waiting, on a
+         * disk without packages too */
+        if (level == 3 && !rc_done && access("/bin/pkg", X_OK) == 0 &&
+            (access("/pkg/db/pkg.sqlite", R_OK) == 0 || access("/var/db/sysupdate/pending", R_OK) == 0)) {
+            char *av[] = { "/bin/pkg", "boot", 0 };
             run(av);
         }
         if (level == 3 && !rc_done && access("/bin/service", X_OK) == 0) {
@@ -206,37 +405,30 @@ int main(int argc, char **argv)
             if (st) syslog(LOG_WARNING, "/etc/rc exited with status %d", WEXITSTATUS(st));
             else syslog(LOG_INFO, "/etc/rc done");
         }
-        if (want != level) continue;
+        if (want >= 0 && want != level) continue;
         if (!booted) {                        /* the system is up: a good start */
             sysctl_write("kernel/bootok", "1");
             booted = 1;
         }
-        long t0 = uptime();
-        int pid = fork();
-        if (pid < 0) { msleep(1000); continue; }
-        if (pid == 0) {
-            char *av[2];
-            signal(SIGTERM, SIG_DFL);
-            signal(SIGHUP, SIG_DFL);
-            signal(SIGUSR1, SIG_DFL);
-            signal(SIGUSR2, SIG_DFL);
-            av[1] = 0;
-            if (level == 3) {
-                av[0] = "login";
-                execv("/sbin/login", av);
+        if (lines_level != level) {           /* the terminals of this level */
+            if (level == 1) {                 /* single-user: a shell on the console */
+                nlines = 1;
+                memset(&lines[0], 0, sizeof lines[0]);
+                strcpy(lines[0].name, "console");
+                strcpy(lines[0].cmd, "-sh");
+            } else read_ttys();
+            lines_level = level;
+        }
+        start_sessions();
+        if (want >= 0 && want != level) continue;
+        int st, w = throttled() ? waitpid(-1, &st, WNOHANG) : wait(&st);
+        if (w == 0 || (w < 0 && errno != EINTR)) { msleep(100); continue; }
+        for (int i = 0; i < nlines; i++)
+            if (w > 0 && lines[i].pid == w) {
+                lines[i].pid = 0;
+                utx_dead(w);
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 126) lines[i].gone = 1;   /* no such terminal */
+                else if (uptime() - lines[i].started < 1000) lines[i].retry = uptime() + 1000;   /* don't spin */
             }
-            av[0] = "-sh";                    /* single-user, or no login */
-            chdir("/root");
-            execv("/bin/sh", av);
-            fprintf(stderr, "init: cannot run /bin/sh\n");
-            _exit(127);
-        }
-        session = pid;
-        for (;;) {
-            int st, w = wait(&st);
-            if (w == pid || w < 0) break;
-        }
-        session = 0;
-        if (want == level && uptime() - t0 < 1000) msleep(1000);   /* don't spin on a broken sh */
     }
 }

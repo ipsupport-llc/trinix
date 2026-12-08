@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sched.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -287,6 +288,214 @@ static void t_fork(void)
     printf("fork ok\n");
 }
 
+/* fork while another thread is inside stdio and malloc together
+ * (fopen's calloc, printf's %f buffer): fork's hooks must take the two
+ * locks in stdio's order, or the forker and the printer wait on each
+ * other for ever */
+static volatile int stdio_stop;
+static void *stdio_busy(void *a)
+{
+    while (!stdio_stop) {
+        FILE *f = fopen("/dev/null", "w");
+        if (f) { fprintf(f, "%.3f %e\n", 3.14159, 2.5e10); fclose(f); }
+    }
+    return a;
+}
+
+static void t_forkstdio(void)
+{
+    pthread_t t;
+    stdio_stop = 0;
+    pthread_create(&t, 0, stdio_busy, 0);
+    for (int i = 0; i < 30; i++) {
+        int pid = fork(), st = 0;
+        if (pid == 0) { printf("%s", ""); _exit(7); }
+        if (pid < 0 || waitpid(pid, &st, 0) != pid || WEXITSTATUS(st) != 7) die("forkstdio");
+    }
+    stdio_stop = 1;
+    pthread_join(t, 0);
+    printf("forkstdio ok\n");
+}
+
+/* a thread blocked in a read on one stream must not stop output on
+ * another (each stream has its own lock), nor exit() */
+static FILE *blockr;
+static volatile int blocked_in;
+static void *reader_blocked(void *a)
+{
+    char buf[16];
+    blocked_in = 1;
+    if (!fgets(buf, sizeof buf, blockr)) return (void *)1;
+    return a;
+}
+
+static void t_stdioblock(int do_exit)
+{
+    int p[2];
+    pthread_t t;
+    if (pipe(p) < 0 || !(blockr = fdopen(p[0], "r"))) die("stdioblock pipe");
+    pthread_create(&t, 0, reader_blocked, 0);
+    while (!blocked_in) sched_yield();
+    msleep(100);                         /* it is in read(2) now, holding blockr */
+    printf("printed while a reader waits\n");
+    fflush(stdout);
+    if (do_exit) exit(3);                /* must not wait for the reader */
+    if (write(p[1], "x\n", 2) != 2) die("stdioblock write");
+    void *r;
+    pthread_join(t, &r);
+    if (r) die("stdioblock read");
+    printf("stdioblock ok\n");
+}
+
+/* signals for one thread: raise() runs the handler in the thread that
+ * raised, pthread_kill in the thread named, and a SIGPIPE a thread's
+ * write brings goes by that thread's mask, not the leader's */
+static volatile pthread_t got_in;
+static void on_usr(int s) { (void)s; got_in = pthread_self(); }
+static volatile int sig_go;
+static void *raiser(void *a)
+{
+    raise(SIGUSR1);
+    return got_in == pthread_self() ? a : (void *)1;
+}
+static void *waits_for_kill(void *a)
+{
+    while (!sig_go) sched_yield();
+    while (got_in != pthread_self()) sched_yield();   /* the handler ran here */
+    return a;
+}
+static void *piper(void *a)
+{
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &m, 0);
+    int p[2];
+    if (pipe(p) < 0) return (void *)1;
+    close(p[0]);
+    return write(p[1], "x", 1) == -1 && errno == EPIPE ? a : (void *)1;   /* alive: SIGPIPE was ours, blocked */
+}
+
+static void t_sigthread(void)
+{
+    pthread_t t;
+    void *r;
+    signal(SIGUSR1, on_usr);
+    got_in = 0;
+    pthread_create(&t, 0, raiser, 0);
+    pthread_join(t, &r);
+    if (r) die("raise in a thread");
+    got_in = 0;
+    sig_go = 0;
+    pthread_create(&t, 0, waits_for_kill, 0);
+    if (pthread_kill(t, SIGUSR1) != 0) die("pthread_kill");
+    sig_go = 1;
+    pthread_join(t, &r);
+    if (r) die("pthread_kill target");
+    signal(SIGPIPE, SIG_DFL);            /* the leader leaves it at the default: death if it went there */
+    pthread_create(&t, 0, piper, 0);
+    pthread_join(t, &r);
+    if (r) die("SIGPIPE to the writer");
+    printf("sigthread ok\n");
+}
+
+/* cancellation: in a read, in cond_wait (the mutex held again for the
+ * cleanup handler), in a sleep, disabled until testcancel, asynchronous
+ * at any system call; and pthread_exit runs the cleanup handlers too */
+static volatile int cleaned;
+static int cpipe[2];
+static pthread_mutex_t cm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
+static volatile int cstarted;
+static void note(void *a) { cleaned += (int)(long)a; }
+static void unlock_cm(void *a) { (void)a; cleaned += 10; pthread_mutex_unlock(&cm); }
+
+static void *c_read(void *a)
+{
+    char b;
+    pthread_cleanup_push(note, (void *)1);
+    cstarted = 1;
+    read(cpipe[0], &b, 1);
+    pthread_cleanup_pop(0);
+    return a;
+}
+static void *c_cond(void *a)
+{
+    pthread_mutex_lock(&cm);
+    pthread_cleanup_push(unlock_cm, 0);
+    cstarted = 1;
+    for (;;) pthread_cond_wait(&cc, &cm);
+    pthread_cleanup_pop(1);
+    return a;
+}
+static void *c_sleep(void *a) { cstarted = 1; msleep(60000); return a; }
+static void *c_disabled(void *a)
+{
+    int old;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+    cstarted = 1;
+    msleep(300);                         /* not cut short: cancellation is off */
+    cleaned = 100;
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &old);
+    pthread_testcancel();
+    cleaned = 0;                         /* not reached */
+    return a;
+}
+static void *c_async(void *a)
+{
+    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0);
+    cstarted = 1;
+    for (;;) getpid();                   /* a system call, not a cancellation point */
+    return a;
+}
+static void *c_exit(void *a)
+{
+    pthread_cleanup_push(note, (void *)7);
+    pthread_exit(a);
+    pthread_cleanup_pop(0);
+    return 0;
+}
+
+static void cancel_one(void *(*fn)(void *), const char *what)
+{
+    pthread_t t;
+    void *r = 0;
+    cstarted = 0;
+    if (pthread_create(&t, 0, fn, 0)) die(what);
+    while (!cstarted) sched_yield();
+    msleep(50);
+    if (pthread_cancel(t)) die(what);
+    pthread_join(t, &r);
+    if (r != PTHREAD_CANCELED) die(what);
+}
+
+static void t_cancel(void)
+{
+    if (pipe(cpipe) < 0) die("cancel pipe");
+    cleaned = 0;
+    cancel_one(c_read, "cancel in read");
+    if (cleaned != 1) die("cancel cleanup handler");
+    cleaned = 0;
+    cancel_one(c_cond, "cancel in cond_wait");
+    if (cleaned != 10 || pthread_mutex_trylock(&cm) != 0) die("cancel in cond_wait: the mutex");
+    pthread_mutex_unlock(&cm);
+    long t0 = uptime();
+    cancel_one(c_sleep, "cancel in a sleep");
+    if (uptime() - t0 > 30000) die("cancel in a sleep: it slept on");
+    cleaned = 0;
+    cancel_one(c_disabled, "cancel disabled");
+    if (cleaned != 100) die("cancel disabled: cut short");
+    cancel_one(c_async, "cancel asynchronous");
+    pthread_t t;
+    void *r;
+    cleaned = 0;
+    pthread_create(&t, 0, c_exit, (void *)5);
+    pthread_join(t, &r);
+    if (r != (void *)5 || cleaned != 7) die("pthread_exit cleanup handlers");
+    if (pthread_cancel(t) != ESRCH) die("cancel of an ended thread");
+    printf("cancel ok\n");
+}
+
 /* sbrk shrinks while another thread reads the pages: its next read
  * must fault (TLB shootdown), not see the old frame. The thread is
  * made first, so the region is at the top of the heap. */
@@ -439,6 +648,11 @@ int main(int argc, char **argv)
     else if (!strcmp(c, "exit")) t_exit();
     else if (!strcmp(c, "spin")) t_spin();
     else if (!strcmp(c, "fork")) t_fork();
+    else if (!strcmp(c, "forkstdio")) t_forkstdio();
+    else if (!strcmp(c, "stdioblock")) t_stdioblock(0);
+    else if (!strcmp(c, "sigthread")) t_sigthread();
+    else if (!strcmp(c, "cancel")) t_cancel();
+    else if (!strcmp(c, "exitblock")) t_stdioblock(1);
     else if (!strcmp(c, "shrink")) t_shrink();
     else if (!strcmp(c, "exec")) t_exec();
     else if (!strcmp(c, "guard")) t_guard();

@@ -1,0 +1,32 @@
+# The packet filter of inet4 (pfctl(8), pf.conf(5)): load $pf_rules and
+# enable it; stop disables it (the rules stay loaded, the states too).
+# Runs after /etc/rc.net, so the interfaces and routes are there.
+. /etc/rc.subr
+
+name=pf
+start_cmd=pf_start
+stop_cmd=pf_stop
+status_cmd=pf_status
+
+pf_start()
+{
+    rules=${pf_rules:-/etc/pf.conf}
+    if [ ! -r "$rules" ]; then
+        echo "pf: no $rules (an example: /usr/share/doc/examples/pf.conf)" >&2
+        return 1
+    fi
+    /sbin/pfctl ${pf_flags-} -f "$rules" -e
+}
+
+pf_stop()
+{
+    /sbin/pfctl -d
+}
+
+pf_status()
+{
+    /sbin/pfctl -s info | /bin/sed -n 1p
+}
+
+load_rc_config
+run_rc_command "$1"

@@ -1,0 +1,8 @@
+# error: name 'x' is parameter and nonlocal
+def outer() -> int:
+    x = 1
+    def inner(x: int) -> int:
+        nonlocal x
+        return x
+    return inner(2)
+print(outer())

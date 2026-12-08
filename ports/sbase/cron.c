@@ -198,7 +198,12 @@ matchentry(struct ctabentry *cte, struct tm *tm)
 		{ .f = &cte->min,  .tm = tm->tm_min,  .len = 60 },
 		{ .f = &cte->hour, .tm = tm->tm_hour, .len = 24 },
 		{ .f = &cte->mday, .tm = tm->tm_mday, .len = daysinmon(tm->tm_mon, tm->tm_year) },
+#ifdef __trinix__
+		/* the field is 1-12 (loadentries), tm_mon 0-11 */
+		{ .f = &cte->mon,  .tm = tm->tm_mon + 1, .len = 12 },
+#else
 		{ .f = &cte->mon,  .tm = tm->tm_mon,  .len = 12 },
+#endif
 		{ .f = &cte->wday, .tm = tm->tm_wday, .len = 7  },
 	};
 	size_t i;

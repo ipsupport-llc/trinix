@@ -1,0 +1,5 @@
+# error: *args and **kwargs
+def f(a: int) -> int:
+    return a
+xs = [1]
+print(f(*xs))

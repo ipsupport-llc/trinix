@@ -1,0 +1,88 @@
+"""A terminal toolkit example. ty term.ty; pipes run the widget checks."""
+import term
+
+term.interrupts()
+
+def checks() -> None:
+    print("columns", term.columns("aпривет!"), term.cut("aпривет!", 2, 3))
+    for s in ["\r", "\n", "\b", "\x7f", "\t", "\x1b", "\x03", "\x04", "\x1b[A", "\x1bOB", "\x1b[C", "\x1bOD", "\x1b[1~", "\x1b[8~", "\x1b[5~", "\x1b[6~", "\x1b[3~", "я"]:
+        print("key", term.decode(s))
+    for k in ["a", "я", "b", "LEFT", "BACKSPACE", "X", "HOME", "DELETE", "END", "!", "ENTER"]:
+        action = term.line(k)
+    print("edited", term.text(), action)
+    term.line("RESET")
+    term.line("UP")
+    print("history", term.text())
+    print("stored", term.history())
+    term.line("RESET")
+    for k in [" ", "s", "e", "c", "r", "e", "t", "ENTER"]:
+        term.line(k)
+    print("spaced", term.history())
+    term.sethistory(["older", " newest", "newest"])
+    term.line("UP")
+    print("loaded", term.text(), term.history())
+    many: list[str] = []
+    for i in range(1005):
+        many.append(str(i))
+    term.sethistory(many)
+    print("capped", len(term.history()), term.history()[0], term.history()[999])
+    empty: list[str] = []
+    term.sethistory(empty)
+    print("prompt", term.answer("Y"), term.answer("a"), term.answer("ESCAPE"), term.answer("x"))
+    print("status", repr(term.status("a\x1b\tb", 6)))
+    print("view", repr(term.view("aпривет!\nsecond\nthird", 4, 2, 1)))
+    print("paint", repr(term.paint(["one\ntwo", "a\x1blong"], [term.style(1, -1, True)], 3, 4, 0)))
+    print("inverse", repr(term.inverse()))
+    print("output", repr(term.move(1, 2) + term.clear() + term.style(2, -1, True) + term.cursor(True) + term.alternate(False)))
+
+
+def demo() -> None:
+    log = "term example: type text, Up/Down history, PgUp/PgDn scroll.\nEnter appends; ? asks y/n/a; Ctrl-D or empty Enter exits."
+    for n in range(30):
+        log += f"\nExample row {n}: привет"
+    offset = 0
+    prompt = False
+    state = "ready"
+    try:
+        for event in range(10000):
+            size = term.size()
+            h = max(1, size[0] - 2)
+            w = max(1, size[1] - 1)
+            screen = term.view(log, w, h, offset)
+            screen += term.move(h, 0) + term.style(7, 4, True) + term.status(f"term example | {state} | {size[1]} columns", w) + term.style(-1, -1, False)
+            screen += term.move(h + 1, 0) + ("Allow? [y/n/a]" if prompt else "> " + term.editor(max(1, w - 2)))
+            term.frame(screen)
+            k = term.key(-1)
+            if k == "PGUP":
+                offset += h
+            elif k == "PGDN":
+                offset = max(0, offset - h)
+            elif prompt:
+                a = term.answer(k)
+                if a:
+                    state = "answer " + a
+                    prompt = False
+            elif k == "?":
+                prompt = True
+            else:
+                action = term.line(k)
+                if action == "eof":
+                    break
+                if action == "submit":
+                    if not term.text():
+                        break
+                    log += "\nYou: " + term.text()
+                    term.line("RESET")
+                    offset = 0
+                    state = "submitted"
+                elif action == "cancel":
+                    state = "cancelled"
+    finally:
+        term.stop()
+    print("term example done")
+
+
+if term.start():
+    demo()
+else:
+    checks()

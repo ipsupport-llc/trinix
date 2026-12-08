@@ -1,0 +1,29 @@
+; crt.tas - Linux runtime for x86-64 test programs: a static ELF's
+; _start that calls main, plus putchar and exit over the Linux
+; syscalls write (1) and exit (60). The kernel's stack serves as the
+; stack and the loader has zeroed the bss. Arguments arrive in the
+; System V registers trc's stage-1 convention uses (docs/PORT-X86-64.md
+; §2); a compiled function returns by jumping to the address CALL put
+; at 0(rsp), so RET here and CALL there fit together.
+        .text
+        .global _start, putchar, exit
+        .extern main
+_start: ANDQ  rsp, -16
+        CALL  main
+        MOVQ  rdi, rax
+        MOVQ  rax, 60           ; exit(status)
+        SYSCALL
+.Lhang: JMP   .Lhang
+putchar:                        ; write(1, &c, 1); returns c; c in rdi
+        PUSH  rdi
+        MOVQ  rax, 1
+        MOVQ  rsi, rsp
+        MOVQ  rdi, 1
+        MOVQ  rdx, 1
+        SYSCALL
+        POP   rax
+        ANDQ  rax, 255
+        RET
+exit:   MOVQ  rax, 60           ; exit(a0 in rdi)
+        SYSCALL
+.Lhexit: JMP   .Lhexit

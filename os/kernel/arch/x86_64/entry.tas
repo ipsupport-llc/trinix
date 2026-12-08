@@ -1,0 +1,831 @@
+; entry.tas - x86-64: the Multiboot start (a 32-bit stub into long
+; mode), trap entry and exit, and the few things C cannot do (port
+; I/O, control registers, CAS, HLT). docs/PORT-X86-64.md §3,
+; os/kernel/arch/x86_64/machine.h has the frame and the boot path.
+;
+; Trap frame (struct proc's tf[], machine.h TF_*): rax..r15 by
+; encoding number at 8 * i, rip at 128, rflags at 136, the SSE
+; control word at 144, xmm0..xmm15 at 152 + 16 * i. x_set_frame
+; (mtrap.c) keeps the current frame in x_tf_ptr; an interrupt from
+; the kernel itself (only out of x_wfi) takes the wake path at the
+; bottom, any other kernel trap is a bug and goes to x_kfault.
+        .text
+        .global _start, x_trap_common, trap_return, cas, x_wfi, x_hang, arch_switch, x_kctx_tramp
+        .global x_inb, x_outb, x_inw, x_outw, x_inl, x_outl, x_rdtsc, x_rdrand, x_cpuid1
+        .global x_set_cr3, x_get_cr3, x_get_cr2, x_tlb_flush
+        .global x_lgdt, x_lidt, x_ltr, x_reload_segs
+        .global x_mbinfo, x_mbmagic, x_trap_vec, x_trap_err, x_tf_ptrs, x_irq_wakes, x_trap_vecs, x_trap_errs
+        .global x_kpml4, x_kpdpt, x_kpd0, x_kpd1, x_kpd_mmio, kstack_top
+        .global x_ap_tramp, x_ap_tramp_end, x_ap_cr3, x_ap_stack, x_ap_online, x_boot_pml4, x_kstack_tops
+        .extern kmain, trap, smp_exit, x_vm_init, x_vm_ap, x_trap_init, x_trap_init_cpu, ap_main, x_kfault
+        .extern _text, _edata, _end
+
+; The Multiboot (v1) header (in the file's first 8 KiB, 4-aligned;
+; QEMU loads v1, not v2): the address fields load the text at
+; physical 1 MiB (its virtual address less RAM_BASE, 2^31) with the
+; ELF header below it. tld's -p also writes the physical addresses
+; into the ELF program headers for a loader that takes those.
+; Checksum 0xe4514ffb makes magic + flags + checksum 0.
+        .align 4
+mb2_hdr:
+        .word 0x1badb002
+        .word 0x10003
+        .word 3830534139
+        .word mb2_hdr-2147483648
+        .word mb2_hdr-2147487744
+        .word _edata-2147483648
+        .word _end-2147483648
+        .word _start-2147483648
+
+; Entered in 32-bit protected mode (Multiboot2): eax is the magic,
+; ebx the information's physical address. Fill the boot page tables
+; (2 MiB pages, RAM at its own address and at RAM_BASE + pa), turn on
+; PAE, long mode and paging, and jump far into the 64-bit segment.
+; Values that name kernel data subtract RAM_BASE (2^31) to get their
+; physical address. Segment 8 is the stub GDT's 64-bit code.
+_start:
+        .bits32
+        CLI
+        MOVL  rsi, rax
+        XORL  rdx, rdx
+        LI    rdi, x_boot_pd0-2147483648
+        LI    rcx, 0
+.Lfill: MOVL  rax, rcx
+        SHLL  rax, 21
+        ORL   rax, 131
+        MOVL  0(rdi), rax
+        MOVL  4(rdi), rdx
+        ADDL  rdi, 8
+        INCL  rcx
+        CMPL  rcx, 1024
+        JNE   .Lfill
+        LI    rdi, x_boot_pdpt-2147483648
+        LI    rax, x_boot_pd0-2147483648
+        ORL   rax, 3
+        MOVL  0(rdi), rax
+        MOVL  4(rdi), rdx
+        MOVL  16(rdi), rax
+        MOVL  20(rdi), rdx
+        LI    rax, x_boot_pd1-2147483648
+        ORL   rax, 3
+        MOVL  8(rdi), rax
+        MOVL  12(rdi), rdx
+        MOVL  24(rdi), rax
+        MOVL  28(rdi), rdx
+        LI    rdi, x_boot_pml4-2147483648
+        LI    rax, x_boot_pdpt-2147483648
+        ORL   rax, 3
+        MOVL  0(rdi), rax
+        MOVL  4(rdi), rdx
+        LI    rax, x_gdt_ptr-2147483648
+        LGDT  0(rax)
+        MOVL  rax, cr4
+        ORL   rax, 32
+        MOVL  cr4, rax
+        LI    rax, x_boot_pml4-2147483648
+        MOVL  cr3, rax
+        LI    rcx, -1073741696
+        RDMSR
+        ORL   rax, 256
+        WRMSR
+        MOVL  rax, cr0
+        ORL   rax, -2147483648
+        MOVL  cr0, rax
+        JMPF  x_start64-2147483648
+        .bits64
+
+; Long mode at the physical address: on to the kernel's address,
+; the kernel stack, its own tables (x_vm_init) and descriptors
+; (x_trap_init), then kmain.
+x_start64:
+        LA    rax, .Lhigh
+        LI    rcx, 2147483648
+        ADDQ  rax, rcx
+        JMP   rax
+.Lhigh: MOVQ  rax, cr0
+        ANDQ  rax, -5
+        ORQ   rax, 2
+        MOVQ  cr0, rax
+        MOVQ  rax, cr4
+        ORQ   rax, 1536
+        MOVQ  cr4, rax
+        MOVL  eax, 16
+        MOVW  ds, rax
+        MOVW  es, rax
+        MOVW  ss, rax
+        MOVL  eax, 0
+        MOVW  fs, rax
+        MOVW  gs, rax
+        LA    rsp, kstack_top
+        MOVL  rbx, rbx
+        LA    rax, x_mbinfo
+        MOVQ  0(rax), rbx
+        MOVL  rsi, rsi
+        LA    rax, x_mbmagic
+        MOVQ  0(rax), rsi
+        CALL  x_vm_init
+        CALL  x_trap_init
+        LI    rbp, 0
+        CALL  kmain
+.Lhang: HLT
+        JMP   .Lhang
+
+; Another CPU: SIPI runs the 16-bit blob below (copied to physical
+; 0x8000 by mtrap.c), which far-jumps here in protected mode; on to
+; long mode over the kernel page table the BSP left in x_ap_cr3,
+; with the stack physical in x_ap_stack, then the per-CPU trap setup
+; (x_trap_init_cpu) and ap_main.
+        .bits32
+x_ap32:
+        MOVL  eax, 16
+        MOVW  ds, rax
+        MOVW  es, rax
+        MOVW  ss, rax
+        LI    eax, x_ap_stack-2147483648
+        MOVL  rsp, 0(eax)
+        MOVL  eax, cr4
+        ORL   eax, 32
+        MOVL  cr4, eax
+        LI    eax, x_ap_cr3-2147483648
+        MOVL  eax, 0(eax)
+        MOVL  cr3, eax
+        LI    ecx, -1073741696
+        RDMSR
+        ORL   eax, 256
+        WRMSR
+        MOVL  eax, cr0
+        ORL   eax, -2147483648
+        MOVL  cr0, eax
+        JMPF  x_ap64-2147483648, 24
+        .bits64
+x_ap64:
+        MOVQ  rax, cr0
+        ANDQ  rax, -5
+        ORQ   rax, 2
+        MOVQ  cr0, rax
+        MOVQ  rax, cr4
+        ORQ   rax, 1536
+        MOVQ  cr4, rax
+        LA    rax, .Laphigh
+        LI    rcx, 2147483648
+        ADDQ  rax, rcx
+        JMP   rax
+.Laphigh:
+        ADDQ  rsp, rcx
+        CALL  x_vm_ap
+        CALL  x_trap_init_cpu
+        LI    rbp, 0
+        CALL  ap_main
+        JMP   trap_return
+
+; The trap stubs, one per vector, 16 bytes apart: a dummy error word
+; where the CPU gives none, then the vector, then the common entry.
+; x_stub_bad serves every other vector. mtrap.c reads the stubs'
+; addresses from x_stubtab in the data below.
+x_stub0:
+        PUSH  0
+        PUSH  0
+        JMP   x_trap_common
+        .align 16
+x_stub1:
+        PUSH  0
+        PUSH  1
+        JMP   x_trap_common
+        .align 16
+x_stub2:
+        PUSH  0
+        PUSH  2
+        JMP   x_trap_common
+        .align 16
+x_stub3:
+        PUSH  0
+        PUSH  3
+        JMP   x_trap_common
+        .align 16
+x_stub4:
+        PUSH  0
+        PUSH  4
+        JMP   x_trap_common
+        .align 16
+x_stub5:
+        PUSH  0
+        PUSH  5
+        JMP   x_trap_common
+        .align 16
+x_stub6:
+        PUSH  0
+        PUSH  6
+        JMP   x_trap_common
+        .align 16
+x_stub7:
+        PUSH  0
+        PUSH  7
+        JMP   x_trap_common
+        .align 16
+x_stub8:
+        PUSH  8
+        JMP   x_trap_common
+        .align 16
+x_stub9:
+        PUSH  0
+        PUSH  9
+        JMP   x_trap_common
+        .align 16
+x_stub10:
+        PUSH  10
+        JMP   x_trap_common
+        .align 16
+x_stub11:
+        PUSH  11
+        JMP   x_trap_common
+        .align 16
+x_stub12:
+        PUSH  12
+        JMP   x_trap_common
+        .align 16
+x_stub13:
+        PUSH  13
+        JMP   x_trap_common
+        .align 16
+x_stub14:
+        PUSH  14
+        JMP   x_trap_common
+        .align 16
+x_stub16:
+        PUSH  0
+        PUSH  16
+        JMP   x_trap_common
+        .align 16
+x_stub17:
+        PUSH  17
+        JMP   x_trap_common
+        .align 16
+x_stub18:
+        PUSH  0
+        PUSH  18
+        JMP   x_trap_common
+        .align 16
+x_stub19:
+        PUSH  0
+        PUSH  19
+        JMP   x_trap_common
+        .align 16
+x_stub20:
+        PUSH  0
+        PUSH  20
+        JMP   x_trap_common
+        .align 16
+x_stub32:
+        PUSH  0
+        PUSH  32
+        JMP   x_trap_common
+        .align 16
+x_stub33:
+        PUSH  0
+        PUSH  33
+        JMP   x_trap_common
+        .align 16
+x_stub34:
+        PUSH  0
+        PUSH  34
+        JMP   x_trap_common
+        .align 16
+x_stub35:
+        PUSH  0
+        PUSH  35
+        JMP   x_trap_common
+        .align 16
+x_stub36:
+        PUSH  0
+        PUSH  36
+        JMP   x_trap_common
+        .align 16
+x_stub37:
+        PUSH  0
+        PUSH  37
+        JMP   x_trap_common
+        .align 16
+x_stub38:
+        PUSH  0
+        PUSH  38
+        JMP   x_trap_common
+        .align 16
+x_stub39:
+        PUSH  0
+        PUSH  39
+        JMP   x_trap_common
+        .align 16
+x_stub40:
+        PUSH  0
+        PUSH  40
+        JMP   x_trap_common
+        .align 16
+x_stub41:
+        PUSH  0
+        PUSH  41
+        JMP   x_trap_common
+        .align 16
+x_stub42:
+        PUSH  0
+        PUSH  42
+        JMP   x_trap_common
+        .align 16
+x_stub43:
+        PUSH  0
+        PUSH  43
+        JMP   x_trap_common
+        .align 16
+x_stub44:
+        PUSH  0
+        PUSH  44
+        JMP   x_trap_common
+        .align 16
+x_stub45:
+        PUSH  0
+        PUSH  45
+        JMP   x_trap_common
+        .align 16
+x_stub46:
+        PUSH  0
+        PUSH  46
+        JMP   x_trap_common
+        .align 16
+x_stub47:
+        PUSH  0
+        PUSH  47
+        JMP   x_trap_common
+        .align 16
+x_stub128:
+        PUSH  0
+        PUSH  128
+        JMP   x_trap_common
+        .align 16
+x_stub48:
+        PUSH  0
+        PUSH  48
+        JMP   x_trap_common
+        .align 16
+x_stub49:
+        PUSH  0
+        PUSH  49
+        JMP   x_trap_common
+        .align 16
+x_stub_spur:
+        IRETQ
+x_stub_bad:
+        PUSH  0
+        PUSH  255
+        JMP   x_trap_common
+        .align 16
+
+; The common entry. From user mode the stack (the TSS's kernel
+; stack) holds the stub's vector and error word over the CPU's rip,
+; cs, rflags, rsp, ss; from the kernel (an IRQ out of x_wfi, or a
+; fault) over rip, cs, rflags on the kernel's own stack.
+x_trap_common:
+        PUSH  rax
+        MOVQ  rax, 32(rsp)
+        CMPQ  rax, 8
+        JNE   .Luser
+        MOVQ  rax, 8(rsp)
+        SUBQ  rax, 32
+        CMPQ  rax, 18
+        JB    .Lkwake
+        ; a kernel fault: note vector, error and rip, then report
+        LA    rax, x_trap_vec
+        MOVQ  rcx, 8(rsp)
+        MOVQ  0(rax), rcx
+        LA    rax, x_trap_err
+        MOVQ  rcx, 16(rsp)
+        MOVQ  0(rax), rcx
+        LA    rax, x_trap_rip
+        MOVQ  rcx, 24(rsp)
+        MOVQ  0(rax), rcx
+        LA    rsp, kstack_top
+        LI    rbp, 0
+        CALL  x_kfault
+        JMP   .Lhang
+.Lkwake:
+        ; an IRQ out of x_wfi: note the vector for the poll, answer
+        ; the PIC and go back; the kernel polls what it was
+        ; (mtrap.c's arch_irq_pending)
+        PUSH  rcx
+        PUSH  rdx
+        MOVQ  rcx, 24(rsp)
+        LI    rax, 5349834784
+        MOVL  eax, 0(rax)
+        SHRQ  rax, 24
+        SHLQ  rax, 3
+        LA    rdx, x_irq_wakes
+        ADDQ  rdx, rax
+        MOVQ  0(rdx), rcx
+        CMPQ  rcx, 48
+        JB    .Lkpic
+        LI    rdx, 5349834928
+        MOVL  eax, 0
+        MOVL  0(rdx), eax
+        JMP   .Lkeoi2
+.Lkpic: CMPQ  rcx, 40
+        JB    .Lkeoi
+        MOVL  edx, 160
+        MOVL  eax, 32
+        OUTB
+.Lkeoi: MOVL  edx, 32
+        MOVL  eax, 32
+        OUTB
+.Lkeoi2:
+        POP   rdx
+        POP   rcx
+        POP   rax
+        ADDQ  rsp, 16
+        ; back with interrupts OFF: the saved flags have IF set
+        ; (x_wfi's STI), and a level interrupt whose device nobody
+        ; has answered yet (the poll in the scheduler does that)
+        ; would be taken again before x_wfi's CLI could run, over
+        ; and over - the tick, and everything behind it, starves
+        MOVQ  rax, 16(rsp)
+        ANDQ  rax, -513
+        MOVQ  16(rsp), rax
+        IRETQ
+.Luser:
+        PUSH  rcx
+        LI    rax, 5349834784
+        MOVL  eax, 0(rax)
+        SHRQ  rax, 24
+        SHLQ  rax, 3
+        PUSH  rax
+        LA    rcx, x_tf_ptrs
+        ADDQ  rcx, rax
+        MOVQ  rax, 0(rcx)
+        ; the stack: this CPU's index (x8), the saved rcx, the saved
+        ; rax, then the stub's vector and error and the CPU's frame,
+        ; all on this thread's kernel stack (the TSS's rsp0)
+        MOVQ  rcx, 8(rsp)
+        MOVQ  8(rax), rcx
+        MOVQ  16(rax), rdx
+        MOVQ  24(rax), rbx
+        MOVQ  40(rax), rbp
+        MOVQ  48(rax), rsi
+        MOVQ  56(rax), rdi
+        MOVQ  64(rax), r8
+        MOVQ  72(rax), r9
+        MOVQ  80(rax), r10
+        MOVQ  88(rax), r11
+        MOVQ  96(rax), r12
+        MOVQ  104(rax), r13
+        MOVQ  112(rax), r14
+        MOVQ  120(rax), r15
+        MOVQ  rcx, 16(rsp)
+        MOVQ  0(rax), rcx
+        MOVQ  rcx, 64(rsp)
+        MOVQ  32(rax), rcx
+        MOVQ  rcx, 40(rsp)
+        MOVQ  128(rax), rcx
+        MOVQ  rcx, 56(rsp)
+        MOVQ  136(rax), rcx
+        MOVQ  r11, 0(rsp)
+        MOVQ  rcx, 24(rsp)
+        LA    rdx, x_trap_vecs
+        ADDQ  rdx, r11
+        MOVQ  0(rdx), rcx
+        MOVQ  rcx, 32(rsp)
+        LA    rdx, x_trap_errs
+        ADDQ  rdx, r11
+        MOVQ  0(rdx), rcx
+        MOVUPS 152(rax), xmm0
+        MOVUPS 168(rax), xmm1
+        MOVUPS 184(rax), xmm2
+        MOVUPS 200(rax), xmm3
+        MOVUPS 216(rax), xmm4
+        MOVUPS 232(rax), xmm5
+        MOVUPS 248(rax), xmm6
+        MOVUPS 264(rax), xmm7
+        MOVUPS 280(rax), xmm8
+        MOVUPS 296(rax), xmm9
+        MOVUPS 312(rax), xmm10
+        MOVUPS 328(rax), xmm11
+        MOVUPS 344(rax), xmm12
+        MOVUPS 360(rax), xmm13
+        MOVUPS 376(rax), xmm14
+        MOVUPS 392(rax), xmm15
+        STMXCSR 144(rax)
+        LA    rdx, x_kmxcsr
+        LDMXCSR 0(rdx)                 ; the kernel's own: not the process's exception mask
+        ; the IRQ vectors answer the PIC here; mtrap.c polls the rest
+        MOVQ  r11, 0(rsp)
+        LA    rdx, x_trap_vecs
+        ADDQ  rdx, r11
+        MOVQ  rcx, 0(rdx)
+        SUBQ  rcx, 32
+        CMPQ  rcx, 18
+        JAE   .Lnoeoi
+        MOVQ  rcx, 0(rdx)
+        CMPQ  rcx, 48
+        JB    .Lupic
+        LI    rdx, 5349834928
+        MOVL  eax, 0
+        MOVL  0(rdx), eax
+        JMP   .Lnoeoi
+.Lupic: CMPQ  rcx, 40
+        JB    .Leoi
+        MOVL  edx, 160
+        MOVL  eax, 32
+        OUTB
+.Leoi:  MOVL  edx, 32
+        MOVL  eax, 32
+        OUTB
+.Lnoeoi:
+        ; on this thread's kernel stack (the TSS's rsp0, set by the
+        ; scheduler): align it for the call and enter trap()
+        ANDQ  rsp, -16
+        LI    rbp, 0
+        CALL  trap
+; Resume the CPU's process: smp_exit returns the trap frame.
+trap_return:
+        CALL  smp_exit
+        MOVQ  r11, rax
+        LDMXCSR 144(r11)
+        MOVUPS xmm0, 152(r11)
+        MOVUPS xmm1, 168(r11)
+        MOVUPS xmm2, 184(r11)
+        MOVUPS xmm3, 200(r11)
+        MOVUPS xmm4, 216(r11)
+        MOVUPS xmm5, 232(r11)
+        MOVUPS xmm6, 248(r11)
+        MOVUPS xmm7, 264(r11)
+        MOVUPS xmm8, 280(r11)
+        MOVUPS xmm9, 296(r11)
+        MOVUPS xmm10, 312(r11)
+        MOVUPS xmm11, 328(r11)
+        MOVUPS xmm12, 344(r11)
+        MOVUPS xmm13, 360(r11)
+        MOVUPS xmm14, 376(r11)
+        MOVUPS xmm15, 392(r11)
+        MOVL  eax, 35
+        PUSH  rax
+        MOVQ  rax, 32(r11)
+        PUSH  rax
+        MOVQ  rax, 136(r11)
+        ORQ   rax, 512
+        PUSH  rax
+        MOVL  eax, 27
+        PUSH  rax
+        MOVQ  rax, 128(r11)
+        PUSH  rax
+        MOVQ  rcx, 8(r11)
+        MOVQ  rdx, 16(r11)
+        MOVQ  rbx, 24(r11)
+        MOVQ  rbp, 40(r11)
+        MOVQ  rsi, 48(r11)
+        MOVQ  rdi, 56(r11)
+        MOVQ  r8, 64(r11)
+        MOVQ  r9, 72(r11)
+        MOVQ  r10, 80(r11)
+        MOVQ  r12, 96(r11)
+        MOVQ  r13, 104(r11)
+        MOVQ  r14, 112(r11)
+        MOVQ  r15, 120(r11)
+        MOVQ  rax, 0(r11)
+        MOVQ  r11, 88(r11)
+        IRETQ
+
+; arch_switch(from = rdi, to = rsi): this thread's kernel context into
+; from, the one in to resumed (docs/OS.md "Kernel stacks"; machine.h
+; KCTX_WORDS). A context is rsp as after this call returns, the resume
+; address (the return address the caller pushed), rbx, rbp, r12-r15.
+; Resuming jumps to the address with rsp restored, so the resumed code
+; sees its arch_switch call return. A new thread's resume address is
+; x_kctx_tramp with the entry in rbx, which a plain CALL enters with a
+; normal frame (compiled code reads its return address off the stack).
+arch_switch:
+        MOVQ  rax, 0(rsp)
+        MOVQ  8(rdi), rax
+        MOVQ  rax, rsp
+        ADDQ  rax, 8
+        MOVQ  0(rdi), rax
+        MOVQ  16(rdi), rbx
+        MOVQ  24(rdi), rbp
+        MOVQ  32(rdi), r12
+        MOVQ  40(rdi), r13
+        MOVQ  48(rdi), r14
+        MOVQ  56(rdi), r15
+        MOVQ  rbx, 16(rsi)
+        MOVQ  rbp, 24(rsi)
+        MOVQ  r12, 32(rsi)
+        MOVQ  r13, 40(rsi)
+        MOVQ  r14, 48(rsi)
+        MOVQ  r15, 56(rsi)
+        MOVQ  rsp, 0(rsi)
+        MOVQ  rax, 8(rsi)
+        JMP   rax
+x_kctx_tramp:
+        ANDQ  rsp, -16
+        LI    rbp, 0
+        CALL  rbx
+        JMP   x_hang
+
+x_wfi:  STI
+        HLT
+        CLI
+        RET
+
+x_hang: CLI
+.Lhh:   HLT
+        JMP   .Lhh
+
+; cas(p, old, new): the old value of *p; *p = new if it was old.
+; Locked, so fully ordered: the lock word's CAS orders what it holds
+cas:    MOVQ  rax, rsi
+        LCMPXCHGQ 0(rdi), rdx
+        RET
+
+x_inb:  MOVL  edx, rdi
+        INB
+        MOVZBQ rax, rax
+        RET
+x_outb: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTB
+        RET
+x_inw:  MOVL  edx, rdi
+        INW
+        MOVZWQ rax, rax
+        RET
+x_outw: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTW
+        RET
+x_inl:  MOVL  edx, rdi
+        INL
+        RET
+x_outl: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTL
+        RET
+x_rdtsc:
+        RDTSC
+        SHLQ  rdx, 32
+        ORQ   rax, rdx
+        RET
+; x_cpuid1(): CPUID leaf 1's ecx (rbx is callee-saved and CPUID writes it)
+x_cpuid1:
+        PUSH  rbx
+        MOVL  eax, 1
+        CPUID
+        MOVQ  rax, rcx
+        POP   rbx
+        RET
+; x_rdrand(ok): a hardware random value; *ok says whether it is one
+x_rdrand:
+        RDRAND rax
+        SETAE r10
+        MOVZBQ r10, r10
+        MOVQ  0(rdi), r10
+        RET
+x_set_cr3:
+        MOVQ  cr3, rdi
+        RET
+x_get_cr3:
+        MOVQ  rax, cr3
+        RET
+x_get_cr2:
+        MOVQ  rax, cr2
+        RET
+x_tlb_flush:
+        MOVQ  rax, cr3
+        MOVQ  cr3, rax
+        RET
+; descriptor tables (mtrap.c builds them): a pointer to the
+; 2-byte limit and 8-byte base x_lgdt and x_lidt take
+x_lgdt: LGDT  0(rdi)
+        RET
+x_lidt: LIDT  0(rdi)
+        RET
+x_ltr:  MOVL  eax, rdi
+        LTR   rax
+        RET
+; reload cs (from the new GDT's segment 8) and the data segments (16)
+x_reload_segs:
+        PUSH  8
+        LA    rax, .Lcs
+        PUSH  rax
+        RETFQ
+.Lcs:   MOVL  eax, 16
+        MOVW  ds, rax
+        MOVW  es, rax
+        MOVW  ss, rax
+        MOVL  eax, 0
+        MOVW  fs, rax
+        MOVW  gs, rax
+        RET
+
+        .data
+        .global x_stubtab, x_stub_bad_a, x_stub_spur_a, x_gdt_ptr, x_trap_rip
+x_mbinfo: .dword 0              ; the Multiboot information, physical
+x_mbmagic: .dword 0
+x_trap_vec: .dword 0
+x_trap_err: .dword 0
+x_trap_rip: .dword 0            ; a kernel fault's rip (x_kfault)
+x_kmxcsr: .word 8064            ; 0x1f80: every SIMD exception masked
+        .word 0
+x_trap_vecs: .zero 64           ; per CPU: the vector and error of the trap it is serving
+x_trap_errs: .zero 64
+x_irq_wakes: .zero 64           ; per CPU: the IRQ vector that woke its x_wfi, 0 none
+x_tf_ptrs: .zero 64             ; per CPU (by APIC id): the frame trap entry saves into
+x_kstack_tops: .dword kstack_top
+        .zero 56                ; the rest, set as CPUs start
+; the stubs' addresses for mtrap.c, in the stub order of the text
+x_stubtab:
+        .dword x_stub0
+        .dword x_stub1
+        .dword x_stub2
+        .dword x_stub3
+        .dword x_stub4
+        .dword x_stub5
+        .dword x_stub6
+        .dword x_stub7
+        .dword x_stub8
+        .dword x_stub9
+        .dword x_stub10
+        .dword x_stub11
+        .dword x_stub12
+        .dword x_stub13
+        .dword x_stub14
+        .dword x_stub16
+        .dword x_stub17
+        .dword x_stub18
+        .dword x_stub19
+        .dword x_stub20
+        .dword x_stub32
+        .dword x_stub33
+        .dword x_stub34
+        .dword x_stub35
+        .dword x_stub36
+        .dword x_stub37
+        .dword x_stub38
+        .dword x_stub39
+        .dword x_stub40
+        .dword x_stub41
+        .dword x_stub42
+        .dword x_stub43
+        .dword x_stub44
+        .dword x_stub45
+        .dword x_stub46
+        .dword x_stub47
+        .dword x_stub48
+        .dword x_stub49
+        .dword x_stub128
+x_stub_bad_a: .dword x_stub_bad
+x_stub_spur_a: .dword x_stub_spur
+; the stub's GDT: nothing, 64-bit code, data; the pointer the stub
+; loads (its base is physical, for the 32-bit LGDT)
+x_gdt_ptr: .half 23
+        .word x_gdt-2147483648
+        .word 0
+x_gdt:  .dword 0
+        .dword 9176524045418496
+        .dword 160528697655296
+; the AP trampoline, copied to physical 0x8000 for a SIPI (mtrap.c):
+; 16-bit code (hand-encoded below; tas has no .bits16), at +0x50 its
+; GDT pointer, at +0x60 flat null/code32/data/code64 segments.
+;   fa                cli
+;   31 c0             xor ax, ax
+;   8e d8 8e c0 8e d0 mov ds, es, ss ax
+;   0f 01 16 50 80    lgdt [0x8050]
+;   66 0f 20 c0       mov eax, cr0
+;   66 83 c8 01       or eax, 1
+;   66 0f 22 c0       mov cr0, eax
+;   66 ea .... 08 00  far jmp 8:x_ap32 (physical, the .word below)
+x_ap_tramp:
+        .byte 250, 49, 192, 142, 216, 142, 192, 142, 208
+        .byte 15, 1, 22, 80, 128
+        .byte 102, 15, 32, 192, 102, 131, 200, 1, 102, 15, 34, 192
+        .byte 102, 234
+        .word x_ap32-2147483648
+        .half 8
+        .zero 46
+        .half 31
+        .word 0x8060
+        .zero 10
+        .dword 0
+        .dword 0xcf9a000000ffff
+        .dword 0xcf92000000ffff
+        .dword 9176524045418496
+x_ap_tramp_end:
+x_ap_cr3: .dword 0              ; the AP's first page table (physical)
+x_ap_stack: .dword 0            ; the AP's stack top (physical)
+x_ap_online: .dword 0           ; the AP's APIC id when it is up
+        .bss
+        .align 4096
+x_boot_pml4: .zero 4096         ; the stub's page tables (filled there)
+x_boot_pdpt: .zero 4096
+x_boot_pd0: .zero 4096
+x_boot_pd1: .zero 4096
+x_kpml4: .zero 4096             ; the kernel's own tables (pmap.c)
+x_kpdpt: .zero 4096
+x_kpd0: .zero 4096
+x_kpd1: .zero 4096
+x_kpd_mmio: .zero 4096
+        .align 16
+kstack: .zero 65536             ; the kernel stack (KSTACK_PAGES = 16)
+kstack_top:

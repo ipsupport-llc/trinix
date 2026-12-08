@@ -10,6 +10,7 @@
  * monitor on the host: trivm -N 8080:80, curl 127.0.0.1:8080/health). */
 #include <errno.h>
 #include <stdio.h>
+#include <sys/utsname.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -100,9 +101,14 @@ static void health(int c, int head)
     sscanf(proc_line("/proc/loadavg", la, sizeof la, 0), "%15s %15s %15s %31s", l1, l5, l15, procs);
     sscanf(proc_line("/proc/meminfo", mt, sizeof mt, "MemTotal"), "MemTotal: %ld", &total);
     sscanf(proc_line("/proc/meminfo", mf, sizeof mf, "MemFree"), "MemFree: %ld", &avail);
+    /* memory is in the machine's own unit: trytes on trivm, bytes elsewhere */
+    struct utsname un;
+    if (uname(&un) < 0) strcpy(un.machine, "unknown");
+    const char *unit = !strcmp(un.machine, "trivm") ? "trytes" : "bytes";
     int n = snprintf(body, sizeof body,
-        "{\"status\": \"ok\", \"uptime_s\": %s, \"load\": [%s, %s, %s], \"procs\": \"%s\", "
-        "\"mem_total_trytes\": %ld, \"mem_free_trytes\": %ld}\n", u0, l1, l5, l15, procs, total, avail);
+        "{\"status\": \"ok\", \"machine\": \"%s\", \"uptime_s\": %s, \"load\": [%s, %s, %s], "
+        "\"procs\": \"%s\", \"mem_total\": %ld, \"mem_free\": %ld, \"mem_unit\": \"%s\"}\n",
+        un.machine, u0, l1, l5, l15, procs, total, avail, unit);
     reply(c, 200, "OK", "application/json", n);
     if (!head) writeall(c, body, n);
 }
@@ -199,7 +205,7 @@ int main(int argc, char **argv)
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
+    sa.sin_port = htons((in_port_t)port);
     if (s < 0 || bind(s, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(s, 8) < 0) {
         perror("httpd");
         return 1;

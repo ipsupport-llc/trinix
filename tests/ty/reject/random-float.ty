@@ -1,0 +1,3 @@
+# error: random.random returns a float, and Tryton v1 has no floats
+import random
+print(random.random())

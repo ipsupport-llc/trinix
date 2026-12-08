@@ -1,8 +1,12 @@
 ; sys.tas - system call stubs (numbers: docs/OS.md). Generated list;
 ; a negative kernel result becomes -1 with errno set.
         .text
-        .global _exit, _fork, __thread_start, read, _write, _open, close, _wait, execve, getpid, sbrk, msleep, dup, pipe, chdir, mkdir, unlink, _fstat, kill, uptime, poweroff, lseek, _getcwd, procinfo, setpgid, _tcsetpgrp, dup2, getppid, rename, _ioctl, link, symlink, readlink, _lstat, _time, _sigaction, __sigtramp, alarm, pause, poll, getuid, geteuid, getgid, getegid, setuid, setgid, chmod, chown, umask, _access, _waitopt, getpgid, _atbase, ftruncate, truncate, _utime, _futimens, _fchmod, klogctl, _statfs, remount, setjmp, longjmp, modalloc, modload, modunload, _socketcall, _fcntl, _setsid, getsid, setresuid, setresgid, _corelimit, _rlimit, _thread_create, _thread_exit, _futex, gettid, _guard, __cas, __casi
-        .extern __errno, __pthread_main
+        .global _exit, _fork, __thread_start, read, _write, _open, close, _wait, execve, getpid, sbrk, msleep, dup, pipe, chdir, mkdir, unlink, _fstat, kill, _tkill, _thread_cancel, _cancel_ctl, uptime, poweroff, lseek, _getcwd, procinfo, setpgid, _tcsetpgrp, dup2, getppid, rename, _ioctl, link, symlink, readlink, _lstat, _stat, _time, _sigaction, __sigtramp, alarm, pause, poll, getuid, geteuid, getgid, getegid, setuid, setgid, chmod, chown, umask, _access, _waitopt, getpgid, _atbase, ftruncate, truncate, _utime, _futimens, _fchmod, klogctl, _statfs, remount, setjmp, longjmp, modalloc, modload, modunload, _socketcall, _fcntl, _setsid, getsid, setresuid, setresgid, _corelimit, _rlimit, _thread_create, _thread_exit, _futex, gettid, _guard, __cas, __casi
+        .global _mmap, munmap, mprotect, _sigmask, _sigsuspend, _itimer, sched_yield
+        .global _waitpid, _sigaction2, jail, jail_attach, jail_get, jail_remove
+        .global chroot, _getpriority, _setpriority, mknod, flock, _fsync
+        .global _getrealtime, _setrealtime
+        .extern __errno, __sysfail, __pthread_main
 
 _exit:
         LDW   r1, 0(sp)
@@ -85,6 +89,20 @@ kill:
         LDW   r2, 3(sp)
         TRAP  18
         J     sysret
+_tkill:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  105
+        J     sysret
+_thread_cancel:
+        LDW   r1, 0(sp)
+        TRAP  106
+        J     sysret
+_cancel_ctl:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  107
+        J     sysret
 uptime:
         TRAP  19
         J     sysret
@@ -158,6 +176,20 @@ _lstat:
         LDW   r2, 3(sp)
         TRAP  33
         J     sysret
+_stat:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  102
+        J     sysret
+_getrealtime:
+        LDW   r1, 0(sp)
+        TRAP  103
+        J     sysret
+_setrealtime:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  104
+        J     sysret
 _time:
         TRAP  34
         J     sysret
@@ -169,6 +201,29 @@ _sigaction:
         J     sysret
 __sigtramp:                         ; handlers return here (sp -> signo)
         TRAP  36
+_sigaction2:                        ; sigaction(sig, act, old), 97
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  97
+        J     sysret
+jail:   LDW   r1, 0(sp)                 ; jails, 98-101 (jail.c)
+        TRAP  98
+        J     sysret
+jail_attach:
+        LDW   r1, 0(sp)
+        TRAP  99
+        J     sysret
+jail_get:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  100
+        J     sysret
+jail_remove:
+        LDW   r1, 0(sp)
+        TRAP  101
+        J     sysret
 alarm:  LDW   r1, 0(sp)
         TRAP  37
         J     sysret
@@ -295,6 +350,12 @@ _waitopt:
         LDW   r2, 3(sp)
         TRAP  55
         J     sysret
+_waitpid:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  85
+        J     sysret
 getpgid:
         LDW   r1, 0(sp)
         TRAP  56
@@ -401,6 +462,73 @@ _guard:
         LDW   r2, 3(sp)
         TRAP  75
         J     sysret
+; memory mappings (os/kernel/mmap.c); _mmap takes its six arguments in an array
+_mmap:
+        LDW   r1, 0(sp)
+        TRAP  90
+        J     sysret
+munmap:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  91
+        J     sysret
+mprotect:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  92
+        J     sysret
+; signal masks, sigsuspend, the interval timer, yield (os/kernel/sigctl.c)
+_sigmask:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  93
+        J     sysret
+_sigsuspend:
+        LDW   r1, 0(sp)
+        TRAP  94
+        J     sysret
+_itimer:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  95
+        J     sysret
+sched_yield:
+        TRAP  96
+        J     sysret
+; the root directory, nice values, device nodes and FIFOs, flock (os/kernel/sysproc.c, fifo.c, flock.c)
+chroot:
+        LDW   r1, 0(sp)
+        TRAP  77
+        J     sysret
+_getpriority:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  78
+        J     sysret
+_setpriority:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  79
+        J     sysret
+mknod:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        LDW   r3, 6(sp)
+        TRAP  80
+        J     sysret
+flock:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        TRAP  81
+        J     sysret
+; fsync(fd), -1: the whole disk (sync); the libc wrappers are in posix.c
+_fsync:
+        LDW   r1, 0(sp)
+        TRAP  82
+        J     sysret
 ; long __cas(long *p, long old, long new): the old value of *p; *p = new
 ; if it was old. The atomic of the machine; it also orders memory.
 __cas:  LDW   r2, 0(sp)
@@ -417,14 +545,14 @@ __casi: LDW   r2, 0(sp)
         RET
 
 ; a negative result: errno (per thread: __errno, os/lib/pthread.c) and -1
+; an error: __sysfail(e) sets errno, or for ECANCELED ends the thread
 sysret: CMPI  r1, 0
         B     ge, sysok
         SUB   r1, r0, r1
         PUSH  lr
         PUSH  r1
-        CALL  __errno
-        POP   r2
-        STW   r2, 0(r1)
+        CALL  __sysfail
+        POP   r1
         POP   lr
         MOVI  r1, -1
 sysok:  RET

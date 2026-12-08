@@ -264,7 +264,7 @@ void stmt(void)
     if (tok->kind == T_ID && peek()->kind == T_PUNCT && !strcmp(peek()->s, ":")) {
         goto_label(tok->s, buf, sizeof buf);
         nentries++;
-        outf("%s:", buf);
+        named_label(buf);
         next();
         next();
         if (is("}")) return;

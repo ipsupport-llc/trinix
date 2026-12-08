@@ -37,6 +37,17 @@ int tv_pk_writes_first(struct pline *p);
 int tv_pk_is_move(struct pline *p);
 int tv_pk_is_acc(char *a);
 int tv_pk_plain_reg(char *a);
+int tv_pk_reg_use(struct pline *p, char *r);
+int tv_reg_operand(struct pline *p, int k);
+int tv_pk_reads_only(struct pline *p);
+int tv_pk_add_kind(struct pline *p);
+void tv_pk_ret_wide(int wide);
+int tv_pk_live_at_end(char *r);
+int tv_pk_scratch(char *r);
+
+/* alloc.c: registers by liveness over a finished body */
+struct tv_obj { long off, size; };     /* a frame object: offset off fp, size in trytes */
+char *tv_alloc(char *body, long *n, struct tv_obj *objs, int nobj, int *saved, int *nsaved);
 
 #define LIM12 265720L                   /* a 12-trit immediate */
 #define LIM17 64570080L                 /* a 17-trit immediate */

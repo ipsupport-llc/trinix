@@ -50,5 +50,8 @@ int main(void)
     unsigned long m = 1;
     for (int i = 0; i < 31; i++) m = m * 2;
     show("pow", m);
+    /* The unsigned count cannot change a signed constant shift's type. */
+    int shift_bias = -60000000 + ((1 << 26U) >> 1U);
+    show("shift_bias", shift_bias < 0);
     return 0;
 }
