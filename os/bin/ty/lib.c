@@ -7,13 +7,16 @@
 #include "ty.h"
 
 Type t_hash = { TY_HASH, 0 };
+Type t_zobj = { TY_ZOBJ, 0 };
 int uses_crypto;
+int uses_zlib;
 Type *call_want;
 
 char *hashlib_names[] = { "sha256", "sha512", "sha1", 0 };
 char *json_names[] = { "loads", "dumps", "load", "dump", "JSONDecodeError", 0 };
 char *tryton_names[] = { "tsum", "tdot", "tmul", "tmin", "tmax", "tshl", "b27encode", "b27decode", "tbytes_read",
-    "tbytes_write", "ed25519_verify", 0 };
+    "tbytes_write", "ed25519_verify", "monotonic_ms", "sleep_ms", 0 };
+char *zlib_names[] = { "compress", "decompress", "decompressobj", "error", 0 };
 
 static int args(Node *n, Op *ops, int lo, int hi, char *f)
 {
@@ -66,11 +69,66 @@ Type *hash_attr(Node *n, Op *ops, Buf *o)
     return 0;
 }
 
+/* zlib.compress(data, level), zlib.decompress(data), zlib.decompressobj():
+ * the gzip port's zlib (ports/gzip/tyzlib.c, in libz.a) */
+Type *z_call(char *f, Node *n, Buf *o)
+{
+    Op ops[2];
+    if (!strcmp(f, "compress")) {
+        int na = args(n, ops, 1, 2, f);
+        need(n, ops[0].t, T_BYTES, f);
+        if (na == 2) need(n, ops[1].t, T_INT, f);
+        callf(o, na == 2 ? "ty_zcomp(%0, %1)" : "ty_zcomp(%0, -1)", ops, na);
+        return T_BYTES;
+    }
+    if (!strcmp(f, "decompress")) {
+        args(n, ops, 1, 1, f);
+        need(n, ops[0].t, T_BYTES, f);
+        callf(o, "ty_zdecomp(%0)", ops, 1);
+        return T_BYTES;
+    }
+    args(n, ops, 0, 0, f);
+    bput(o, "ty_znew()");
+    return T_ZOBJ;
+}
+
+Type *z_method(Node *n, Op *ops, Buf *o)
+{
+    char *m = n->a->s;
+    if (!strcmp(m, "decompress")) {
+        args(n, ops + 1, 1, 1, m);
+        need(n, ops[1].t, T_BYTES, m);
+        callf(o, "ty_zdo(%0, %1)", ops, 2);
+        return T_BYTES;
+    }
+    err(n->line, "a zlib decompressor has decompress() in Tryton v1, not %s()", m);
+    return 0;
+}
+
+Type *z_attr(Node *n, Op *ops, Buf *o)
+{
+    if (!strcmp(n->s, "unused_data")) { callf(o, "ty_zunused(%0)", ops, 1); return T_BYTES; }
+    if (!strcmp(n->s, "eof")) { callf(o, "ty_zeof(%0)", ops, 1); return T_BOOL; }
+    err(n->line, "a zlib decompressor has unused_data and eof in Tryton v1, not '%s'", n->s);
+    return 0;
+}
+
 /* tryton.f(...): the ternary builtins, base 27, the byte view */
 Type *tryton_call(char *f, Node *n, Buf *o)
 {
     Op ops[2];
     if (f[0] == 't' && strncmp(f, "tbytes", 6)) return builtin(n, f, o, 0);
+    if (!strcmp(f, "monotonic_ms")) {
+        args(n, ops, 0, 0, f);
+        bput(o, "ty_monotonic_ms()");
+        return T_INT;
+    }
+    if (!strcmp(f, "sleep_ms")) {
+        args(n, ops, 1, 1, f);
+        need(n, ops[0].t, T_INT, f);
+        callf(o, "ty_sleep_ms(%0)", ops, 1);
+        return T_NONE;
+    }
     if (!strcmp(f, "b27encode")) {
         args(n, ops, 1, 1, f);
         need(n, ops[0].t, T_BYTES, f);

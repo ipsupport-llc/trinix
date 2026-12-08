@@ -1,0 +1,23 @@
+# trinix build of iperf3 3.22.1 (TRINIX.md): one program from upstream's
+# src/ unchanged but for what TRINIX.md lists; iperf3.c includes main.c.
+iperf3_PROGS = iperf3
+iperf3_MAN = iperf3.1
+$(OSO)/ports/iperf3/%.tas: TRC += -D__trinix__ -I ports/iperf3
+iperf3_LIBSRC = cjson.c \
+	dscp.c \
+	iperf_api.c \
+	iperf_auth.c \
+	iperf_client_api.c \
+	iperf_error.c \
+	iperf_locale.c \
+	iperf_pthread.c \
+	iperf_sctp.c \
+	iperf_server_api.c \
+	iperf_tcp.c \
+	iperf_time.c \
+	iperf_udp.c \
+	iperf_util.c \
+	net.c \
+	tcp_info.c \
+	timer.c \
+	units.c

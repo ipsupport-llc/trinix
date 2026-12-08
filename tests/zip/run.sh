@@ -31,7 +31,7 @@ out/tfs putb $D $W/host.gz /tmp/host.gz
 out/tfs putb $D $W/host.bz2 /tmp/host.bz2
 out/tfs putb $D $W/r.gz /tmp/r.gz
 out/tfs putb $D $W/r.bz2 /tmp/r.bz2
-got=$(timeout 600 out/trivm -d $D out/bios.trx 2>&1 <<'EOS'
+got=$(timeout -k 10 600 out/trivm -d $D out/bios.trx 2>&1 <<'EOS'
 cd /tmp
 gzip -k t.txt && gzip -t t.txt.gz && echo GZ-MADE
 bzip2 -k t.txt && bzip2 -t t.txt.bz2 && echo BZ-MADE

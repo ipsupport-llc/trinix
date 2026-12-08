@@ -1,0 +1,12 @@
+# /root/.profile for the x86smp suite: run by the autologin shell.
+# The smp suite's checks (tests/smp/run.sh): nproc says 4 and every
+# CPU runs user code (the per-CPU lines of /proc/stat), while six
+# spinners keep the CPUs busy.
+echo SMP-START
+echo online=$(dmesg | grep -c 'hart online')
+echo nproc=$(nproc)
+spin A 3 & spin B 3 & spin C 3 & spin D 3 & spin E 3 & spin F 3
+wait
+grep '^cpu[0-9]' /proc/stat
+echo SMP-DONE
+poweroff

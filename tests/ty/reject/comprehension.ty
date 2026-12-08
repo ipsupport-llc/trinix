@@ -1,2 +1,0 @@
-# error: list comprehensions are not in Tryton v1
-xs = [i for i in range(3)]

@@ -11,8 +11,32 @@
         one, from a file or a URL (by default this release's image:
         $env:TRINIX_DOWNLOADS\VERSION\FILE, https://trinixos.com/get); from a URL the SHA256SUMS beside it,
         when there is one, must name it with the same SHA-256.
+    trinix grow [-Machine M] [-Inodes N] [-Blocks N]
+        makes the disk bigger, its files kept: more inodes (by default as
+        many as a new disk has, 19683 on trivm, 16384 on riscv64; older
+        disks have 2187 or 4096) and, with -Blocks, more blocks. With
+        trinix shut down; the disk is grown in a copy that then takes its
+        place, so an interrupted grow leaves it as it was.
     trinix where [-Machine M]
         the emulator, the firmware and the disk this would use.
+    trinix clean [-Yes] [-OldDisks]
+        what can go, and the room it takes: earlier releases beside this
+        one (PREFIX\VERSION, all but this one and the one
+        PREFIX\bin\trinix.cmd runs) and copies an interrupted grow left
+        (disk.img.grow); with -OldDisks also the disks set aside as
+        disk.img.old (a file system an older trinix wrote: your files may
+        be on them). It only lists; -Yes removes. This release and the
+        disks in use are never touched.
+    trinix update [-Version V]
+        the newest release of the emulator and this launcher
+        ($env:TRINIX_MIRROR/dist/latest, https://mirror.trinixos.com; or
+        V), when it is newer than this one (X.Y.Z-rc.N < X.Y.Z <
+        X.Y.Z+1): fetched through $env:TRINIX_DOWNLOADS, checked against
+        SHA256SUMS as the installer checks it, and put beside this one,
+        which stays, as the installer does (PREFIX\VERSION, then
+        PREFIX\bin\trinix.cmd runs it). A launcher the installer did not
+        put there (an unpacked archive) only says what is new. The disks
+        stay; inside trinix, `sysupdate` updates the base.
 
     The emulator (trivm.exe) and the firmware (bios.trx for trivm,
     bios.elf for riscv64; beside this script or in firmware\) come with
@@ -23,22 +47,106 @@
     Written for Windows PowerShell 5.1, which every Windows 10 and 11 has.
 #>
 param(
-    [Parameter(Position = 0)][ValidateSet('run', 'init', 'where', 'help')][string]$Command = 'run',
+    [Parameter(Position = 0)][ValidateSet('run', 'init', 'where', 'update', 'grow', 'clean', 'help')][string]$Command = 'run',
     [ValidateSet('trivm', 'riscv64')][string]$Machine = 'trivm',
     [int]$Cpus = 4,
     [switch]$NoNet,
     [string[]]$Forward = @(),
     [string]$Disk = '',
     [string]$From = '',
-    [switch]$Force
+    [switch]$Force,
+    [string]$Version = '',
+    [long]$Inodes = 0,
+    [long]$Blocks = 0,
+    [switch]$Yes,
+    [switch]$OldDisks
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'      # Invoke-WebRequest is far slower with its progress bar
+# Windows PowerShell 5.1 may offer only TLS 1.0 by default; the mirror wants 1.2
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 function Fail([string]$Message) {
     [Console]::Error.WriteLine("trinix: $Message")
     exit 1
 }
+
+#--- shared: the same text in install.ps1 and trinix.ps1, but for the indent (tests/launcher checks) ---
+$site = if ($env:TRINIX_DOWNLOADS) { $env:TRINIX_DOWNLOADS.TrimEnd('/') } else { 'https://trinixos.com/get' }
+$mirror = if ($env:TRINIX_MIRROR) { $env:TRINIX_MIRROR.TrimEnd('/') } else { 'https://mirror.trinixos.com' }
+
+function Say([string]$m) { [Console]::Error.WriteLine("trinix: $m") }
+
+function Fetch([string]$url, [string]$file) {
+    try { Invoke-WebRequest -UseBasicParsing -UserAgent 'trinix-install' -Uri $url -OutFile $file }
+    catch { Fail "cannot fetch $url ($($_.Exception.Message))" }
+}
+
+# the build for this machine: x86_64 or arm64
+function Get-HostArch {
+    $a = switch ($env:PROCESSOR_ARCHITECTURE) {
+        'AMD64' { 'x86_64' }
+        'ARM64' { 'arm64' }
+        default { Fail "no trinix build for $($env:PROCESSOR_ARCHITECTURE)" }
+    }
+    # an x64 PowerShell on ARM64 Windows says AMD64: the machine says what it is
+    if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { $a = 'arm64' }
+    return $a
+}
+
+# $ver, the newest release when it is empty
+function Get-ReleaseVersion([string]$ver, [string]$tmp) {
+    if (-not $ver) {
+        $f = Join-Path $tmp 'latest'
+        Fetch "$mirror/dist/latest" $f
+        $ver = (Get-Content -Raw -LiteralPath $f).Trim()
+    }
+    if ($ver -notmatch '^\d+\.\d+\.\d+(-rc\.\d+)?$') { Fail "not a version: $ver" }
+    return $ver
+}
+
+# release $ver for windows-$arch into $tmp, checked against SHA256SUMS: its path
+function Get-Release([string]$ver, [string]$arch, [string]$tmp) {
+    $name = "trinix-$ver-windows-$arch"
+    $sums = Join-Path $tmp 'SHA256SUMS'
+    Fetch "$mirror/dist/$ver/SHA256SUMS" $sums
+    Say "the release's signature NOT checked (no minisign here): the archive is checked against SHA256SUMS from the same server"
+    $want = $null
+    foreach ($line in Get-Content -LiteralPath $sums) {
+        $f = $line -split '\s+', 2
+        if ($f.Count -eq 2 -and ($f[1] -eq "$name.zip" -or $f[1] -eq "*$name.zip")) { $want = $f[0].ToLower() }
+    }
+    if (-not $want) { Fail "$name.zip is not in the release's SHA256SUMS" }
+    $zip = Join-Path $tmp "$name.zip"
+    Fetch "$site/$ver/$name.zip" $zip
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
+    if ($got -ne $want) { Fail "$name.zip does not match SHA256SUMS: not installing" }
+    Say "SHA-256 checked against SHA256SUMS"
+    return $zip
+}
+
+# unpack it into $prefix\$ver and point bin\trinix.cmd at its launcher: that folder
+function Install-Release([string]$zip, [string]$ver, [string]$prefix) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($zip)
+    $bin = Join-Path $prefix 'bin'
+    $dest = Join-Path $prefix $ver
+    $new = "$dest.new"
+    New-Item -ItemType Directory -Force -Path $prefix, $bin | Out-Null
+    if (Test-Path -LiteralPath $new) { Remove-Item -Recurse -Force -LiteralPath $new }
+    Expand-Archive -LiteralPath $zip -DestinationPath $new
+    if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $new $name) 'trinix.ps1'))) { Fail "the archive has no launcher" }
+    if (Test-Path -LiteralPath $dest) { Remove-Item -Recurse -Force -LiteralPath $dest }
+    Move-Item -LiteralPath (Join-Path $new $name) -Destination $dest
+    Remove-Item -Recurse -Force -LiteralPath $new
+    # bin\trinix.cmd: the current release's launcher, whatever the execution
+    # policy; one line, so a cmd.exe that runs `trinix update` reads no more
+    # of the file once it is rewritten
+    $ps1 = Join-Path $dest 'trinix.ps1'
+    $cmd = "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps1`" %* & exit /b`r`n"
+    [IO.File]::WriteAllText((Join-Path $bin 'trinix.cmd'), $cmd, [Text.Encoding]::ASCII)
+    return $dest
+}
+#--- end of the shared part ---
 
 $Here = $PSScriptRoot
 $Data = Join-Path $env:LOCALAPPDATA 'trinix'
@@ -128,8 +236,7 @@ function Invoke-Init {
         $vf = Join-Path $Here 'VERSION'
         if (-not $From -and (Test-Path -LiteralPath $vf)) {      # this release's image on the mirror
             $v = (Get-Content -LiteralPath $vf -TotalCount 1).Trim()
-            $base = if ($env:TRINIX_DOWNLOADS) { $env:TRINIX_DOWNLOADS.TrimEnd('/') } else { 'https://trinixos.com/get' }
-            $From = "$base/$v/trinix-$v-$Machine.img.gz"
+            $From = "$site/$v/trinix-$v-$Machine.img.gz"
         }
         if (-not $From) { Fail "no image to start from: give -From FILE or URL (releases: https://trinixos.com)" }
     }
@@ -161,6 +268,61 @@ function Invoke-Init {
     Write-Host "trinix: $Machine disk ready: $target"
 }
 
+# --- update: a newer release of the emulator and this launcher ---
+
+# release $A after release $B? (X.Y.Z-rc.N < X.Y.Z < X.Y.Z+1)
+function Test-Newer([string]$A, [string]$B) {
+    $ka = Get-VersionKey $A
+    $kb = Get-VersionKey $B
+    for ($i = 0; $i -lt 4; $i++) {
+        if ($ka[$i] -ne $kb[$i]) { return ($ka[$i] -gt $kb[$i]) }
+    }
+    return $false
+}
+
+function Get-VersionKey([string]$V) {
+    if ($V -notmatch '^(\d+)\.(\d+)\.(\d+)(-rc\.(\d+))?$') { Fail "not a version: $V" }
+    $rc = [long]::MaxValue
+    if ($Matches[5]) { $rc = [long]$Matches[5] }
+    return @([long]$Matches[1], [long]$Matches[2], [long]$Matches[3], $rc)
+}
+
+function Invoke-Update {
+    $vf = Join-Path $Here 'VERSION'
+    if (-not (Test-Path -LiteralPath $vf)) { Fail "no VERSION beside ${PSCommandPath}: not a release's launcher" }
+    $cur = (Get-Content -LiteralPath $vf -TotalCount 1).Trim()
+    $null = Get-VersionKey $cur
+    $arch = Get-HostArch
+    $base = "your disks stay as they are ($Data); inside trinix, sysupdate updates the base"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("trinix-update-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $ver = Get-ReleaseVersion $Version $tmp
+        if (-not (Test-Newer $ver $cur)) {
+            if ($Version) { Say "$ver is not newer than this trinix, ${cur}: nothing to do" }
+            else { Say "trinix $cur is the newest release" }
+            Say $base
+            return
+        }
+        # the installer's layout: PREFIX\VERSION\trinix.ps1, PREFIX\bin\trinix.cmd
+        $prefix = Split-Path -Parent $Here
+        if ((Split-Path -Leaf $Here) -ne $cur -or
+            -not (Test-Path -LiteralPath (Join-Path (Join-Path $prefix 'bin') 'trinix.cmd'))) {
+            Say "trinix $ver is out (this is $cur, in $Here, which the installer did not put there): nothing changed"
+            Say "to update, run the installer (irm https://trinixos.com/install.ps1 | iex), or unpack trinix-$ver-windows-$arch.zip from https://trinixos.com/download/"
+            Say $base
+            return
+        }
+        Say "updating trinix $cur to $ver for windows-$arch"
+        $zip = Get-Release $ver $arch $tmp
+        $dest = Install-Release $zip $ver $prefix
+        Say "installed in $dest, now run by $(Join-Path (Join-Path $prefix 'bin') 'trinix.cmd'); $cur stays in $Here"
+        Say $base
+    } finally {
+        Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
+}
+
 # --- run ---
 
 function Invoke-Run {
@@ -170,8 +332,17 @@ function Invoke-Run {
     if (-not (Test-Path -LiteralPath $target)) { Fail "no disk at ${target}: trinix init -Machine $Machine -From FILE|URL first" }
     $emu = Get-Emulator
     $fw = Get-Firmware
+    # a disk of a trinix before 0.1.0-rc.22 (names of up to 23) is not read
+    # by this one: kept aside, a new one is made from the release's image
+    & $emu tfs ls $target / *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Move-Item -LiteralPath $target -Destination "$target.old" -Force
+        Say "$target has the file system of an older trinix; it is $target.old now"
+        Invoke-Init
+    }
     $a = @()
     if ($Machine -eq 'riscv64') { $a += @('-m', 'rv64', '--no-host-calls') }
+    if ($Machine -eq 'trivm') { $a += @('-m', '387420489') }   # 3^18 trytes of RAM: three times the bare emulator's default
     $a += @('-c', "$Cpus")
     if (-not $NoNet) { $a += '-n' }
     foreach ($f in $Forward) {
@@ -185,9 +356,88 @@ function Invoke-Run {
     exit $LASTEXITCODE
 }
 
+# --- grow: more inodes (and blocks) for a disk, in a copy ---
+
+function Invoke-Grow {
+    $target = Get-DiskPath
+    if (-not (Test-Path -LiteralPath $target)) { Fail "no disk at ${target}: trinix init -Machine $Machine first" }
+    $n = if ($Inodes -gt 0) { $Inodes } elseif ($Machine -eq 'riscv64') { 16384 } else { 19683 }
+    $busy = Get-CimInstance Win32_Process -Filter "Name = 'trivm.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($target) }
+    if ($busy) { Fail "trinix is running on ${target}: shut it down first (shutdown inside)" }
+    $emu = Get-Emulator
+    $copy = "$target.grow"
+    Say "growing $target (a copy first)"
+    Copy-Item -LiteralPath $target -Destination $copy -Force
+    & $emu tfs grow $copy "$Blocks" "$n"
+    $ok = $LASTEXITCODE -eq 0
+    if ($ok) { & $emu tfs fsck $copy | Out-Null; $ok = $LASTEXITCODE -eq 0 }
+    if (-not $ok) {
+        Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+        Fail "the grow failed: $target is as it was"
+    }
+    Move-Item -LiteralPath $copy -Destination $target -Force
+    Say "${target}: $(& $emu tfs fsck $target | Select-Object -Last 1)"
+}
+
+function Invoke-Clean {
+    $list = @()
+    $vf = Join-Path $Here 'VERSION'
+    $prefix = Split-Path -Parent $Here
+    $cmdf = Join-Path (Join-Path $prefix 'bin') 'trinix.cmd'
+    if ((Test-Path -LiteralPath $vf) -and (Test-Path -LiteralPath $cmdf)) {
+        $cur = (Get-Content -LiteralPath $vf -TotalCount 1).Trim()
+        $runs = Get-Content -LiteralPath $cmdf -Raw
+        foreach ($v in Get-ChildItem -LiteralPath $prefix -Directory) {
+            $n = $v.Name
+            if ($n -notmatch '^\d+\.\d+\.\d+(-rc\.\d+)?(\.new)?$') { continue }
+            if ($n -eq $cur -or $v.FullName -eq $Here -or $runs.Contains("\$n\")) { continue }
+            $list += $v.FullName
+        }
+    }
+    $disks = @((Join-Path (Join-Path $Data 'trivm') 'disk.img'), (Join-Path (Join-Path $Data 'riscv64') 'disk.img'), (Get-DiskPath))
+    foreach ($d in $disks) {
+        $more = @("$d.grow")
+        if ($OldDisks) { $more += "$d.old" }
+        foreach ($x in $more) {
+            if ((Test-Path -LiteralPath $x -PathType Leaf) -and ($list -notcontains $x)) { $list += $x }
+        }
+    }
+    $kept = @()
+    if (-not $OldDisks) {
+        foreach ($m in 'trivm', 'riscv64') {
+            $o = (Join-Path (Join-Path $Data $m) 'disk.img') + '.old'
+            if (Test-Path -LiteralPath $o -PathType Leaf) { $kept += "$o ($([math]::Ceiling((Get-Item -LiteralPath $o).Length / 1MB)) MB)" }
+        }
+    }
+    $keptNote = "kept, as your files may be on them: $($kept -join ', '); -OldDisks removes them too"
+    if ($list.Count -eq 0) {
+        Say 'nothing to clean'
+        if ($kept.Count -gt 0) { Say $keptNote }
+        return
+    }
+    $total = 0
+    foreach ($x in $list) {
+        $k = (Get-ChildItem -LiteralPath $x -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if (-not $k) { $k = (Get-Item -LiteralPath $x).Length }
+        $total += $k
+        Write-Host ('{0,8} MB  {1}' -f [math]::Ceiling($k / 1MB), $x)
+    }
+    if (-not $Yes) {
+        Say "$([math]::Ceiling($total / 1MB)) MB in all; trinix clean -Yes removes them"
+        if ($kept.Count -gt 0) { Say $keptNote }
+        return
+    }
+    foreach ($x in $list) { Remove-Item -LiteralPath $x -Recurse -Force }
+    Say "removed, $([math]::Ceiling($total / 1MB)) MB"
+}
+
 switch ($Command) {
     'run'   { Invoke-Run }
+    'clean' { Invoke-Clean }
+    'grow'  { Invoke-Grow }
     'init'  { Invoke-Init }
+    'update' { Invoke-Update }
     'where' {
         Write-Host "emulator: $(Get-Emulator)"
         Write-Host "firmware: $(Get-Firmware)"

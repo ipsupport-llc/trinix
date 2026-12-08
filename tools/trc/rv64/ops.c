@@ -47,13 +47,23 @@ void rv_li(int r, struct cval *c)
     emit("LI %s, %s", rn(r), buf);
 }
 
-/* ---- spills: a slot per nesting depth, allocated as first used ---- */
+/* ---- temporaries: an operand waiting while the other is computed ----
+ *
+ * The first RV_TREGS of them wait in t3..t5, the rest in the frame's
+ * spill slots, one per nesting depth, allocated as first used. A call
+ * keeps the waiting registers in slots of their own around its CALL
+ * (rv_call_saves/rv_call_restores): t registers are the callee's to
+ * clobber. Before, every one went through memory, a store and a load
+ * per binary operator whose right side was no variable or constant. */
 
-int rv_depth;
-static long slots[256];
-static int nslots;
+#define RV_TREGS 3
+int rv_depth;                       /* spill slots in use */
+static long slots[256], tsave[RV_TREGS];
+static int nslots, ntsave, treg;    /* treg: temporaries held in t3.. */
+static char inreg[512];             /* each pending push: in a register? */
+static int npush;
 
-void rv_spill_reset(void) { rv_depth = 0; nslots = 0; }
+void rv_spill_reset(void) { rv_depth = 0; nslots = 0; ntsave = 0; treg = 0; npush = 0; }
 
 long rv_spill_slot(int depth)
 {
@@ -62,8 +72,38 @@ long rv_spill_slot(int depth)
     return slots[depth];
 }
 
-void rv_push(int r) { rv_mem("SD", r, rv_spill_slot(rv_depth++), RS0); }
-void rv_pop(int r) { rv_mem("LD", r, rv_spill_slot(--rv_depth), RS0); }
+void rv_push(int r)
+{
+    if (npush >= 512) fatal("expression nested too deep", 0);
+    if (treg < RV_TREGS) {
+        emit("MV %s, %s", rn(RT3 + treg++), rn(r));
+        inreg[npush++] = 1;
+        return;
+    }
+    rv_mem("SD", r, rv_spill_slot(rv_depth++), RS0);
+    inreg[npush++] = 0;
+}
+
+void rv_pop(int r)
+{
+    if (inreg[--npush]) { treg--; emit("MV %s, %s", rn(r), rn(RT3 + treg)); return; }
+    rv_mem("LD", r, rv_spill_slot(--rv_depth), RS0);
+}
+
+/* a call's own arguments: always in spill slots, which rv_call reads
+ * by depth and releases by resetting rv_depth */
+void rv_push_mem(int r) { rv_mem("SD", r, rv_spill_slot(rv_depth++), RS0); }
+
+void rv_call_saves(void)
+{
+    while (ntsave < treg) tsave[ntsave++] = rv_temp(8);
+    for (int i = 0; i < treg; i++) rv_mem("SD", RT3 + i, tsave[i], RS0);
+}
+
+void rv_call_restores(void)
+{
+    for (int i = 0; i < treg; i++) rv_mem("LD", RT3 + i, tsave[i], RS0);
+}
 
 /* ---- types ---- */
 
@@ -151,14 +191,14 @@ void rv_copy(long size, long align)
         int l = new_label();
         emit("MV t1, a0");
         emit("MV t2, a1");
-        emit("LI t3, %ld", size);
-        emit("ADD t3, t3, a0");
+        emit("LI t6, %ld", size);                 /* t3..t5 may hold an expression's temporaries */
+        emit("ADD t6, t6, a0");
         label(l);
         emit("%s t0, 0(t1)", ld);
         emit("%s t0, 0(t2)", st);
         emit("ADDI t1, t1, %ld", u);
         emit("ADDI t2, t2, %ld", u);
-        emit("BLTU t1, t3, .L%d", l);
+        emit("BLTU t1, t6, .L%d", l);
     }
     emit("MV a0, a1");
 }
@@ -206,6 +246,45 @@ static char *opname(int op, int w, int uns)
 
 /* a0 = a0 op b: a0 holds the left operand in type ot already; for a
  * comparison the result is 0 or 1 (uns: unsigned order) */
+/* a0 = a0 op v, v = 2^k: a shift or a mask, not MUL, DIV or REM. A
+ * signed quotient rounds toward zero: a negative dividend first gets
+ * v - 1 added (its sign spread to k ones, t0); a signed remainder is
+ * what the quotient times v leaves */
+/* k when v is 2^k (k < 63), else -1; by multiplication, as trc's own
+ * source has no bit operations (tritwise on trivm) */
+static int log2_exact(long v)
+{
+    long p = 1;
+    int k = 0;
+    while (p < v && k < 62) { p = p * 2; k++; }
+    return p == v ? k : -1;
+}
+
+static void pow2(int op, int w, int uns, long v)
+{
+    int k = log2_exact(v), bits = w ? 32 : 64;
+    char *W = w ? "W" : "";
+    if (op == OP_MUL) { emit("SLLI%s a0, a0, %d", W, k); return; }
+    if (uns) {
+        if (op == OP_DIV) { emit("SRLI%s a0, a0, %d", W, k); return; }
+        if (fits12(v - 1)) { emit("ANDI a0, a0, %ld", v - 1); return; }
+        emit("SLLI a0, a0, %d", 64 - k);                         /* the low k bits, zero-extended */
+        emit("SRLI a0, a0, %d", 64 - k);
+        return;
+    }
+    emit("SRAI%s t0, a0, %d", W, bits - 1);
+    emit("SRLI%s t0, t0, %d", W, bits - k);
+    if (op == OP_DIV) {
+        emit("ADD%s a0, a0, t0", W);
+        emit("SRAI%s a0, a0, %d", W, k);
+        return;
+    }
+    emit("ADD%s t0, a0, t0", W);
+    emit("SRAI%s t0, t0, %d", W, k);
+    emit("SLLI%s t0, t0, %d", W, k);
+    emit("SUB%s a0, a0, t0", W);
+}
+
 void rv_binop(int op, struct type *ot, int uns, struct node *b)
 {
     int w = rv_size(ot) == 4;
@@ -231,6 +310,10 @@ void rv_binop(int op, struct type *ot, int uns, struct node *b)
         } else if (op == OP_LT && fits12(v)) {
             emit("SLTI%s a0, a0, %ld", uns ? "U" : "", v);
             return;
+        } else if ((op == OP_MUL || op == OP_DIV || op == OP_MOD) && v > 1 && log2_exact(v) > 0 &&
+                   log2_exact(v) < (w ? 31 : 62)) {
+            pow2(op, w, uns, v);
+            return;
         }
     }
     if (rv_simple(b)) {
@@ -243,6 +326,13 @@ void rv_binop(int op, struct type *ot, int uns, struct node *b)
         emit("MV a1, a0");
         rv_pop(RA0);
     }
+    rv_binop_ab(op, ot, uns);
+}
+
+/* a0 = a0 op a1, both already of type ot */
+void rv_binop_ab(int op, struct type *ot, int uns)
+{
+    int w = rv_size(ot) == 4;
     char *sl = uns ? "SLTU" : "SLT";
     switch (op) {
     case OP_EQ: emit("XOR a0, a0, a1"); emit("SEQZ a0, a0"); return;

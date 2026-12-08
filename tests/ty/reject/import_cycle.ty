@@ -1,0 +1,2 @@
+# error: circular import: cyclea -> cycleb -> cyclea
+import cyclea

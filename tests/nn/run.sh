@@ -6,7 +6,7 @@ fail=0
 D=out/test-nn.img
 sh os/mkdisk.sh $D >/dev/null
 out/tfs put $D tests/lib/autologin /etc/autologin
-got=$(timeout 300 out/trivm -d $D out/bios.trx 2>&1 <<'EOS'
+got=$(timeout -k 10 300 out/trivm -d $D out/bios.trx 2>&1 <<'EOS'
 tnn /var/db/nn/digits.tnn /var/db/nn/digits-test.txt
 tnn /var/db/nn/digits.tnn /var/db/nn/digits-test.txt -show 3
 shutdown 0

@@ -87,6 +87,27 @@ static struct KeyMap keymap[] = {
     { 0, "\033[H", meta('h') },     { 0, "\033[F", meta('e') },
     /* Esc Enter (Alt-Enter) puts the file name into the command line, as in mc */
     { 0, "\033\r", cntrl('J') },   { 0, "\033\n", cntrl('J') },
+    /* Backspace is DEL on some terminals and ^H on others, whatever kb says
+     * (screen's termcap says ^H, the Mac's Terminal sends DEL): both */
+    { 0, "\177", meta('b') },      { 0, "\b", meta('b') },
+    /* and the keys as xterm, screen, the Linux console and rxvt send
+     * them, whatever the termcap in use names (screen's lacks several):
+     * Delete, Insert, Home and End (three spellings), PgUp, PgDn, the
+     * arrows in keypad mode, F1-F10 (ESC O and ESC [ forms) */
+    { 0, "\033[3~", cntrl('G') },  { 0, "\033[2~", cntrl('T') },
+    { 0, "\033[1~", meta('h') },   { 0, "\033[4~", meta('e') },
+    { 0, "\033[7~", meta('h') },   { 0, "\033[8~", meta('e') },
+    { 0, "\033OH", meta('h') },    { 0, "\033OF", meta('e') },
+    { 0, "\033[5~", meta('p') },   { 0, "\033[6~", meta('n') },
+    { 0, "\033OA", meta('u') },    { 0, "\033OB", meta('d') },
+    { 0, "\033OC", meta('r') },    { 0, "\033OD", meta('l') },
+    { 0, "\033OP", meta('A') },    { 0, "\033OQ", meta('B') },
+    { 0, "\033OR", meta('C') },    { 0, "\033OS", meta('D') },
+    { 0, "\033[11~", meta('A') },  { 0, "\033[12~", meta('B') },
+    { 0, "\033[13~", meta('C') },  { 0, "\033[14~", meta('D') },
+    { 0, "\033[15~", meta('E') },  { 0, "\033[17~", meta('F') },
+    { 0, "\033[18~", meta('G') },  { 0, "\033[19~", meta('H') },
+    { 0, "\033[20~", meta('I') },  { 0, "\033[21~", meta('J') },
 #endif
     { 0, "\033\033", cntrl('C') }, { 0, 0, 0 },
 };
@@ -564,9 +585,25 @@ static void execute()
         }
         break;
     case S_IFREG:
-        if (file->execable)
-            strcpy(command, file->name);
-        else
+        if (file->execable) {
+            /* trinix: ./NAME, as PATH has no "."; quoted when the shell
+             * would split or expand it */
+            char *q = command;
+            int plain = name[strcspn(name, " \t\n'\"\\$`;&|<>()*?[]{}~#!")] == 0;
+            strcpy(q, "./");
+            q += 2;
+            if (plain)
+                strcpy(q, name);
+            else {
+                *q++ = '\'';
+                for (char *p = name; *p && q < command + CMDLEN - 6; p++) {
+                    if (*p == '\'') { strcpy(q, "'\\''"); q += 4; }
+                    else *q++ = *p;
+                }
+                *q++ = '\'';
+                *q = 0;
+            }
+        } else
             excommand(command, file->name);
         cpos = strlen(command);
         if (!command[0])

@@ -278,6 +278,7 @@ long ty_socksend(TySock *s, unsigned char *buf, long n)
 {
     ready(live(s), POLLOUT);
     long r = send((int)s->fd, buf, n, MSG_NOSIGNAL);
+    ty_check_interrupt();                        /* a Ctrl-C (term.interrupts) while it waited */
     if (r < 0) oserr();
     return r;
 }
@@ -286,6 +287,7 @@ long ty_sockrecv(TySock *s, unsigned char *buf, long n)
 {
     ready(live(s), POLLIN);
     long r = recv((int)s->fd, buf, n, 0);
+    ty_check_interrupt();                        /* even when the wait ended as an empty read */
     if (r < 0) oserr();
     if (s->family == AF_UNIX) {                  /* trytes: only bytes may come into a bytes */
         TyBytes b;

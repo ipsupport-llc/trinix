@@ -1,0 +1,5 @@
+# OpenDoas with shadow authentication. The package installs src/doas.
+doas_PROGS = src/doas
+doas_LIBSRC = src/conf.c src/env.c src/shadow.c src/timestamp.c src/compat.c \
+	src/readpassphrase.c src/reallocarray.c src/strtonum.c \
+	src/strlcpy.c src/strlcat.c src/execvpe.c src/explicit_bzero.c

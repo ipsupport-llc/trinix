@@ -26,14 +26,19 @@ struct sockaddr_storage { sa_family_t ss_family; char ss_data[124]; };   /* sock
 #define SOCK_CLOEXEC 0
 #define SOL_SOCKET 1
 #define SO_REUSEADDR 2
-#define SO_ERROR 4
+#define SO_TYPE 3                       /* get: SOCK_STREAM, SOCK_DGRAM, SOCK_RAW */
+#define SO_ERROR 4                      /* get: the pending error (a connect's), then 0 */
 #define SO_BROADCAST 6
-#define SO_KEEPALIVE 9
+#define SO_SNDBUF 7                     /* the send buffer's size in bytes */
+#define SO_RCVBUF 8                     /* the receive buffer's size in bytes */
+#define SO_KEEPALIVE 9                  /* TCP keepalive probes (netinet/tcp.h's TCP_KEEP*) */
 #define SO_LINGER 13
 #define SO_PEERCRED 17
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
+#define SO_ACCEPTCONN 30                /* get: 1 for a listening socket */
 #define MSG_PEEK 2
+#define MSG_TRUNC 32                    /* recv on a datagram socket: its whole length, though cut */
 #define MSG_DONTWAIT 64
 #define MSG_NOSIGNAL 16384
 #define SHUT_RD 0

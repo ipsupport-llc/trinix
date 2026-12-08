@@ -8,6 +8,8 @@
 #include "arch/null/stdint.h"
 #elif defined(__riscv)
 #include "arch/riscv64/stdint.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/stdint.h"
 #else
 #error "trinix: unknown machine"
 #endif

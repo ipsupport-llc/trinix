@@ -9,7 +9,11 @@
  */
 #include "trc.h"
 
-struct ilist { struct item *v; int n, cap; };
+struct ilist {
+    struct item *v;
+    int n, cap;
+    struct node *pending;              /* first expression in an elided aggregate */
+};
 
 static void add(struct ilist *L, long off, struct type *ty, struct node *e)
 {
@@ -75,8 +79,8 @@ static void designated(struct type *t, long off, struct ilist *L)
 static long array_body(struct type *t, long off, struct ilist *L, int brace)
 {
     long idx = 0, max = 0, es = t->base->size;
-    while (!is("}") && tok->kind != T_EOF) {
-        if (brace && is("[")) {
+    while (L->pending || (!is("}") && tok->kind != T_EOF)) {
+        if (!L->pending && brace && is("[")) {
             next();
             idx = const_expr();
             expect("]");
@@ -89,7 +93,7 @@ static long array_body(struct type *t, long off, struct ilist *L, int brace)
                 continue;
             }
             expect("=");
-        } else if (!brace && (is(".") || is("["))) break;
+        } else if (!L->pending && !brace && (is(".") || is("["))) break;
         if (t->len >= 0 && idx >= t->len) { error("too many initializers", 0); break; }
         elem(t->base, off + idx * es, L);
         idx++;
@@ -108,8 +112,8 @@ static long array_body(struct type *t, long off, struct ilist *L, int brace)
 static void struct_body(struct type *t, long off, struct ilist *L, int brace)
 {
     struct member *m = t->members;
-    while (!is("}") && tok->kind != T_EOF) {
-        if (brace && is(".")) {
+    while (L->pending || (!is("}") && tok->kind != T_EOF)) {
+        if (!L->pending && brace && is(".")) {
             next();
             if (tok->kind != T_ID) { error("expected member name", 0); return; }
             m = find_member(t, tok->s);
@@ -122,7 +126,7 @@ static void struct_body(struct type *t, long off, struct ilist *L, int brace)
                 continue;
             }
             expect("=");
-        } else if (!brace && (is(".") || is("["))) return;
+        } else if (!L->pending && !brace && (is(".") || is("["))) return;
         if (!m) { error("too many initializers", 0); return; }
         elem(m->ty, off + m->off, L);
         m = t->is_union ? 0 : m->next;
@@ -138,6 +142,11 @@ static void struct_body(struct type *t, long off, struct ilist *L, int brace)
 
 static void scalar(struct type *t, long off, struct ilist *L)
 {
+    if (L->pending) {
+        add(L, off, t, L->pending);
+        L->pending = 0;
+        return;
+    }
     if (accept("{")) {
         add(L, off, t, assign_expr());
         accept(",");
@@ -151,17 +160,27 @@ static void scalar(struct type *t, long off, struct ilist *L)
 static void elem(struct type *t, long off, struct ilist *L)
 {
     if (t->kind == TY_ARRAY) {
-        if (t->base->kind == TY_CHAR && tok->kind == T_STR) { add_str(L, off, t->len); return; }
-        if (t->base->kind == TY_CHAR && is("{")) {
+        if (!L->pending && t->base->kind == TY_CHAR && tok->kind == T_STR) { add_str(L, off, t->len); return; }
+        if (!L->pending && t->base->kind == TY_CHAR && is("{")) {
             struct tok *p = peek();
             if (p->kind == T_STR) { next(); add_str(L, off, t->len); accept(","); expect("}"); return; }
         }
-        if (accept("{")) { array_body(t, off, L, 1); expect("}"); return; }
+        if (!L->pending && accept("{")) { array_body(t, off, L, 1); expect("}"); return; }
         array_body(t, off, L, 0);
         return;
     }
     if (t->kind == TY_STRUCT) {
-        if (accept("{")) { struct_body(t, off, L, 1); expect("}"); return; }
+        if (!L->pending && accept("{")) {
+            struct_body(t, off, L, 1);
+            expect("}");
+            return;
+        }
+        if (!L->pending) L->pending = assign_expr();
+        if (L->pending->ty == t) {
+            add(L, off, t, L->pending);
+            L->pending = 0;
+            return;
+        }
         struct_body(t, off, L, 0);
         return;
     }

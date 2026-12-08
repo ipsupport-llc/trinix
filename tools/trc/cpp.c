@@ -218,7 +218,25 @@ static void directive(void)
     }
     if (!strcmp(name, "undef")) { if (rest && rest->kind == T_ID) undef(rest->s); return; }
     if (!strcmp(name, "include")) { do_include(rest); return; }
-    if (!strcmp(name, "error")) { fatal("#error", rest && rest->s ? rest->s : 0); return; }
+    if (!strcmp(name, "error") || !strcmp(name, "warning")) {
+        /* the directive's text, its tokens as written (C23 #warning) */
+        static char text[256];
+        int n = 0;
+        for (struct tok *t = rest; t && t->kind != T_EOF && n < (int)sizeof text - 2; t = t->next) {
+            if (n && t->space) text[n++] = ' ';
+            if (t->kind == T_STR) {             /* its characters, ASCII as written, others '?' */
+                text[n++] = '"';
+                for (int i = 0; i < t->slen && n < (int)sizeof text - 2; i++)
+                    text[n++] = t->str[i] >= 32 && t->str[i] < 127 ? (char)t->str[i] : '?';
+                if (n < (int)sizeof text - 1) text[n++] = '"';
+            } else if (t->kind == T_NUM && !t->s) n += snprintf(text + n, sizeof text - n, "%ld", t->val);
+            else for (char *c = t->s; c && *c && n < (int)sizeof text - 1; c++) text[n++] = *c;
+        }
+        text[n] = 0;
+        if (name[0] == 'e') fatal("#error", n ? text : 0);
+        else warning_at(d->file, d->line, "#warning", n ? text : 0);
+        return;
+    }
     if (!strcmp(name, "pragma")) {
         /* #pragma trc byte_char: unsigned char is a byte (0..255) for the
          * rest of the file, for ports that count on 8-bit wrap-around */

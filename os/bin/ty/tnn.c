@@ -9,18 +9,19 @@
  * logits for their own variables) */
 char *tnn_names[] = { "load", "forward", "argmax", "planes", "dense", "requant", "shape", "Model", "",
                       "encode", "piece", "embed", "attn", "mlp", "head", "logit", "sample", "set_logit",
-                      "slots", "use_slot", 0 };
+                      "slots", "use_slot", "cdf", "findcdf", "totalfreq", "modelid", 0 };
 
 /* the language-model functions; their result type, or 0 if f is not one */
 static Type *lm_call(char *f, Node *n, Op *ops, int na, Buf *o, Type *lt)
 {
     static char *fs[] = { "encode", "piece", "embed", "attn", "mlp", "head", "logit", "sample", "set_logit",
-                          "slots", "use_slot", 0 };
-    static int args[] = { 2, 2, 2, 3, 2, 1, 2, 3, 3, 3, 2 };
+                          "slots", "use_slot", "cdf", "findcdf", "totalfreq", "modelid", 0 };
+    static int args[] = { 2, 2, 2, 3, 2, 1, 2, 3, 3, 3, 2, 2, 2, 1, 1 };
     static char *calls[] = { "ty_lencode(%0, %1)", "ty_lpiece(%0, %1)", "ty_lembed(%0, %1)",
                              "ty_lattn(%0, %1, %2)", "ty_lmlp(%0, %1)", "ty_lhead(%0)",
                              "ty_llogit(%0, %1)", "ty_lsample(%0, %1, %2)", "ty_lsetlogit(%0, %1, %2)",
-                             "ty_lslots(%0, %1, %2)", "ty_luseslot(%0, %1)" };
+                             "ty_lslots(%0, %1, %2)", "ty_luseslot(%0, %1)",
+                             "ty_lcdf(%0, %1)", "ty_lfindcdf(%0, %1)", "ty_ltotalfreq(%0)", "ty_lmodelid(%0)" };
     int i = 0;
     while (fs[i] && strcmp(fs[i], f)) i++;
     if (!fs[i]) return 0;
@@ -31,7 +32,8 @@ static Type *lm_call(char *f, Node *n, Op *ops, int na, Buf *o, Type *lt)
     if (i == 0) need(n, ops[1].t, T_STR, what);
     else for (int a = 1; a < args[i]; a++) needint(n, ops[a].t, what);
     callf(o, calls[i], ops, args[i]);
-    return i == 0 ? lt : i == 1 ? T_STR : i <= 4 || i >= 8 ? T_NONE : T_INT;
+    return i == 0 || i == 11 || i == 12 ? lt : i == 1 ? T_STR :
+           i <= 4 || (i >= 8 && i <= 10) ? T_NONE : T_INT;
 }
 
 static void needlist(Node *n, Type *t, char *what)

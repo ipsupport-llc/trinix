@@ -61,7 +61,31 @@ void assign_to(Node *tg, Op *v, Buf *o)
         return;
     }
     if (tg->k == N_SLICE) err(tg->line, "slice assignment is not in Tryton v1%s", "");
-    if (tg->k == N_ATTR) err(tg->line, "attribute assignment is not in Tryton v1%s", "");
+    if (tg->k == N_ATTR) {
+        UMod *m = umod_attrmodule(tg);
+        if (m) {
+            UMSym *s = umod_sym(m, tg->s);
+            if (!s) {
+                Buf *b = newbuf();
+                bput(b, "module '");
+                bput(b, m->name);
+                bput(b, "' has no attribute '%s'");
+                err(tg->line, bstr(b), tg->s);
+            }
+            if (s->kind != UM_VAR) err(tg->line, "cannot assign to module attribute '%s' in Tryton v1", tg->s);
+            if (!teq(s->var->t, v->t)) {
+                char *msg = tn2("'%%s' has type %s; it cannot be assigned a %s", s->var->t, v->t);
+                err(tg->line, msg, tg->s);
+            }
+            indent(o);
+            bput(o, s->var->cname);
+            bput(o, " = ");
+            bput(o, bstr(v->b));
+            bput(o, ";\n");
+            return;
+        }
+        err(tg->line, "attribute assignment is not in Tryton v1%s", "");
+    }
     err(tg->line, "cannot assign to this expression%s", "");
 }
 
@@ -75,6 +99,11 @@ static Type *target_type(Node *tg)
     if (tg->k == N_INDEX) {                     /* xs[i] = [], d[k] = {} */
         Type *c = target_type(tg->a);
         if (c && (c->k == TY_LIST || c->k == TY_DICT)) return c->e;
+    }
+    if (tg->k == N_ATTR) {
+        UMod *m = umod_attrmodule(tg);
+        UMSym *s = m ? umod_sym(m, tg->s) : 0;
+        if (s && s->kind == UM_VAR) return s->var->t;
     }
     return 0;
 }
@@ -214,6 +243,21 @@ void aug_stmt(Node *n, Buf *o)
         emit(o, bstr(b), ";", 0);
         return;
     }
+    if (tg->k == N_ATTR) {
+        UMod *m = umod_attrmodule(tg);
+        UMSym *s = m ? umod_sym(m, tg->s) : 0;
+        if (s && s->kind == UM_VAR) {
+            if (inplace(s->var->t, op)) { aug_value(n, op, s->var->cname, s->var->t, &v, o); return; }
+            Node *bin = mknode(N_BIN, n->line);
+            bin->s = xstrdup(op);
+            bin->a = tg;
+            bin->b = n->b;
+            gop(&v, bin, 0);
+            v.n = 0;
+            assign_to(tg, &v, o);
+            return;
+        }
+    }
     err(n->line, "augmented assignment to this target is not in Tryton v1%s", "");
 }
 
@@ -221,6 +265,13 @@ void for_stmt(Node *n, Buf *o)
 {
     Node *tg = n->a, *it = n->b;
     if (tg->k != N_NAME && tg->k != N_TUPLE) err(n->line, "the target of 'for' must be a name or names in Tryton v1%s", "");
+    char *end = 0;
+    int outer = loopdepth;
+    if (n->d) {
+        end = newloopend();
+        if (outer + 1 >= 100) err(n->line, "loops nested too deeply%s", "");
+        loopends[outer + 1] = end;
+    }
     if (it->k == N_CALL && isbuiltin(it->a, "range")) {
         if (tg->k != N_NAME) err(n->line, "range() gives ints: one name only%s", "");
         int nkw, na = countargs(it->b, &nkw);
@@ -270,11 +321,49 @@ void for_stmt(Node *n, Buf *o)
         bput(o, " = ");
         bput(o, k);
         bput(o, ";\n");
+        loopdepth++;
+        gen_block(n->c, o);
+        loopdepth--;
+        depth--;
+        emit(o, "}", 0, 0);
     } else {
         Op it_op;
         gop(&it_op, it, 0);
         Type *t = it_op.t;
-        if (io_iterable(t)) {
+        if (t->k == TY_ITER) {
+            /* enumerate(), zip() or reversed(): one element at a time,
+             * without materializing the iterator */
+            char *c = settemp(o, bstr(it_op.b), t);
+            char *slot = newtemp(T_INT);
+            Op e;
+            e.n = 0;
+            e.t = t->e;
+            e.b = newbuf();
+            unbox_open(e.b, e.t);
+            bput(e.b, slot);
+            bput(e.b, ")");
+            Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
+            emit(o, "for (;;) {", 0, 0);
+            depth++;
+            indent(o);
+            bput(o, "if (!ty_itnext(");
+            bput(o, c);
+            bput(o, ", &");
+            bput(o, slot);
+            bput(o, ")) break;\n");
+            if (v) {
+                indent(o);
+                bput(o, v->cname);
+                bput(o, " = ");
+                bput(o, bstr(e.b));
+                bput(o, ";\n");
+            } else assign_to(tg, &e, o);
+            loopdepth++;
+            gen_block(n->c, o);
+            loopdepth--;
+            depth--;
+            emit(o, "}", 0, 0);
+        } else if (io_iterable(t)) {
             /* lines of a file or a response: readline() until it is empty */
             if (tg->k != N_NAME) err(n->line, "a file gives lines: one name only%s", "");
             char *c = settemp(o, bstr(it_op.b), t);
@@ -293,47 +382,68 @@ void for_stmt(Node *n, Buf *o)
             loopdepth--;
             depth--;
             emit(o, "}", 0, 0);
-            return;
-        }
-        if (isdict(t)) { dict_for(n, &it_op, o); return; }
-        if (t->k == TY_QCUR) err(n->line, "a sqlite3 cursor's rows need a type in Tryton v1: rows: list[tuple[int, str]] = cur.fetchall(), then for over rows%s", "");
-        if (t->k != TY_LIST && t->k != TY_STR && t->k != TY_BYTES) err(n->line, "'%s' object is not iterable in Tryton v1", tname(t));
-        char *c = settemp(o, bstr(it_op.b), t);
-        char *k = newtemp(T_INT);
-        Op e;                           /* the element */
-        e.n = 0;
-        e.b = newbuf();
-        e.t = t->k == TY_STR ? T_STR : t->k == TY_BYTES ? T_INT : t->e;
-        Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
-        indent(o);
-        bput(o, "for (");
-        bput(o, k);
-        bput(o, " = 0; ");
-        if (t->k == TY_STR) { bput(o, c); bput(o, "["); bput(o, k); bput(o, "]"); }
-        else { bput(o, k); bput(o, " < "); bput(o, c); bput(o, "->len"); }
-        bput(o, "; ");
-        bput(o, k);
-        bput(o, "++) {\n");
-        depth++;
-        if (t->k == TY_STR) { bput(e.b, "ty_chr((unsigned char)"); bput(e.b, c); bput(e.b, "["); bput(e.b, k); bput(e.b, "])"); }
-        else {
-            unbox_open(e.b, e.t);
-            bput(e.b, c);
-            bput(e.b, "->v[");
-            bput(e.b, k);
-            bput(e.b, "])");
-        }
-        if (v) {
+        } else if (isdict(t)) {
+            dict_for(n, &it_op, o);
+        } else {
+            if (t->k == TY_QCUR) err(n->line, "a sqlite3 cursor's rows need a type in Tryton v1: rows: list[tuple[int, str]] = cur.fetchall(), then for over rows%s", "");
+            /* a tuple is a TyList of fixed shape: when its elements are all
+             * of one type it iterates as a list of that type */
+            Type *et = 0;
+            if (t->k == TY_TUPLE) {
+                for (int i = 1; i < t->n; i++)
+                    if (!teq(t->el[i], t->el[0]))
+                        err(n->line, "'%s' object is not iterable in Tryton v1: its elements' types differ", tname(t));
+                et = t->el[0];
+            }
+            if (!et && t->k != TY_LIST && t->k != TY_STR && t->k != TY_BYTES) err(n->line, "'%s' object is not iterable in Tryton v1", tname(t));
+            char *c = settemp(o, bstr(it_op.b), t);
+            char *k = newtemp(T_INT);
+            Op e;                           /* the element */
+            e.n = 0;
+            e.b = newbuf();
+            e.t = t->k == TY_STR ? T_STR : t->k == TY_BYTES ? T_INT : et ? et : t->e;
+            Var *v = tg->k == N_NAME ? target(tg->s, e.t, n->line) : 0;
             indent(o);
-            bput(o, v->cname);
-            bput(o, " = ");
-            bput(o, bstr(e.b));
-            bput(o, ";\n");
-        } else assign_to(tg, &e, o);
+            bput(o, "for (");
+            bput(o, k);
+            bput(o, " = 0; ");
+            if (t->k == TY_STR) { bput(o, c); bput(o, "["); bput(o, k); bput(o, "]"); }
+            else { bput(o, k); bput(o, " < "); bput(o, c); bput(o, "->len"); }
+            bput(o, "; ");
+            bput(o, k);
+            bput(o, t->k == TY_STR ? ") {\n" : "++) {\n");
+            depth++;
+            if (t->k == TY_STR) {
+                bput(e.b, "ty_snext(");
+                bput(e.b, c);
+                bput(e.b, ", &");
+                bput(e.b, k);
+                bput(e.b, ")");
+            }
+            else {
+                unbox_open(e.b, e.t);
+                bput(e.b, c);
+                bput(e.b, "->v[");
+                bput(e.b, k);
+                bput(e.b, "])");
+            }
+            if (v) {
+                indent(o);
+                bput(o, v->cname);
+                bput(o, " = ");
+                bput(o, bstr(e.b));
+                bput(o, ";\n");
+            } else assign_to(tg, &e, o);
+            loopdepth++;
+            gen_block(n->c, o);
+            loopdepth--;
+            depth--;
+            emit(o, "}", 0, 0);
+        }
     }
-    loopdepth++;
-    gen_block(n->c, o);
-    loopdepth--;
-    depth--;
-    emit(o, "}", 0, 0);
+    if (end) {
+        loopends[outer + 1] = 0;
+        gen_block(n->d, o);
+        emit(o, end, ": ;", 0);
+    }
 }

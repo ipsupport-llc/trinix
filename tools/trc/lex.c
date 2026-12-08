@@ -69,6 +69,14 @@ void error(char *msg, char *arg)
     if (nerrors > 20) exit(1);
 }
 
+/* a diagnostic that does not stop the compile (#warning) */
+void warning_at(char *file, int line, char *msg, char *arg)
+{
+    fprintf(stderr, "%s:%d: warning: %s%s%s\n", file, line, msg, arg ? " " : "", arg ? arg : "");
+}
+
+void warning(char *msg, char *arg) { warning_at(where_file(), where_line(), msg, arg); }
+
 void fatal(char *msg, char *arg)
 {
     error(msg, arg);

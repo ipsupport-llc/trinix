@@ -1,0 +1,2 @@
+Running `make` in this directory fails. Fix the Makefile so that
+`make` builds ./prog from main.c.

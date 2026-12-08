@@ -1,0 +1,15 @@
+# iperf3 3.22.1, TCP and UDP over IPv4 (ports/iperf3/TRINIX.md)
+name = iperf3
+version = 3.22.1
+revision = 1
+summary = measure TCP and UDP throughput between two hosts
+license = LicenseRef-iperf3
+homepage = https://software.es.net/iperf/
+machines = trivm riscv64
+depends =
+file = bin/iperf3 {build}/ports/iperf3/iperf3.{x}
+link = bin/iperf3
+file = share/man/man1/iperf3.md out/man/man1/iperf3.md
+link = share/man/man1/iperf3.md
+file = share/licenses/iperf3 licenses/iperf3.txt
+link = share/licenses/iperf3

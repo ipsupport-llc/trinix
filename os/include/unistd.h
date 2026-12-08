@@ -12,6 +12,7 @@ int fork(void);
 long read(int fd, void *buf, size_t n);
 long write(int fd, void *buf, size_t n);
 int close(int fd);
+int closefrom(int first);           /* close all open descriptors >= first */
 int execv(char *path, char **argv);
 int execve(char *path, char **argv, char **envp);
 extern char **environ;
@@ -69,12 +70,13 @@ int lchown(char *path, int uid, int gid);
 int fchdir(int fd);
 char *getlogin(void);
 char *ttyname(int fd);
-int chroot(char *path);
-int nice(int inc);
+int chroot(char *path);             /* root only; the cwd stays (docs/OS.md "chroot") */
+int nice(int inc);                  /* the new nice value; lowering it is root's */
 int setsid(void);
 int getsid(int pid);
-void sync(void);
-int fsync(int fd);
+void sync(void);                    /* the disk image onto the host's disk (docs/OS.md "sync") */
+int fsync(int fd);                  /* the same: the whole disk; EBADF, EINVAL for a pipe, socket or device */
+int fdatasync(int fd);              /* fsync */
 long pathconf(char *path, int name);
 #define _SC_LOGIN_NAME_MAX 71
 #define _SC_HOST_NAME_MAX 180
@@ -87,6 +89,7 @@ long pathconf(char *path, int name);
 #define _PC_PATH_MAX 4
 extern char *optarg;
 extern int optind, opterr, optopt;
+extern int optreset;                    /* BSD: 1 to start a new parse */
 int getopt(int argc, char **argv, char *opts);
 long sysconf(int name);
 int getdtablesize(void);
