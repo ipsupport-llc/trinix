@@ -8,6 +8,8 @@
 #include "arch/null/stdarg.h"
 #elif defined(__riscv)
 #include "arch/riscv64/stdarg.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/stdarg.h"
 #else
 #error "trinix: unknown machine"
 #endif

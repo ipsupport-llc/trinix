@@ -9,521 +9,21 @@
 # NAME..., upgrade, list, autoremove, gc, boot. The state is an SQLite
 # database in /pkg/db; packages live in /pkg/store; /pkg/bin and
 # /pkg/share point at the running release's profile.
-import hashlib
+#
+# Run as sysupdate (/usr/bin/sysupdate is a link to pkg) it updates the
+# base from the signed base set of its release line (docs/PKG.md "The
+# base set", sysupdate(8)): `sysupdate check`, `sysupdate`, `sysupdate
+# status`. The work is in the modules beside it, pkg/pkg_*.py (.py so
+# that the host's python3 finds them too): pkg_base, pkg_links,
+# pkg_fetch, pkg_index, pkg_install, pkg_sysupdate.
 import os
-import shutil
-import sqlite3
-import subprocess
 import sys
-import urllib.request
-import tryton
-
-ROOT = ""                              # where the system is: "" in trinix, a staging tree on the host
-LOCK = ""                              # the lock directory while this pkg holds it
-BOOTING = False                        # pkg boot, which init runs before anything else
-RELEASE = ""
-MACHINE = ""
-MIRRORS: list[str] = []
-KEYS: list[bytes] = []
-
-
-class PkgError(Exception):
-    pass
-
-
-def say(msg: str) -> None:
-    print("pkg: " + msg)
-    sys.stdout.flush()
-
-
-def path(p: str) -> str:
-    return ROOT + p
-
-
-def read_text(p: str) -> str:
-    with open(p) as f:
-        return f.read()
-
-
-# ---- the system: release, machine, mirrors, keys ----
-
-def os_release() -> dict[str, str]:
-    d: dict[str, str] = {}
-    p = path("/usr/lib/os-release")
-    if not os.path.exists(p):
-        return d
-    for line in read_text(p).split("\n"):
-        if "=" in line and not line.startswith("#"):
-            i = line.find("=")
-            v = line[i + 1:].strip()
-            if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
-                v = v[1:-1]
-            d[line[:i]] = v
-    return d
-
-
-def load_config() -> None:
-    global RELEASE, MACHINE
-    rel = os_release()
-    if RELEASE == "":
-        RELEASE = rel.get("VERSION_ID", "")
-    if MACHINE == "":
-        MACHINE = rel.get("TRINIX_MACHINE", "")
-    if RELEASE == "" or MACHINE == "":
-        raise PkgError("no release or machine (/usr/lib/os-release)")
-    if not good_name(RELEASE) or not good_name(MACHINE):
-        raise PkgError("a bad release or machine name: " + RELEASE + "/" + MACHINE)
-    conf = path("/etc/pkg.conf")
-    if len(MIRRORS) == 0 and os.path.exists(conf):
-        for line in read_text(conf).split("\n"):
-            w = line.split()
-            if len(w) == 2 and w[0] == "mirror":
-                MIRRORS.append(w[1] if w[1].endswith("/") else w[1] + "/")
-    kdir = path("/usr/share/pkg/keys")
-    if os.path.isdir(kdir):
-        for name in sorted(os.listdir(kdir)):
-            if name.endswith(".pub"):
-                KEYS.append(bytes.fromhex(read_text(os.path.join(kdir, name)).strip()))
-
-
-# ---- the database ----
-
-def db() -> sqlite3.Connection:
-    os.makedirs(path("/pkg/db"), exist_ok=True)
-    con = sqlite3.connect(path("/pkg/db/pkg.sqlite"))
-    con.executescript(
-        "CREATE TABLE IF NOT EXISTS serials (release TEXT, machine TEXT, serial INTEGER, "
-        "hash TEXT, PRIMARY KEY (release, machine));"
-        "CREATE TABLE IF NOT EXISTS avail (release TEXT, machine TEXT, name TEXT, version TEXT, "
-        "summary TEXT, license TEXT, depends TEXT, hash TEXT, size INTEGER, isize INTEGER, "
-        "PRIMARY KEY (release, machine, name));"
-        "CREATE TABLE IF NOT EXISTS inst (release TEXT, name TEXT, version TEXT, hash TEXT, "
-        "store TEXT, auto INTEGER, depends TEXT, PRIMARY KEY (release, name));"
-        "CREATE TABLE IF NOT EXISTS links (release TEXT, link TEXT, name TEXT, "
-        "PRIMARY KEY (release, link));"
-        "CREATE TABLE IF NOT EXISTS boots (release TEXT PRIMARY KEY, seq INTEGER);"
-        "CREATE TABLE IF NOT EXISTS migrated (release TEXT PRIMARY KEY);")
-    return con
-
-
-# ---- one pkg at a time ----
-# Every command that changes something holds /pkg/db/lock (a directory:
-# mkdir is atomic) for its whole run, so the database and the files it
-# describes change together. A lock whose pkg is gone (a crash, a power
-# loss) is taken over: its pid file names no running pkg.
-
-def lock_owner(d: str) -> str:
-    if os.path.exists(d + "/pid"):
-        return read_text(d + "/pid").strip()
-    return ""
-
-
-def live_pkg(pid: str) -> bool:
-    """could the pkg that wrote pid still run? (when in doubt: yes)"""
-    if pid == "":
-        return not BOOTING             # being made this moment, unless we are booting
-    if not os.path.isdir("/proc/1"):
-        return True                    # no /proc: cannot tell
-    st = "/proc/" + pid + "/status"
-    if not os.path.exists(st):
-        return False
-    t = read_text(st)
-    return "Name:\tpkg\n" in t or "Name:\tpython" in t     # python: pkg.ty on a host
-
-
-def lock() -> None:
-    global LOCK
-    os.makedirs(path("/pkg/db"), exist_ok=True)
-    d = path("/pkg/db/lock")
-    busy = "another pkg is running (/pkg/db/lock; if none is, remove it)"
-    if os.path.isdir(d):
-        pid = lock_owner(d)
-        if live_pkg(pid):
-            raise PkgError(busy)
-        old = d + "." + str(os.getpid())    # taken over by one rename: of two pkgs, one wins
-        try:
-            os.rename(d, old)
-        except OSError:
-            raise PkgError(busy)
-        if lock_owner(old) != pid:          # a new lock came between the look and the rename
-            os.rename(old, d)
-            raise PkgError(busy)
-        remove_tree(old)
-    try:
-        os.mkdir(d)
-    except FileExistsError:
-        raise PkgError(busy)
-    LOCK = d
-    with open(d + "/pid", "w") as f:
-        f.write(str(os.getpid()) + "\n")
-
-
-def unlock() -> None:
-    if LOCK != "" and lock_owner(LOCK) == str(os.getpid()):
-        remove_tree(LOCK)
-
-
-# ---- fetching ----
-
-def fetch_from(mirror: str, rel: str) -> bytes:
-    if mirror.startswith("file:"):
-        with open(mirror[5:] + rel, "rb") as f:
-            return f.read()
-    return urllib.request.urlopen(mirror + rel, None, 120).read()      # a mirror that stalls is given up
-
-
-def b27sha(data: bytes) -> str:
-    return tryton.b27encode(hashlib.sha256(data).digest())
-
-
-def parse_blocks(text: str, start: str) -> list[dict[str, str]]:
-    """'key value' lines; a block begins at a 'start' line and ends at
-    'end'; the lines before the first block are block 0"""
-    out: list[dict[str, str]] = []
-    cur: dict[str, str] = {}
-    for line in text.split("\n"):
-        if line == "":
-            continue
-        i = line.find(" ")
-        k = line if i < 0 else line[:i]
-        v = "" if i < 0 else line[i + 1:]
-        if k == start:
-            if len(out) == 0 or len(cur) > 0:    # the head (block 0), or a block without 'end'
-                out.append(cur)
-            cur = {}
-        if k == "end":
-            out.append(cur)
-            cur = {}
-            continue
-        if k in cur:
-            cur[k] = cur[k] + "\n" + v
-        else:
-            cur[k] = v
-    if len(cur) > 0:
-        out.append(cur)
-    return out
-
-
-def signed(data: bytes, sig: str) -> bool:
-    try:
-        s = bytes.fromhex(sig.strip())
-    except ValueError:
-        return False
-    for k in KEYS:
-        if tryton.ed25519_verify(k, s, data):
-            return True
-    return False
-
-
-def cmd_update() -> None:
-    rel = "releases/" + RELEASE + "/" + MACHINE + "/index"
-    best = ""
-    best_hash = ""
-    best_serial = -1
-    for m in MIRRORS:
-        try:
-            data = fetch_from(m, rel)
-            sig = fetch_from(m, rel + ".sig").decode("ascii")
-        except Exception as e:
-            say(m + ": " + str(e))
-            continue
-        if not signed(data, sig):
-            say(m + ": the index's signature does not check: skipped")
-            continue
-        text = data.decode("utf-8")
-        head = parse_blocks(text, "package")[0]
-        if head.get("release", "") != RELEASE or head.get("machine", "") != MACHINE:
-            say(m + ": an index for another release or machine: skipped")
-            continue
-        n = int(head.get("serial", "0"))
-        if n > best_serial:
-            best_serial = n
-            best = text
-            best_hash = b27sha(data)
-    if best_serial < 0:
-        raise PkgError("no mirror gave a good index for " + RELEASE + "/" + MACHINE)
-    con = db()
-    have: list[tuple[int, str]] = con.execute(
-        "SELECT serial, hash FROM serials WHERE release = ? AND machine = ?", (RELEASE, MACHINE)).fetchall()
-    if len(have) > 0 and have[0][0] > best_serial:
-        raise PkgError("the mirrors' index (serial " + str(best_serial) + ") is older than the one known ("
-                       + str(have[0][0]) + "): kept the known one")
-    if len(have) > 0 and have[0][0] == best_serial and have[0][1] != best_hash:
-        raise PkgError("the mirrors' index has the known serial (" + str(best_serial)
-                       + ") but other contents: kept the known one")
-    blocks = parse_blocks(best, "package")
-    with con:
-        con.execute("DELETE FROM avail WHERE release = ? AND machine = ?", (RELEASE, MACHINE))
-        for b in blocks[1:]:
-            f = b.get("file", "").split()
-            if len(f) != 2 or not good_name(b.get("package", "")) or not good_name(b.get("version", "")):
-                raise PkgError("a bad index entry: " + b.get("package", "?"))
-            con.execute("INSERT INTO avail VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (RELEASE, MACHINE, b["package"], b.get("version", ""), b.get("summary", ""),
-                         b.get("license", ""), b.get("depends", ""), f[0], int(f[1]), int(b.get("size", "0"))))
-        con.execute("INSERT OR REPLACE INTO serials VALUES (?, ?, ?, ?)",
-                    (RELEASE, MACHINE, best_serial, best_hash))
-    say(RELEASE + "/" + MACHINE + ": " + str(len(blocks) - 1) + " packages (serial " + str(best_serial) + ")")
-    con.close()
-
-
-# ---- the index, as fetched ----
-
-def avail(con: sqlite3.Connection) -> dict[str, tuple[str, str, str, str, str, int, int]]:
-    rows: list[tuple[str, str, str, str, str, str, int, int]] = con.execute(
-        "SELECT name, version, summary, license, depends, hash, size, isize FROM avail "
-        "WHERE release = ? AND machine = ? ORDER BY name", (RELEASE, MACHINE)).fetchall()
-    d: dict[str, tuple[str, str, str, str, str, int, int]] = {}
-    for name, version, summary, lic, depends, h, size, isize in rows:
-        d[name] = (version, summary, lic, depends, h, size, isize)
-    return d
-
-
-def installed(con: sqlite3.Connection, release: str) -> dict[str, tuple[str, str, str, int, str]]:
-    """name: version, file hash, store, auto (1: only a dependency), depends"""
-    rows: list[tuple[str, str, str, str, int, str]] = con.execute(
-        "SELECT name, version, hash, store, auto, depends FROM inst WHERE release = ? ORDER BY name",
-        (release,)).fetchall()
-    d: dict[str, tuple[str, str, str, int, str]] = {}
-    for name, version, h, store, auto, depends in rows:
-        d[name] = (version, h, store, auto, depends)
-    return d
-
-
-def need_index(a: dict[str, tuple[str, str, str, str, str, int, int]]) -> None:
-    if len(a) == 0:
-        raise PkgError("no index for " + RELEASE + "/" + MACHINE + ": run pkg update")
-
-
-def cmd_search(word: str) -> None:
-    con = db()
-    a = avail(con)
-    need_index(a)
-    inst = installed(con, RELEASE)
-    for name in a:
-        version, summary, lic, depends, h, size, isize = a[name]
-        if word in name or word in summary:
-            mark = "*" if name in inst else " "
-            print(mark + " " + name + " " + version + "  " + summary)
-
-
-def cmd_info(name: str) -> None:
-    con = db()
-    a = avail(con)
-    if name not in a:
-        raise PkgError("no package " + name + " in " + RELEASE + "/" + MACHINE)
-    version, summary, lic, depends, h, size, isize = a[name]
-    inst = installed(con, RELEASE)
-    print("name:      " + name)
-    print("version:   " + version)
-    print("summary:   " + summary)
-    print("license:   " + lic)
-    print("depends:   " + (depends if depends != "" else "-"))
-    print("size:      " + str(size) + " (" + str(isize) + " installed)")
-    print("installed: " + (inst[name][0] if name in inst else "no"))
-
-
-def cmd_list() -> None:
-    con = db()
-    inst = installed(con, RELEASE)
-    for name in inst:
-        version, h, store, auto, depends = inst[name]
-        print(name + " " + version + (" (dependency)" if auto else ""))
-
-
-# ---- unpacking a package file ----
-
-def octal(b: bytes) -> int:
-    n = 0
-    for c in b:
-        if c >= 48 and c <= 55:
-            n = n * 8 + c - 48
-        elif c == 0 or c == 32:
-            if n > 0:
-                break
-        else:
-            raise PkgError("a bad tar header")
-    return n
-
-
-def untar(data: bytes) -> list[tuple[str, bytes]]:
-    """the regular files of a ustar archive, in order"""
-    out: list[tuple[str, bytes]] = []
-    off = 0
-    while off + 512 <= len(data):
-        h = data[off:off + 512]
-        if h == bytes(512):
-            break
-        name = h[0:100].split(b"\x00")[0].decode("ascii")
-        prefix = h[345:500].split(b"\x00")[0].decode("ascii")
-        if prefix != "":
-            name = prefix + "/" + name
-        size = octal(h[124:136])
-        kind = h[156]
-        body = data[off + 512:off + 512 + size]
-        if len(body) != size:
-            raise PkgError("a cut archive")
-        if kind == 48 or kind == 0:
-            out.append((name, body))
-        off += 512 + (size + 511) // 512 * 512
-    return out
-
-
-NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._"
-
-
-def good_name(s: str) -> bool:
-    """a package's name or version, a release, a machine: a path component"""
-    if s == "" or len(s) > 21 or s[0] == "." or s[0] == "-":
-        return False
-    for c in s:
-        if c not in NAME_CHARS:
-            return False
-    return ".." not in s
-
-
-def safe(p: str) -> bool:
-    if p == "" or p.startswith("/") or "\\" in p:
-        return False
-    for part in p.split("/"):
-        if part == "" or part == "." or part == "..":
-            return False
-    return True
-
-
-def remove_tree(p: str) -> None:
-    if os.path.islink(p):
-        os.remove(p)
-    elif os.path.isdir(p):
-        shutil.rmtree(p)
-    elif os.path.exists(p):
-        os.remove(p)
-
-
-def set_link(target: str, link: str) -> None:
-    """link -> target, replaced in one rename (through .pkgtmp, a name
-    no package's link can have: their parts never start with a dot)"""
-    os.makedirs(os.path.dirname(link), exist_ok=True)
-    tmp = os.path.dirname(link) + "/.pkgtmp"
-    remove_tree(tmp)
-    os.symlink(target, tmp)
-    os.rename(tmp, link)
-
-
-def profile() -> str:
-    return "/pkg/profiles/" + RELEASE
-
-
-# ---- the profile: links made from the database ----
-# The database says which links a release's profile has; sync_links
-# makes the profile say the same. Every change records first and links
-# after, and pkg boot syncs at every boot, so a crash between the two
-# is repaired at the next pkg run or boot.
-
-def walk_links(top: str, rel: str, out: list[str]) -> None:
-    for name in sorted(os.listdir(top + rel)):
-        p = top + rel + name
-        if os.path.islink(p):
-            out.append(rel + name)
-        elif os.path.isdir(p):
-            walk_links(top, rel + name + "/", out)
-
-
-def wanted_links(con: sqlite3.Connection) -> dict[str, str]:
-    """link: its target, for this release's profile"""
-    rows: list[tuple[str, str]] = con.execute(
-        "SELECT links.link, inst.store FROM links JOIN inst ON links.release = inst.release "
-        "AND links.name = inst.name WHERE links.release = ?", (RELEASE,)).fetchall()
-    d: dict[str, str] = {}
-    for link, store in rows:
-        d[link] = store + "/" + link
-    return d
-
-
-def prune(d: str) -> bool:
-    """remove the empty directories under d (and d if it ends up empty)"""
-    empty = True
-    for name in os.listdir(d):
-        p = d + "/" + name
-        if os.path.isdir(p) and not os.path.islink(p) and prune(p):
-            continue
-        empty = False
-    if empty:
-        os.rmdir(d)
-    return empty
-
-
-def sync_links(con: sqlite3.Connection) -> None:
-    for d in ["bin", "share"]:
-        os.makedirs(path(profile() + "/" + d), exist_ok=True)
-        want = "profiles/" + RELEASE + "/" + d
-        p = path("/pkg/" + d)
-        if os.path.islink(p) and os.readlink(p) == want:
-            continue
-        if os.path.exists(p) and not os.path.islink(p):
-            raise PkgError("/pkg/" + d + " is not a link")
-        set_link(want, p)
-    top = path(profile()) + "/"
-    want_l = wanted_links(con)
-    have: list[str] = []
-    walk_links(top, "", have)
-    for l in have:
-        if l not in want_l:
-            os.remove(top + l)         # a removed package's, or a temporary
-    for d in ["bin", "share"]:         # directories that held only those
-        for name in os.listdir(top + d):
-            p = top + d + "/" + name
-            if os.path.isdir(p) and not os.path.islink(p):
-                prune(p)
-    for l in want_l:
-        p = top + l
-        if os.path.islink(p) and os.readlink(p) == want_l[l]:
-            continue
-        if os.path.isdir(p) and not os.path.islink(p):
-            raise PkgError(l + " is a directory of other links")
-        parts = l.split("/")
-        for k in range(1, len(parts)):
-            if os.path.islink(top + "/".join(parts[:k])):
-                raise PkgError(l + " would go through the link " + "/".join(parts[:k]))
-        set_link(want_l[l], p)
-
-
-def nested(a: str, b: str) -> bool:
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
-def check_links(con: sqlite3.Connection, name: str, links: list[str]) -> None:
-    """a link is bin/... or share/..., no part starting with a dot, and
-    is not, holds no and sits inside no other link, of this package or
-    another"""
-    rows: list[tuple[str, str]] = con.execute(
-        "SELECT link, name FROM links WHERE release = ? AND name != ?", (RELEASE, name)).fetchall()
-    for i in range(len(links)):
-        l = links[i]
-        parts = l.split("/")
-        ok = safe(l) and len(parts) >= 2 and parts[0] in ["bin", "share"]
-        for part in parts:
-            if part.startswith("."):
-                ok = False
-        if not ok:
-            raise PkgError(name + ": a bad link " + l)
-        for k in range(i + 1, len(links)):
-            if nested(l, links[k]):
-                raise PkgError(name + ": the links " + l + " and " + links[k] + " overlap")
-        for other, owner in rows:
-            if nested(l, other):
-                raise PkgError(name + ": " + l + " collides with " + other + " of " + owner)
-
-
-def note_release(con: sqlite3.Connection) -> None:
-    """the releases in the order they ran: the last is this one"""
-    rows: list[tuple[str, int]] = con.execute(
-        "SELECT release, seq FROM boots ORDER BY seq DESC LIMIT 1").fetchall()
-    if len(rows) > 0 and rows[0][0] == RELEASE:
-        return
-    seq = rows[0][1] + 1 if len(rows) > 0 else 1
-    with con:
-        con.execute("INSERT OR REPLACE INTO boots VALUES (?, ?)", (RELEASE, seq))
+import pkg_base as cfg
+from pkg_base import PkgError, db, load_config, lock, unlock
+from pkg_index import cmd_info, cmd_list, cmd_search, cmd_update
+from pkg_install import cmd_autoremove, cmd_gc, cmd_install, cmd_remove, cmd_upgrade
+from pkg_links import note_release, sync_links
+from pkg_sysupdate import su_boot, su_main
 
 
 def cmd_boot() -> None:
@@ -534,274 +34,6 @@ def cmd_boot() -> None:
     con.close()
 
 
-# ---- installing ----
-
-def fetch_package(name: str, h: str, size: int, version: str) -> bytes:
-    for m in MIRRORS:
-        try:
-            got = fetch_from(m, "files/" + h + ".tpk")
-        except Exception as e:
-            say(m + ": " + name + ": " + str(e))
-            continue
-        if len(got) == size and b27sha(got) == h:
-            return got
-        say(m + ": " + name + ": the file does not match the index: skipped")
-    raise PkgError("no mirror has " + name + " " + version)
-
-
-def unpack(name: str, h: str, data: bytes) -> list[tuple[str, bytes]]:
-    os.makedirs(path("/var/cache/pkg"), exist_ok=True)
-    # gzip -d gives back a trinix file from its byte view (on trivm a
-    # tar's UTF-8 would become trytes), so the archive is unpacked into
-    # a file and read back as its byte view: exactly the tar's bytes
-    base = path("/var/cache/pkg/" + h[:16])     # TFS names: 23 characters at most
-    with open(base + ".gz", "wb") as f:
-        f.write(data)
-    r = subprocess.run(["gzip", "-dkf", base + ".gz"], capture_output=True)
-    if r.returncode != 0:
-        raise PkgError(name + ": gzip: " + r.stderr.decode("utf-8").strip())
-    tar = tryton.tbytes_read(base)
-    os.remove(base)
-    members = untar(tar)
-    if len(members) == 0 or members[0][0] != "+MANIFEST":
-        raise PkgError(name + ": no manifest")
-    return members
-
-
-def install_one(con: sqlite3.Connection, name: str, auto: int,
-                a: dict[str, tuple[str, str, str, str, str, int, int]]) -> None:
-    version, summary, lic, depends, h, size, isize = a[name]
-    members = unpack(name, h, fetch_package(name, h, size, version))
-    man = parse_blocks(members[0][1].decode("utf-8"), "-")[0]
-    if man.get("name", "") != name or man.get("version", "") != version or \
-            man.get("machine", "") != MACHINE or man.get("release", "") != RELEASE:
-        raise PkgError(name + ": the manifest is for another package, version, machine or release")
-    want: dict[str, tuple[int, str, int]] = {}
-    for line in man.get("file", "").split("\n"):
-        w = line.split(" ")
-        if len(w) != 4 or not safe(w[3]):
-            raise PkgError(name + ": a bad file line in the manifest")
-        # a package's files are 644 or 755, nothing else: no setuid, setgid or
-        # sticky bit from a manifest, whoever signed it
-        if w[0] != "644" and w[0] != "755":
-            raise PkgError(name + ": " + w[3] + " has the mode " + w[0] + " (only 644 and 755)")
-        mode = 420 if w[0] == "644" else 493
-        want[w[3]] = (mode, w[1], int(w[2]))
-    links: list[str] = []
-    if man.get("link", "") != "":
-        links = man["link"].split("\n")
-    check_links(con, name, links)
-    store = "/pkg/store/" + name + "/" + version + "-" + h[:8]
-    tmp = path("/pkg/store/" + name + "/.new-" + h[:8])
-    remove_tree(tmp)
-    os.makedirs(tmp)
-    seen: set[str] = set()
-    for mname, body in members[1:]:
-        if not mname.startswith("root/"):
-            raise PkgError(name + ": " + mname + " is outside root/")
-        p = mname[5:]
-        if not safe(p) or p not in want:
-            raise PkgError(name + ": " + p + " is not in the manifest")
-        mode, fh, fsize = want[p]
-        if len(body) != fsize or b27sha(body) != fh:
-            raise PkgError(name + ": " + p + " does not match its hash")
-        dest = tmp + "/" + p
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        tryton.tbytes_write(dest, body)
-        os.chmod(dest, mode)
-        seen.add(p)
-    if len(seen) != len(want):
-        raise PkgError(name + ": files of the manifest are missing")
-    old = installed(con, RELEASE)
-    remove_tree(path(store))           # a leftover no record names (a crash)
-    os.rename(tmp, path(store))
-    keep_auto = auto
-    if name in old and old[name][3] == 0:
-        keep_auto = 0                  # asked for once: stays asked for
-    with con:                          # the record first, the links after
-        con.execute("DELETE FROM links WHERE release = ? AND name = ?", (RELEASE, name))
-        for l in links:
-            con.execute("INSERT INTO links VALUES (?, ?, ?)", (RELEASE, l, name))
-        con.execute("INSERT OR REPLACE INTO inst VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (RELEASE, name, version, h, store, keep_auto, depends))
-    sync_links(con)
-    if name in old and old[name][2] != store:
-        drop_store(con, old[name][2])
-    say("installed " + name + " " + version)
-
-
-def drop_store(con: sqlite3.Connection, store: str) -> None:
-    """remove a store directory that no release's package uses any more"""
-    used: list[tuple[int]] = con.execute("SELECT count(*) FROM inst WHERE store = ?", (store,)).fetchall()
-    if used[0][0] == 0:
-        remove_tree(path(store))
-        top = os.path.dirname(path(store))       # /pkg/store/NAME, once empty
-        if os.path.isdir(top) and len(os.listdir(top)) == 0:
-            os.rmdir(top)
-
-
-def resolve(name: str, a: dict[str, tuple[str, str, str, str, str, int, int]], order: list[str],
-            busy: set[str]) -> None:
-    if name in order:
-        return
-    if name in busy:
-        raise PkgError("a dependency loop through " + name)
-    if name not in a:
-        raise PkgError("no package " + name + " in " + RELEASE + "/" + MACHINE)
-    busy.add(name)
-    for d in a[name][3].split():
-        resolve(d, a, order, busy)
-    order.append(name)
-
-
-def install_names(names: list[str], asked: list[str]) -> None:
-    """names with their dependencies; those in asked are marked as asked for"""
-    con = db()
-    note_release(con)
-    a = avail(con)
-    need_index(a)
-    inst = installed(con, RELEASE)
-    order: list[str] = []
-    for n in names:
-        resolve(n, a, order, set())
-    for n in order:
-        is_asked = n in asked
-        if n in inst and inst[n][1] == a[n][4]:
-            if is_asked and inst[n][3] == 1:
-                with con:
-                    con.execute("UPDATE inst SET auto = 0 WHERE release = ? AND name = ?", (RELEASE, n))
-            if is_asked:
-                say(n + " " + inst[n][0] + " is installed")
-            continue
-        install_one(con, n, 0 if is_asked else 1, a)
-    con.close()
-
-
-def cmd_install(names: list[str]) -> None:
-    install_names(names, names)
-
-
-# ---- removing ----
-
-def cmd_remove(names: list[str]) -> None:
-    con = db()
-    inst = installed(con, RELEASE)
-    for n in names:
-        if n not in inst:
-            raise PkgError(n + " is not installed")
-    for other in inst:                 # what the installed packages were built to need
-        if other in names:
-            continue
-        for d in inst[other][4].split():
-            if d in names:
-                raise PkgError(other + " needs " + d + ": remove it too, or keep " + d)
-    with con:                          # all of them or none
-        for n in names:
-            con.execute("DELETE FROM links WHERE release = ? AND name = ?", (RELEASE, n))
-            con.execute("DELETE FROM inst WHERE release = ? AND name = ?", (RELEASE, n))
-    sync_links(con)
-    for n in names:
-        drop_store(con, inst[n][2])
-        say("removed " + n + " " + inst[n][0])
-    con.close()
-
-
-def cmd_autoremove() -> None:
-    while True:
-        con = db()
-        inst = installed(con, RELEASE)
-        con.close()
-        needed: set[str] = set()
-        for n in inst:
-            for d in inst[n][4].split():
-                needed.add(d)
-        gone: list[str] = []
-        for n in inst:
-            if inst[n][3] == 1 and n not in needed:
-                gone.append(n)
-        if len(gone) == 0:
-            break
-        cmd_remove(gone)
-
-
-# ---- upgrading, and moving to a new release ----
-
-def cmd_upgrade() -> None:
-    """newer versions of what is installed; on a release not yet
-    migrated, also what was asked for under the release that ran
-    before it (boots), until all of that is in"""
-    con = db()
-    note_release(con)
-    a = avail(con)
-    need_index(a)
-    inst = installed(con, RELEASE)
-    names: list[str] = []
-    asked: list[str] = []
-    for n in inst:
-        if n in a and a[n][4] != inst[n][1]:
-            names.append(n)
-            if inst[n][3] == 0:
-                asked.append(n)
-    done: list[tuple[str]] = con.execute("SELECT release FROM migrated WHERE release = ?",
-                                         (RELEASE,)).fetchall()
-    prev: list[tuple[str]] = con.execute(
-        "SELECT release FROM boots WHERE release != ? ORDER BY seq DESC LIMIT 1", (RELEASE,)).fetchall()
-    moved: list[str] = []
-    if len(done) == 0 and len(prev) > 0:
-        old = installed(con, prev[0][0])
-        for n in old:
-            if old[n][3] != 0:
-                continue
-            if n in inst:
-                if inst[n][3] == 1:
-                    asked.append(n)    # here as a dependency, there asked for: asked for
-                    names.append(n)
-            elif n in a:
-                moved.append(n)
-            else:
-                say(n + " is not in " + RELEASE + ": left out")
-        if len(moved) > 0:
-            say("from release " + prev[0][0] + ": " + " ".join(moved))
-    con.close()
-    for n in moved:
-        names.append(n)
-        asked.append(n)
-    if len(names) == 0:
-        say("nothing to upgrade")
-    else:
-        install_names(names, asked)
-    if len(done) == 0:
-        con = db()
-        with con:
-            con.execute("INSERT OR IGNORE INTO migrated VALUES (?)", (RELEASE,))
-        con.close()
-
-
-def cmd_gc() -> None:
-    con = db()
-    rows: list[tuple[str]] = con.execute("SELECT store FROM inst").fetchall()
-    used: set[str] = set()
-    for row in rows:
-        used.add(row[0])
-    top = path("/pkg/store")
-    n = 0
-    if os.path.isdir(top):
-        for name in sorted(os.listdir(top)):
-            for v in sorted(os.listdir(os.path.join(top, name))):
-                if "/pkg/store/" + name + "/" + v not in used:
-                    remove_tree(os.path.join(top, name, v))
-                    n += 1
-            if len(os.listdir(os.path.join(top, name))) == 0:
-                os.rmdir(os.path.join(top, name))
-    sync_links(con)
-    cache = path("/var/cache/pkg")
-    if os.path.isdir(cache):
-        for f in sorted(os.listdir(cache)):
-            os.remove(os.path.join(cache, f))
-    say("removed " + str(n) + " unused store entries and the download cache")
-    con.close()
-
-
 def usage() -> None:
     print("usage: pkg [--root DIR] [--release R] [--machine M] [--mirror URL] COMMAND\n"
           "  update | search [WORD] | info NAME | install NAME... | remove NAME...\n"
@@ -809,19 +41,41 @@ def usage() -> None:
     sys.exit(2)
 
 
+def sysupdate(args: list[str]) -> None:
+    """pkg run as sysupdate: check, status, or (no command) install"""
+    if len(args) > 1 or (len(args) == 1 and args[0] != "check" and args[0] != "status"):
+        print("usage: sysupdate [check | status]", file=sys.stderr)
+        sys.exit(2)
+    rc = 0
+    try:
+        load_config()
+        su_main(args[0] if len(args) == 1 else "")
+    except PkgError as e:
+        print("sysupdate: " + str(e), file=sys.stderr)
+        rc = 1
+    except OSError as e:
+        print("sysupdate: " + str(e), file=sys.stderr)
+        rc = 1
+    unlock()
+    if rc != 0:
+        sys.exit(rc)
+
+
 def main() -> None:
-    global ROOT, RELEASE, MACHINE, BOOTING
     args = sys.argv[1:]
     while len(args) >= 2 and args[0] in ["--root", "--release", "--machine", "--mirror"]:
         if args[0] == "--root":
-            ROOT = args[1]
+            cfg.ROOT = args[1]
         elif args[0] == "--release":
-            RELEASE = args[1]
+            cfg.RELEASE = args[1]
         elif args[0] == "--machine":
-            MACHINE = args[1]
+            cfg.MACHINE = args[1]
         else:
-            MIRRORS.append(args[1] if args[1].endswith("/") else args[1] + "/")
+            cfg.MIRRORS.append(args[1] if args[1].endswith("/") else args[1] + "/")
         args = args[2:]
+    if os.path.basename(sys.argv[0]) == "sysupdate":
+        sysupdate(args)
+        return
     if len(args) == 0:
         usage()
     cmd = args[0]
@@ -833,7 +87,7 @@ def main() -> None:
     if not ok:
         usage()
     rc = 0
-    BOOTING = cmd == "boot"
+    cfg.BOOTING = cmd == "boot"
     try:
         load_config()
         if cmd not in ["search", "info", "list"]:
@@ -858,6 +112,8 @@ def main() -> None:
             cmd_gc()
         else:
             cmd_boot()
+            if cfg.ROOT == "":
+                su_boot()              # what a reboot did to a waiting base update
     except PkgError as e:
         print("pkg: " + str(e), file=sys.stderr)
         rc = 1

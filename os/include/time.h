@@ -28,9 +28,11 @@ int gettimeofday(struct timeval *tv, void *tz);
 int nanosleep(struct timespec *req, struct timespec *rem);
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
+#define CLOCK_BOOTTIME 2
 typedef long clockid_t;
 int clock_gettime(clockid_t id, struct timespec *ts);
-int clock_settime(clockid_t id, struct timespec *ts);
+/* Host root may step CLOCK_REALTIME. The other clocks measure uptime. */
+int clock_settime(clockid_t id, const struct timespec *ts);
 extern long timezone;
 extern char *tzname[2];
 void tzset(void);

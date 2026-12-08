@@ -1,0 +1,199 @@
+; stage2.tas - the second stage of the x86-64 boot (os/boot/x86_64/
+; mbr.tas loads it to 0x20000 from the disk's reserved area): a
+; 16-bit head (hand-encoded bytes, tas has no 16-bit mode) collects
+; the E820 map into the mailbox at 0x7000, opens A20 and enters
+; protected mode; the 32-bit stub builds identity page tables and
+; enters long mode; loader.c then reads the TFS slots over
+; virtio-blk, loads the kernel and hands over (l_handoff drops
+; back to protected mode, as the kernel's Multiboot entry wants).
+; Linked raw at 0x20000, identity-mapped: a loaded address is the
+; address. Fixed physical addresses: the page tables at 0x40000,
+; the stack top 0x1F000, the Multiboot information at 0x6000.
+        .text
+        .global _start, l_inb, l_outb, l_inw, l_outw, l_inl, l_outl, l_handoff, l_hang
+        .extern loader_main, _edata, _end
+
+; ---- real mode, entered at 0x2000:0000 with DS=ES=0 (mbr.tas) ----
+_start:
+        .byte 250                       ; cli
+        .byte 49, 192                   ; xor ax, ax
+        .byte 142, 216                  ; mov ds, ax
+        .byte 142, 192                  ; mov es, ax
+        .byte 199, 6, 32, 112, 0, 0     ; mov word [0x7020], 0  (the E820 count)
+        .byte 199, 6, 34, 112, 0, 0     ; mov word [0x7022], 0
+        .byte 102, 49, 219              ; xor ebx, ebx
+        .byte 191, 36, 112              ; mov di, 0x7024
+.L820:
+        .byte 102, 184, 32, 232, 0, 0   ; mov eax, 0xE820
+        .byte 102, 186, 80, 65, 77, 83  ; mov edx, 'SMAP'
+        .byte 102, 185, 24, 0, 0, 0     ; mov ecx, 24
+        .byte 205, 21                   ; int 15h
+        .byte 114, 27                   ; jc .Ldone (+27)
+        .byte 102, 61, 80, 65, 77, 83   ; cmp eax, 'SMAP'
+        .byte 117, 19                   ; jne .Ldone (+19)
+        .byte 131, 199, 24              ; add di, 24
+        .byte 255, 6, 32, 112           ; inc word [0x7020]
+        .byte 131, 62, 32, 112, 20      ; cmp word [0x7020], 20
+        .byte 115, 5                    ; jae .Ldone (+5)
+        .byte 102, 133, 219             ; test ebx, ebx
+        .byte 117, 207                  ; jne .L820 (-49)
+.Ldone:
+        .byte 228, 146                  ; in al, 0x92   (A20 on)
+        .byte 12, 2                     ; or al, 2
+        .byte 230, 146                  ; out 0x92, al
+        .byte 184, 0, 32                ; mov ax, 0x2000
+        .byte 142, 216                  ; mov ds, ax
+        .byte 15, 1, 22                 ; lgdt [x_gdt_ptr]
+        .half 110                       ; x_gdt_ptr's offset in the segment (count the bytes above)
+        .byte 102, 15, 32, 192          ; mov eax, cr0
+        .byte 102, 131, 200, 1          ; or eax, 1
+        .byte 102, 15, 34, 192          ; mov cr0, eax
+        .byte 102, 234                  ; jmp far 8:x_stub32
+        .word x_stub32
+        .half 8
+x_gdt_ptr:
+        .half 31                        ; four entries
+        .word x_gdt
+x_gdt:
+        .dword 0
+        .dword 0xcf9a000000ffff         ; 8: 32-bit code
+        .dword 0xcf92000000ffff         ; 16: data
+        .dword 9176524045418496         ; 24: 64-bit code (the kernel stub's value)
+
+; ---- protected mode: identity tables (4 GiB of 2 MiB pages at
+; 0x40000, so the PCI MMIO hole is mapped for modern virtio;
+; its top gigabyte uncached), PAE, long mode, the 64-bit segment ----
+        .bits32
+x_stub32:
+        MOVL  eax, 16
+        MOVW  ds, rax
+        MOVW  es, rax
+        MOVW  ss, rax
+        LI    rsp, 126976               ; 0x1F000, until the 64-bit entry sets it again
+        LI    rdi, 262144               ; zero the six tables at 0x40000
+        LI    rcx, 0
+.Lzero: MOVL  0(rdi), rcx
+        MOVL  4(rdi), rcx
+        ADDL  rdi, 8
+        CMPL  rdi, 286720
+        JNE   .Lzero
+        LI    rdi, 270336               ; the PDs at 0x42000: 2048 identity 2 MiB pages
+        LI    rcx, 0
+.Lfill: MOVL  rax, rcx
+        SHLL  rax, 21
+        ORL   rax, 131
+        CMPL  rcx, 1536                 ; the top gigabyte (MMIO): uncached
+        JB    .Lfc
+        ORL   rax, 16
+.Lfc:   MOVL  0(rdi), rax
+        ADDL  rdi, 8
+        INCL  rcx
+        CMPL  rcx, 2048
+        JNE   .Lfill
+        LI    rdi, 266240               ; PDPT at 0x41000 -> the four PDs, PML4[0] -> the PDPT
+        LI    rax, 270339
+        MOVL  0(rdi), rax
+        LI    rax, 274435
+        MOVL  8(rdi), rax
+        LI    rax, 278531
+        MOVL  16(rdi), rax
+        LI    rax, 282627
+        MOVL  24(rdi), rax
+        LI    rax, 266243
+        LI    rdi, 262144
+        MOVL  0(rdi), rax
+        MOVL  rax, cr4
+        ORL   rax, 32
+        MOVL  cr4, rax
+        LI    rax, 262144
+        MOVL  cr3, rax
+        LI    rcx, -1073741696
+        RDMSR
+        ORL   rax, 256
+        WRMSR
+        MOVL  rax, cr0
+        ORL   rax, -2147483648
+        MOVL  cr0, rax
+        JMPF  x_start64, 24
+        .bits64
+
+; ---- long mode: the stack, then loader.c ----
+x_start64:
+        MOVQ  rax, cr0
+        ANDQ  rax, -5
+        ORQ   rax, 2
+        MOVQ  cr0, rax
+        MOVQ  rax, cr4
+        ORQ   rax, 1536
+        MOVQ  cr4, rax
+        LI    rsp, 126976               ; 0x1F000
+        LI    rbp, 0
+        CALL  loader_main
+l_hang: CLI
+.Lhh:   HLT
+        JMP   .Lhh
+
+; l_handoff(entry, mbinfo): back to 32-bit protected mode without
+; paging, then the kernel's Multiboot entry (eax the magic, ebx
+; the information), as QEMU's -kernel leaves it
+l_handoff:
+        LA    rax, l_entry
+        MOVQ  0(rax), rdi
+        LA    rax, l_mb
+        MOVQ  0(rax), rsi
+        CLI
+        PUSH  8
+        LA    rax, .Lcom32
+        PUSH  rax
+        RETFQ
+        .bits32
+.Lcom32:
+        MOVL  eax, 16
+        MOVW  ds, rax
+        MOVW  es, rax
+        MOVW  ss, rax
+        MOVL  rax, cr0
+        ANDL  rax, 2147483647
+        MOVL  cr0, rax
+        LI    rcx, -1073741696
+        RDMSR
+        ANDL  rax, -257
+        WRMSR
+        JMPF  .Lpm32, 8
+.Lpm32:
+        LI    rsi, l_entry
+        MOVL  rcx, 0(rsi)
+        LI    rsi, l_mb
+        MOVL  rbx, 0(rsi)
+        LI    rax, 732803074            ; 0x2BADB002
+        JMP   rcx
+        .bits64
+
+; port I/O, as the kernel's (entry.tas)
+l_inb:  MOVL  edx, rdi
+        INB
+        MOVZBQ rax, rax
+        RET
+l_outb: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTB
+        RET
+l_inw:  MOVL  edx, rdi
+        INW
+        MOVZWQ rax, rax
+        RET
+l_outw: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTW
+        RET
+l_inl:  MOVL  edx, rdi
+        INL
+        RET
+l_outl: MOVL  edx, rdi
+        MOVQ  rax, rsi
+        OUTL
+        RET
+
+        .data
+l_entry: .dword 0
+l_mb:    .dword 0

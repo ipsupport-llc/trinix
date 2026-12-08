@@ -9,10 +9,11 @@
 #include "net.h"
 #include "version.h"
 
-enum { D_KERNEL, D_VM, D_FS, D_NET, D_CORE, D_INET4, D_TCP, D_UNIX };
+enum { D_KERNEL, D_VM, D_FS, D_NET, D_CORE, D_INET4, D_TCP, D_IP, D_UNIX, D_IRQ, D_HW };
 struct sysdir sysdirs[] = {
     { "kernel", -1 }, { "vm", -1 }, { "fs", -1 }, { "net", -1 },
-    { "core", D_NET }, { "inet4", D_NET }, { "tcp", D_INET4 }, { "unix", D_NET }, { 0, 0 }
+    { "core", D_NET }, { "inet4", D_NET }, { "tcp", D_INET4 }, { "ip", D_INET4 },
+    { "unix", D_NET }, { "irq", D_KERNEL }, { "hw", -1 }, { 0, 0 }
 };
 struct sysctl sysctls[] = {
     { D_KERNEL, "ostype", 0 }, { D_KERNEL, "osrelease", 0 }, { D_KERNEL, "version", 0 },
@@ -20,6 +21,11 @@ struct sysctl sysctls[] = {
     { D_KERNEL, "printk_console", 1 }, { D_KERNEL, "pid_max", 0 }, { D_KERNEL, "hz", 0 },
     { D_KERNEL, "bootargs", 0 }, { D_KERNEL, "poweroff_code", 1 }, { D_KERNEL, "runlevel", 1 },
     { D_KERNEL, "bootslot", 0 }, { D_KERNEL, "bootok", 1 }, { D_KERNEL, "basetree", 0 },
+    { D_KERNEL, "image_end", 0 },
+    { D_KERNEL, "heartbeat", 1 }, { D_KERNEL, "wallclock", 0, &wallclock },
+    { D_KERNEL, "watchdog", 1, &watchdog_enabled, 0, 1 },
+    { D_KERNEL, "panic", 1, &panic_reboot, 0, 3600 },
+    { D_KERNEL, "ctrlaltdel", 1, &ctrlaltdel, 0, 1 },
     { D_KERNEL, "maxfiles", 1, &maxfiles, 1, MAXFILES_CAP },
     { D_KERNEL, "openfiles", 0, &openfiles },
     { D_KERNEL, "maxlocks", 1, &maxlocks, 1, MAXFILES_CAP },
@@ -32,10 +38,34 @@ struct sysctl sysctls[] = {
     { D_UNIX, "bufsize", 1, &unix_bufsize, 2187, 1594323 },
     { D_TCP, "max_conns", 1, &tcp_max_conns, 1, TCP_MAX_CONNS_CAP },
     { D_TCP, "conns", 0, &tcp_conns },
+    { D_IP, "forwarding", 1, &ip_forwarding, 0, 1 },
+    { D_HW, "temperature", 0 }, { D_HW, "cpu_mhz", 0, &hw_cpu_mhz }, { D_HW, "throttle", 0, &hw_throttle },
+    { D_HW, "temp_passive", 1, &hw_temp_passive, 40000, 95000 },
+    { D_HW, "temp_critical", 1, &hw_temp_critical, 90000, 110000 },
+    { D_IRQ, "console", 1 }, { D_IRQ, "net0", 1 }, { D_IRQ, "net1", 1 }, { D_IRQ, "disk", 1 }, { D_IRQ, "usb", 1 },
     { 0, 0, 0 }
 };
 char khostname[65] = "trinix";
 char kbootargs[128];
+extern char _end[];
+long heartbeat_enabled = 1;
+/* the hart each device slot's interrupt goes to (kernel.irq.*, in the
+ * order of IRQS_*): the console on the boot hart, the network ports and
+ * the disk and USB each on another, so hart 0 does not take them all */
+long irq_hart[IRQ_SLOTS] = { 0, 1, 2, 3, 3 };
+static int irq_slot(struct sysctl *c)
+{
+    static char *names[IRQ_SLOTS] = { "console", "net0", "net1", "disk", "usb" };
+    if (c->dir != D_IRQ) return -1;
+    for (int k = 0; k < IRQ_SLOTS; k++) if (!kstrcmp(c->name, names[k])) return k;
+    return -1;
+}
+/* a board's temperature sensor and CPU clock (riscv64 thermal.c): in
+ * thousandths of a degree Celsius, the trip points the JH7110's */
+long hw_thermal, hw_temperature, hw_cpu_mhz, hw_throttle;
+long hw_temp_passive = 85000, hw_temp_critical = 100000;
+long watchdog_enabled = 1;              /* a board's running watchdog (riscv64 board.c) */
+long ctrlaltdel = 1;                    /* Ctrl-Alt-Del on a keyboard reboots (ctrlaltdel_request) */
 long poweroff_code;                     /* init's exit code at power-off */
 long runlevel;                          /* set by init */
 
@@ -63,6 +93,7 @@ long sysctl_value(int i, char *buf, long cap)
     sn_ = 0;
     scap_ = cap;
     if (c->num) putn(*c->num);
+    else if (irq_slot(c) >= 0) putn(irq_hart[irq_slot(c)]);
     else if (!kstrcmp(n, "ostype")) put("trinix");
     else if (!kstrcmp(n, "osrelease")) put(TRINIX_RELEASE);
     else if (!kstrcmp(n, "version")) put(TRINIX_BUILD);
@@ -73,6 +104,9 @@ long sysctl_value(int i, char *buf, long cap)
     else if (!kstrcmp(n, "pid_max")) putn(NPROC);
     else if (!kstrcmp(n, "hz")) putn(1000 / TICK_MS);
     else if (!kstrcmp(n, "bootargs")) put(kbootargs);
+    else if (!kstrcmp(n, "image_end")) putn((long)_end);   /* a kernel map's "bss ..END" (insmod) */
+    else if (!kstrcmp(n, "heartbeat")) putn(heartbeat_enabled);
+    else if (!kstrcmp(n, "temperature")) { if (hw_thermal) putn(hw_temperature); else put("-"); }
     else if (!kstrcmp(n, "poweroff_code")) putn(poweroff_code);
     else if (!kstrcmp(n, "runlevel")) putn(runlevel);
     else if (!kstrcmp(n, "bootslot")) put(bootinfo_slot());
@@ -115,6 +149,10 @@ long sysctl_write(int i, char *v, long len)
     if (c->num) {
         if (!digits || num < c->lo || num > c->hi) return -EINVAL;
         *c->num = num;
+    } else if (irq_slot(c) >= 0) {
+        if (!digits || neg) return -EINVAL;
+        long r = arch_irq_route(irq_slot(c), (int)num);
+        if (r < 0) return r;
     } else if (!kstrcmp(name, "hostname")) {
         if (len == 0 || len > 64) return -EINVAL;
         safestrcpy(khostname, v, 65);
@@ -122,12 +160,25 @@ long sysctl_write(int i, char *v, long len)
         if (len == 0) return -EINVAL;
         safestrcpy(core_pattern, v, MAXPATH);
     } else if (!kstrcmp(name, "core_dumps")) core_dumps = num != 0;
+    else if (!kstrcmp(name, "heartbeat")) {
+        if (len != 1 || (v[0] != '0' && v[0] != '1')) return -EINVAL;
+        if (heartbeat_enabled != num) {
+            heartbeat_enabled = num;
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+            arch_heartbeat_set();
+#endif
+        }
+    }
     else if (!kstrcmp(name, "poweroff_code")) { poweroff_code = num; return 0; }
     else if (!kstrcmp(name, "runlevel")) { runlevel = num; return 0; }   /* set by init, not logged */
     else if (!kstrcmp(name, "bootok")) { if (num) bootinfo_confirm(); return 0; }
     else if (!kstrcmp(name, "printk_console")) printk_console = num != 0;
     else return -EACCES;
     dotted(c->dir, full, sizeof full);
-    kprintf("sysctl: %s.%s = %s\n", full, name, v);
+    /* The command prints its own result. Keep the audit line in dmesg. */
+    int console = printk_console;
+    printk_console = 0;
+    kprintf("%s.%s = %s\n", full, name, v);
+    printk_console = console;
     return 0;
 }

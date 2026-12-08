@@ -5,8 +5,11 @@
  * kernel's symbols, at the address the kernel gives it: tld -r -b BASE
  * -K KMAP -e mod_init. KMAP is /boot/kernel.<slot>.map for the kernel
  * slot the running kernel came from (kinstall writes it), else
- * /boot/kernel.map. The kernel then copies the image in and calls
- * mod_init; rmmod calls mod_exit.
+ * /boot/kernel.map. A map whose image does not end where the running
+ * kernel's does (kernel.image_end) is another kernel's, and a module
+ * linked against it would call into the wrong places: insmod refuses
+ * it. The kernel then copies the image in and calls mod_init; rmmod
+ * calls mod_exit.
  *
  * The image: on trivm a TRX file (its header gives the entry and the
  * size); on riscv64 tld -r writes the raw bytes from BASE, and the map
@@ -96,6 +99,28 @@ static long symbol(char *want)
     return v;
 }
 
+/* does KMAP describe the running kernel? its first line ends with
+ * "bss ..END", the kernel's own end; a kernel without image_end passes */
+static int same_kernel(const char *kmap)
+{
+    char line[256], v[64];
+    long mine = -1, theirs = -1;
+    FILE *f = fopen("/proc/sys/kernel/image_end", "r");
+    if (f) { if (fgets(v, sizeof v, f)) mine = atol(v); fclose(f); }
+    f = fopen(kmap, "r");
+    if (f) {
+        if (fgets(line, sizeof line, f)) {
+            char *p = strstr(line, "bss ..");
+            if (p) theirs = atol(p + 6);
+        }
+        fclose(f);
+    }
+    if (mine < 0 || theirs < 0 || mine == theirs) return 1;
+    fprintf(stderr, "insmod: %s is another kernel's map (its image ends at %ld, the running kernel's at %ld)\n",
+            kmap, theirs, mine);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     long entry, len, base;
@@ -109,13 +134,22 @@ int main(int argc, char **argv)
     snprintf(trx, sizeof trx, "/tmp/insmod.%d.trx", (int)getpid());
     snprintf(map, sizeof map, "/tmp/insmod.%d.map", (int)getpid());
     if (access(obj, R_OK) < 0) { perror(obj); return 1; }
+    int slot = '-';
     FILE *bs = fopen("/proc/sys/kernel/bootslot", "r");   /* the running kernel's own map */
     if (bs) {
-        int c = fgetc(bs);
+        slot = fgetc(bs);
         fclose(bs);
         char m[64];
-        snprintf(m, sizeof m, "/boot/kernel.%c.map", c);
-        if ((c == 'A' || c == 'B') && access(m, R_OK) == 0) snprintf(kmap, sizeof kmap, "%s", m);
+        snprintf(m, sizeof m, "/boot/kernel.%c.map", slot);
+        if ((slot == 'A' || slot == 'B') && access(m, R_OK) == 0) snprintf(kmap, sizeof kmap, "%s", m);
+    }
+    /* a VisionFive 2 runs the Image on its boot partition, whatever the
+     * slot: its map is the root's; same_kernel catches a mismatch */
+    if (access("/usr/lib/visionfive2.map", R_OK) == 0) snprintf(kmap, sizeof kmap, "/usr/lib/visionfive2.map");
+    if (!same_kernel(kmap)) {
+        if (!strcmp(kmap, "/usr/lib/visionfive2.map"))
+            fprintf(stderr, "insmod: boot the VisionFive 2 Image that matches the root (sysupdate installs both)\n");
+        return 1;
     }
     if (link_at(FIRST_BASE) < 0 || header(&entry, &len) < 0) {
         fprintf(stderr, "insmod: cannot link %s against %s\n", obj, kmap);

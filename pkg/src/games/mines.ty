@@ -1,0 +1,191 @@
+#!/usr/bin/ty
+# mines - minesweeper: open every square that hides no mine (games(6))
+# mines [easy|medium|hard]. Arrow keys or hjkl move, space or Enter
+# opens, f flags, space on an open number whose flags are all placed
+# opens its neighbours, n starts a new game, q quits. The first square
+# opened is never a mine, nor are its neighbours.
+import os
+import random
+import sys
+import term
+import time
+
+LEVELS = {"easy": (9, 9, 10), "medium": (16, 16, 40), "hard": (16, 30, 99)}
+MOVES = {"UP": (-1, 0), "DOWN": (1, 0), "LEFT": (0, -1), "RIGHT": (0, 1),
+         "k": (-1, 0), "j": (1, 0), "h": (0, -1), "l": (0, 1)}
+
+rows = 9
+cols = 9
+mines = 10
+mine: list[list[bool]] = []
+shown: list[list[bool]] = []
+flag: list[list[bool]] = []
+near: list[list[int]] = []
+
+
+def seed_from_env() -> None:
+    s = os.getenv("GAMES_SEED", "")
+    if s.isdigit():
+        random.seed(int(s))
+
+
+def grid_bool() -> list[list[bool]]:
+    return [[False for _ in range(cols)] for _ in range(rows)]
+
+
+def neighbours(r: int, c: int) -> list[tuple[int, int]]:
+    return [(r + dr, c + dc) for dr in [-1, 0, 1] for dc in [-1, 0, 1]
+            if (dr != 0 or dc != 0) and 0 <= r + dr < rows and 0 <= c + dc < cols]
+
+
+def new_game() -> None:
+    global mine, shown, flag, near
+    mine, shown, flag = grid_bool(), grid_bool(), grid_bool()
+    near = [[0 for _ in range(cols)] for _ in range(rows)]
+
+
+def lay_mines(safe_r: int, safe_c: int) -> None:
+    """After the first open: mines anywhere but that square and its neighbours."""
+    keep = neighbours(safe_r, safe_c) + [(safe_r, safe_c)]
+    spots = [(r, c) for r in range(rows) for c in range(cols) if (r, c) not in keep]
+    for r, c in random.sample(spots, mines):
+        mine[r][c] = True
+    for r in range(rows):
+        for c in range(cols):
+            near[r][c] = len([1 for nr, nc in neighbours(r, c) if mine[nr][nc]])
+
+
+def open_square(r: int, c: int) -> bool:
+    """Opens a square, and the region around it when it touches no mine.
+    False when it was a mine."""
+    if shown[r][c] or flag[r][c]:
+        return True
+    if mine[r][c]:
+        shown[r][c] = True
+        return False
+    todo = [(r, c)]
+    while todo:
+        cr, cc = todo.pop()
+        if shown[cr][cc] or flag[cr][cc]:
+            continue
+        shown[cr][cc] = True
+        if near[cr][cc] == 0:
+            todo += [(nr, nc) for nr, nc in neighbours(cr, cc) if not shown[nr][nc]]
+    return True
+
+
+def chord(r: int, c: int) -> bool:
+    """On an open number with as many flags around it: open the rest."""
+    around = neighbours(r, c)
+    if len([1 for nr, nc in around if flag[nr][nc]]) != near[r][c]:
+        return True
+    ok = True
+    for nr, nc in around:
+        if not open_square(nr, nc):
+            ok = False
+    return ok
+
+
+def cleared() -> bool:
+    return all(shown[r][c] or mine[r][c] for r in range(rows) for c in range(cols))
+
+
+def flags() -> int:
+    return len([1 for r in range(rows) for c in range(cols) if flag[r][c]])
+
+
+def cell(r: int, c: int, over: bool) -> str:
+    if over and mine[r][c]:
+        return "X" if shown[r][c] else "F" if flag[r][c] else "*"
+    if over and flag[r][c]:
+        return "x"                      # a wrong flag
+    if flag[r][c]:
+        return "F"
+    if not shown[r][c]:
+        return "."
+    return str(near[r][c]) if near[r][c] else " "
+
+
+def draw(cur_r: int, cur_c: int, seconds: int, over: bool, note: str) -> None:
+    out = term.clear() + term.move(0, 0)
+    out += f"mines {str(mines - flags()):>3}   time {str(seconds):>3}   arrows/hjkl, space open, f flag, n new, q quit"
+    out += term.move(1, 0) + "+" + "-" * (2 * cols + 1) + "+"
+    for r in range(rows):
+        line = term.move(r + 2, 0) + "| "
+        for c in range(cols):
+            ch = cell(r, c, over)
+            if r == cur_r and c == cur_c and not over:
+                line += term.inverse() + ch + term.style(-1, -1, False) + " "
+            else:
+                line += ch + " "
+        out += line + "|"
+    out += term.move(rows + 2, 0) + "+" + "-" * (2 * cols + 1) + "+"
+    if note:
+        out += term.move(rows + 3, 0) + term.inverse() + " " + note + " " + term.style(-1, -1, False)
+    term.frame(out)
+
+
+def main() -> int:
+    global rows, cols, mines
+    level = sys.argv[1] if len(sys.argv) > 1 else "easy"
+    if level not in LEVELS:
+        print("usage: mines [easy|medium|hard]")
+        return 2
+    rows, cols, mines = LEVELS[level]
+    if not term.start():
+        print("mines needs a terminal on both input and output.")
+        return 1
+    seed_from_env()
+    try:
+        size = term.size()
+        if size[0] < rows + 4 or size[1] < 2 * cols + 3:
+            term.stop()
+            print(f"mines {level} needs a {2 * cols + 3}x{rows + 4} terminal; try a smaller level.")
+            return 1
+        while True:                         # one game per pass
+            new_game()
+            r, c = rows // 2, cols // 2
+            started = False
+            over = False
+            start = 0
+            seconds = 0
+            note = ""
+            while True:
+                if started and not over:
+                    seconds = time.monotonic() - start
+                draw(r, c, seconds, over, note)
+                k = term.key(1000 if started and not over else -1)
+                if k == "":
+                    continue                # the clock ticks
+                if k == "q" or k == "Q" or k == "EOF":
+                    return 0
+                if k == "n" or k == "N":
+                    break
+                if over:
+                    continue
+                note = ""
+                if k in MOVES:
+                    dr, dc = MOVES[k]
+                    r, c = (r + dr) % rows, (c + dc) % cols
+                elif k == "f" or k == "F":
+                    if not shown[r][c]:
+                        flag[r][c] = not flag[r][c]
+                elif k == " " or k == "ENTER":
+                    if not started:
+                        lay_mines(r, c)
+                        started = True
+                        start = time.monotonic()
+                    ok = chord(r, c) if shown[r][c] else open_square(r, c)
+                    if not ok:
+                        over = True
+                        note = "boom! n for a new game, q to quit"
+                    elif cleared():
+                        over = True
+                        seconds = time.monotonic() - start
+                        note = f"cleared in {seconds} s! n for a new game, q to quit"
+    finally:
+        term.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

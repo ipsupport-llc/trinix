@@ -10,26 +10,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-static char *readfile(char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "ty: cannot open %s\n", path); exit(2); }
-    long cap = 4096, n = 0;
-    char *s = xalloc(cap);
-    int c;
-    while ((c = getc(f)) != EOF) {
-        if (n + 2 > cap) {
-            char *t = xalloc(cap * 2);
-            memcpy(t, s, n);
-            s = t;
-            cap *= 2;
-        }
-        s[n++] = (char)c;
-    }
-    s[n] = 0;
-    fclose(f);
-    return s;
-}
+/* readfile() is in umod.c: it also reads the program's modules. */
 
 /* run prog with argv (argv[0] may differ from prog) */
 static int run(char *prog, char **argv)
@@ -74,12 +55,11 @@ int main(int argc, char **argv)
             else usage();
         }
     srcname = file;
-    lex(readfile(file), 1);
-    Node *prog = parse_file();
+    umod_prepare(file);
     Buf code;
     code.s = 0;
     code.n = code.cap = 0;
-    gen_program(prog, &code);
+    umod_gen(&code);
     if (mode == 'C') {
         fputs(bstr(&code), stdout);
         return 0;
@@ -103,6 +83,7 @@ int main(int argc, char **argv)
     cc[0] = "cc"; cc[1] = "-o"; cc[2] = mode == 'c' ? out : exe; cc[3] = cfile;
     if (uses_tls || uses_crypto) cc[nc++] = "/usr/lib/libtls.a";     /* ssl, https, hashlib: ports/tls */
     if (uses_sqlite) cc[nc++] = "/usr/lib/libsqlite3.a";              /* sqlite3: ports/sqlite */
+    if (uses_zlib) cc[nc++] = "/usr/lib/libz.a";                      /* zlib: ports/gzip */
     cc[nc] = 0;
     int r = run(cc[0], cc);
     unlink(cfile);

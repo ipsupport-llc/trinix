@@ -26,6 +26,9 @@
 #define STAGE_END    0x84C00000L
 
 #define REG(k) (*(volatile long *)(0x10000000L + 8 * (k)))
+#define IPEND     21
+#define IACK      22
+#define IRQ_POWER 5
 #define BW 512                 /* 8-byte words in a 4096-byte block */
 #define BB 4096
 

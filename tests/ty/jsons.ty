@@ -55,3 +55,8 @@ try:
     y: list[int] = json.loads("[1")
 except ValueError as e:
     print("ValueError", e)
+
+try:
+    uni: list[str] = json.loads('["é€" "x"]')
+except json.JSONDecodeError as e:
+    print(e)

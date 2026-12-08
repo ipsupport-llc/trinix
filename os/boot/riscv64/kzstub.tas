@@ -1,0 +1,97 @@
+; kzstub.tas - the start of a compressed riscv64 kernel (tools/kzip.c,
+; docs/OS.md "Boot"). kzip appends a header and the kernel's loaded
+; bytes in the LZ4 block format at kz_payload; this decompresses them to
+; the kernel's link address, zeroes the rest up to the end of its .bss,
+; and jumps to the kernel's entry with every argument register as the
+; firmware or the emulator left it: only t0-t6 and s2-s7 are used here.
+;
+; Like the kernel's own first words, the second word is KERNEL_SMODE, so
+; the firmware enters this in S mode with a2 = SBI_HANDOFF, on hart 0
+; only (the other harts start at the kernel's ap_entry through SBI HSM,
+; never here). The emulator running the file itself starts every hart in
+; M mode at the entry: hart 0 goes on, the others wait for good, as the
+; kernel would have them do.
+        .text
+        .global kz_start, kz_payload
+
+kz_start:
+        J     .Lgo
+        .byte 83, 73, 66, 83          ; KERNEL_SMODE ("SBIS"), little-endian
+.Lgo:   LI    t0, 5456457             ; SBI_HANDOFF: under the firmware, hart 0
+        BEQ   a2, t0, .Lfirst
+        BNEZ  a0, .Lmpark             ; the emulator's other harts
+.Lfirst:
+        LA    s2, kz_payload
+        LWU   t0, 0(s2)
+        LI    t1, 0x31305a4b          ; "KZ01"
+        BNE   t0, t1, .Lstuck
+        LD    s3, 8(s2)               ; where the kernel goes
+        LD    s4, 16(s2)              ; its entry
+        LD    s5, 24(s2)              ; bytes to make
+        LD    s6, 32(s2)              ; the end of its .bss
+        LD    t1, 40(s2)              ; compressed bytes
+        LD    t2, 48(s2)              ; their offset from the header
+        ADD   t0, s2, t2              ; t0: input, t1: its end
+        ADD   t1, t0, t1
+        MV    t2, s3                  ; t2: output
+; a sequence: a token (literals << 4 | match - 4), more length bytes
+; while 255 for a nibble of 15, the literals, a 2-byte offset back into
+; the output and more match length bytes; the last one has no match
+.Lseq:  BGEU  t0, t1, .Ldone
+        LBU   t3, 0(t0)               ; t3: the token
+        ADDI  t0, t0, 1
+        SRLI  t4, t3, 4               ; t4: literals
+        LI    t5, 15
+        BNE   t4, t5, .Llit
+.Llmore: LBU  t6, 0(t0)
+        ADDI  t0, t0, 1
+        ADD   t4, t4, t6
+        LI    t5, 255
+        BEQ   t6, t5, .Llmore
+.Llit:  BEQZ  t4, .Lmatch
+.Llcopy: LBU  t6, 0(t0)
+        SB    t6, 0(t2)
+        ADDI  t0, t0, 1
+        ADDI  t2, t2, 1
+        ADDI  t4, t4, -1
+        BNEZ  t4, .Llcopy
+.Lmatch: BGEU t0, t1, .Ldone
+        LBU   t4, 0(t0)               ; the offset, little-endian
+        LBU   t6, 1(t0)
+        SLLI  t6, t6, 8
+        OR    t4, t4, t6
+        ADDI  t0, t0, 2
+        SUB   s7, t2, t4              ; s7: the match in the output
+        ANDI  t5, t3, 15              ; t5: its length - 4
+        LI    t6, 15
+        BNE   t5, t6, .Lmlen
+.Lmmore: LBU  t6, 0(t0)
+        ADDI  t0, t0, 1
+        ADD   t5, t5, t6
+        LI    t4, 255
+        BEQ   t6, t4, .Lmmore
+.Lmlen: ADDI  t5, t5, 4
+.Lmcopy: LBU  t6, 0(s7)               ; a byte at a time: the match may overlap
+        SB    t6, 0(t2)
+        ADDI  s7, s7, 1
+        ADDI  t2, t2, 1
+        ADDI  t5, t5, -1
+        BNEZ  t5, .Lmcopy
+        J     .Lseq
+.Ldone: ADD   t3, s3, s5
+        BNE   t2, t3, .Lstuck         ; not the size kzip wrote down
+.Lzero: BGEU  t2, s6, .Lgo2           ; .bss and what lies between
+        SB    zero, 0(t2)
+        ADDI  t2, t2, 1
+        J     .Lzero
+.Lgo2:  FENCE.I
+        JR    s4
+
+.Lstuck: WFI                          ; a broken image: kzip checked it, the firmware its sum
+        J     .Lstuck
+.Lmpark: LI   t0, 8                   ; mie: MSIE, so the emulator lets the WFI sleep
+        CSRW  mie, t0
+.Lmwait: WFI
+        J     .Lmwait
+        .align 8
+kz_payload:

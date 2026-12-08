@@ -6,17 +6,19 @@
  * are numbers (a.b.c.d = a*2^24 + b*2^16 + c*2^8 + d); host and network
  * order are the same thing here, so htons and htonl do nothing.
  *
- * What it does not do (yet): fragments (dropped; the gateway's MTU is
- * the same 1500), IP options, TCP out-of-order queues, window scaling,
- * SACK, congestion control. Packets to 127/8 and to our own addresses
+ * Limits: IP options are ignored. TCP has no out-of-order queue,
+ * SACK or congestion control. Packets to 127/8 and to our own addresses
  * go out on the core's loopback device, lo (127.0.0.1/8, no ARP).
  *
- * The parts: this file (addresses, ARP, IP, ICMP, sockets), inet4/udp.h
- * (UDP and raw sockets), inet4/tcp.h (TCP).
+ * The parts: this file (addresses and sockets), inet4/ip.h (ARP, IP,
+ * ICMP), inet4/udp.h (UDP and raw sockets), inet4/tcp.h (TCP).
  */
 #include "../kernel/kernel.h"
 #include "../kernel/net.h"
 #include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+#include <net/pfvar.h>
 
 #define ETH_IP   0x0800
 #define ETH_ARP  0x0806
@@ -32,12 +34,24 @@
 #define SIOCSRTGW      0x89F1                   /* trinix: the default gateway */
 #define SIOCGRTGW      0x89F2
 #define SIOCGSOCKTAB   0x89F3                   /* trinix: one socket, for netstat */
+#define SIOCDHCP       0x89F4
+#define SIOCADDRT      0x89F5                   /* trinix: static routes */
+#define SIOCDELRT      0x89F6
+#define SIOCGRTAB      0x89F7                   /* entry v[0], then dest/mask/gw/ifindex/flags */
+#define SIOCGIPSTATS   0x89F8                   /* trinix: the forwarding counters */
+#define SIOCDHCPD      0x89F9                   /* a DHCP server's socket on one interface */
 
+#define RTF_CONNECTED 1
+#define RTF_STATIC    2
+#define RTF_DEFAULT   4
+
+#define NRT 16
 static struct ifc { long addr, mask; } ifc[NNETDEV + 1];
-static long gateway;
+static struct rtent { int used, ifindex; long dest, mask, gateway; } rt[NRT];
 static long ipid = 1;
-static u8 obuf[ETH_MAXFRAME];                   /* the packet being built: IP header, payload */
+static u8 obuf[NET_MAXFRAME];                   /* the packet being built: IP header, payload */
 static struct sockops ops;
+static long frames_for(long size) { return (size + PAGE - 1) / PAGE; }
 
 static long sockport(struct socket *s);
 static void sin_put(char *a, long *alen, long addr, long port)
@@ -45,8 +59,8 @@ static void sin_put(char *a, long *alen, long addr, long port)
     struct sockaddr_in sa;
     kmemset((char *)&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = (int)port;
-    sa.sin_addr.s_addr = addr;
+    sa.sin_port = htons((in_port_t)port);          /* the user's sockaddr is in network order */
+    sa.sin_addr.s_addr = htonl((in_addr_t)addr);
     kmemcpy(a, (char *)&sa, sizeof sa);
     *alen = sizeof sa;
 }
@@ -57,19 +71,40 @@ static int sin_get(char *a, long alen, long *addr, long *port)
     if (alen < sizeof sa) return -EINVAL;
     kmemcpy((char *)&sa, a, sizeof sa);
     if (sa.sin_family != AF_INET) return -EAFNOSUPPORT;
-    if (sa.sin_port < 0 || sa.sin_port > 65535 ||
-        sa.sin_addr.s_addr < 0 || sa.sin_addr.s_addr > BCAST) return -EINVAL;
-    *port = sa.sin_port;
-    *addr = sa.sin_addr.s_addr;
+    *port = ntohs(sa.sin_port);                   /* the kernel's numbers are host order */
+    *addr = (long)ntohl(sa.sin_addr.s_addr);
+    if (*port < 0 || *port > 65535 || *addr < 0 || *addr > BCAST) return -EINVAL;
     return 0;
 }
 
 static long netpart(long a, long mask) { return a - a % (M32 - mask); }
+static long netbcast(long a, long mask) { return netpart(a, mask) + (M32 - 1 - mask); }
+
+static int mask_ok(long mask)
+{
+    if (mask < 0 || mask > BCAST) return 0;
+    long host = M32 - mask;                 /* contiguous: a power of two */
+    if (host == M32) return 1;
+    for (long p = 1; p <= M32 / 2; p *= 2) if (host == p) return 1;
+    return 0;
+}
+
+static int is_loopnet(long a) { return netpart(a, 4278190080) == LOOPNET; }
+static int is_mcast(long a) { return a / 268435456 == 14; }        /* 224/4 */
 
 static int is_local(long a)
 {
-    if (netpart(a, 4278190080) == LOOPNET) return 1;
+    if (is_loopnet(a)) return 1;
     for (int i = 1; i <= NNETDEV; i++) if (ifc[i].addr && ifc[i].addr == a) return 1;
+    return 0;
+}
+
+static int is_bcast(long a)
+{
+    if (a == BCAST) return 1;
+    for (int i = 1; i <= NNETDEV; i++)
+        if (ifc[i].addr && ifc[i].mask != BCAST && mask_ok(ifc[i].mask) && a == netbcast(ifc[i].addr, ifc[i].mask))
+            return 1;
     return 0;
 }
 
@@ -85,23 +120,109 @@ static int lo_index(void)
     return 0;
 }
 
+static int rt_find(long dest, long mask)
+{
+    for (int i = 0; i < NRT; i++)
+        if (rt[i].used && rt[i].dest == dest && rt[i].mask == mask) return i;
+    return -1;
+}
+
+/* the interface whose connected subnet holds the route's gateway */
+static int rt_resolve(struct rtent *e, long *hop)
+{
+    if (!e->gateway) return -ENETUNREACH;
+    if (e->ifindex) {
+        int i = e->ifindex;
+        if (!ifc[i].addr || !netdev_get(i) || is_lo(i) ||
+            netpart(e->gateway, ifc[i].mask) != netpart(ifc[i].addr, ifc[i].mask)) return -ENETUNREACH;
+        *hop = e->gateway;
+        return i;
+    }
+    for (int i = 1; i <= NNETDEV; i++)
+        if (ifc[i].addr && netdev_get(i) && !is_lo(i) &&
+            netpart(e->gateway, ifc[i].mask) == netpart(ifc[i].addr, ifc[i].mask)) {
+            *hop = e->gateway;
+            return i;
+        }
+    return -ENETUNREACH;
+}
+
+static int rt_add(long dest, long mask, long gateway, int ifindex)
+{
+    if (dest < 0 || dest > BCAST || gateway <= 0 || gateway > BCAST || !mask_ok(mask) ||
+        is_loopnet(gateway) || is_mcast(gateway) || is_bcast(gateway)) return -EINVAL;
+    dest = netpart(dest, mask);
+    if (rt_find(dest, mask) >= 0) return -EEXIST;
+    int free = -1;
+    for (int i = 0; i < NRT; i++) if (!rt[i].used) { free = i; break; }
+    if (free < 0) return -ENOSPC;
+    rt[free].used = 1;
+    rt[free].dest = dest;
+    rt[free].mask = mask;
+    rt[free].gateway = gateway;
+    rt[free].ifindex = ifindex;
+    return 0;
+}
+
+static int rt_del(long dest, long mask)
+{
+    if (!mask_ok(mask)) return -EINVAL;
+    int i = rt_find(netpart(dest, mask), mask);
+    if (i < 0) return -ENOENT;
+    rt[i].used = 0;
+    return 0;
+}
+
+/* the old default-gateway ioctl is the default route in the table */
+static int rt_set_default(long gateway)
+{
+    if (!gateway) { rt_del(0, 0); return 0; }
+    int i = rt_find(0, 0);
+    if (i >= 0) {
+        if (gateway < 0 || gateway > BCAST || is_loopnet(gateway) || is_mcast(gateway) || is_bcast(gateway))
+            return -EINVAL;
+        rt[i].gateway = gateway;
+        rt[i].ifindex = 0;
+        return 0;
+    }
+    return rt_add(0, 0, gateway, 0);
+}
+
+static long rt_default_gw(void)
+{
+    int i = rt_find(0, 0);
+    return i >= 0 ? rt[i].gateway : 0;
+}
+
 /* where a packet to dst goes: an ifindex (lo for our own addresses) or
- * an error; *hop is the next hop's address */
+ * an error; *hop is the next hop's address. Connected subnets are
+ * implicit routes and win a tie; among the rest the longest prefix wins. */
 static int route(long dst, long *hop)
 {
     *hop = dst;
     if (is_local(dst)) return lo_index() ? lo_index() : -ENETUNREACH;
+    long bestmask = -1, besthop = 0;
+    int bestif = 0;
     for (int i = 1; i <= NNETDEV; i++)
-        if (ifc[i].addr && netdev_get(i) && !is_lo(i) &&
-            (dst == BCAST || netpart(dst, ifc[i].mask) == netpart(ifc[i].addr, ifc[i].mask))) return i;
-    if (!gateway) return -ENETUNREACH;
-    for (int i = 1; i <= NNETDEV; i++)
-        if (ifc[i].addr && netdev_get(i) && !is_lo(i) &&
-            netpart(gateway, ifc[i].mask) == netpart(ifc[i].addr, ifc[i].mask)) {
-            *hop = gateway;
-            return i;
+        if (ifc[i].addr && netdev_get(i) && !is_lo(i) && mask_ok(ifc[i].mask) &&
+            (dst == BCAST || netpart(dst, ifc[i].mask) == netpart(ifc[i].addr, ifc[i].mask)) &&
+            ifc[i].mask > bestmask) {
+            bestmask = ifc[i].mask;
+            bestif = i;
         }
-    return -ENETUNREACH;
+    for (int k = 0; k < NRT; k++)
+        if (rt[k].used && rt[k].mask > bestmask && netpart(dst, rt[k].mask) == rt[k].dest) {
+            long gw;
+            int i = rt_resolve(&rt[k], &gw);
+            if (i > 0) {
+                bestmask = rt[k].mask;
+                bestif = i;
+                besthop = gw;
+            }
+        }
+    if (!bestif) return -ENETUNREACH;
+    *hop = besthop ? besthop : dst;
+    return bestif;
 }
 
 /* the source address for packets to dst */
@@ -113,201 +234,35 @@ static long src_for(long dst)
     return i > 0 ? ifc[i].addr : 0;
 }
 
-/* ---- ARP ---- */
-
-#define NARP  16
-#define NPEND 4
-static struct arpent { long ip, time; int ifindex, state; u8 mac[6]; } arp[NARP];
-static struct pend { long ip, len, time; int ifindex; u8 data[1500]; } pend[NPEND];
-static u8 bcastmac[6] = { 255, 255, 255, 255, 255, 255 };
-
-static void arp_send(int ifindex, long op, u8 *tmac, long tip)
-{
-    u8 p[28];
-    struct netdev *d = netdev_get(ifindex);
-    if (!d) return;
-    put16(p, 1);
-    put16(p + 2, ETH_IP);
-    p[4] = 6;
-    p[5] = 4;
-    put16(p + 6, op);
-    kmemcpy(p + 8, d->mac, 6);
-    put32(p + 14, ifc[ifindex].addr);
-    if (tmac) kmemcpy(p + 18, tmac, 6); else kmemset(p + 18, 0, 6);
-    put32(p + 24, tip);
-    net_send_eth(ifindex, op == 1 ? bcastmac : tmac, ETH_ARP, p, 28);
-}
-
-static struct arpent *arp_find(long ip)
-{
-    for (int i = 0; i < NARP; i++) if (arp[i].state && arp[i].ip == ip) return &arp[i];
-    return 0;
-}
-
-static void arp_learn(int ifindex, long ip, u8 *mac, int add)
-{
-    struct arpent *e = arp_find(ip);
-    if (!e && !add) return;
-    if (!e) {
-        e = &arp[0];                              /* a free one, else the oldest */
-        for (int i = 0; i < NARP; i++) {
-            if (!arp[i].state) { e = &arp[i]; break; }
-            if (arp[i].time < e->time) e = &arp[i];
-        }
-    }
-    e->ip = ip;
-    e->ifindex = ifindex;
-    e->state = 2;
-    e->time = clock_ms();
-    kmemcpy(e->mac, mac, 6);
-    for (int i = 0; i < NPEND; i++)               /* what waited for it */
-        if (pend[i].len && pend[i].ip == ip) {
-            net_send_eth(ifindex, mac, ETH_IP, pend[i].data, pend[i].len);
-            pend[i].len = 0;
-        }
-}
-
-static void arp_rx(int ifindex, u8 *f, long len)
-{
-    u8 *p = f + ETH_HLEN;
-    if (len < ETH_HLEN + 28 || get16(p) != 1 || get16(p + 2) != ETH_IP) return;
-    long op = get16(p + 6), sip = get32(p + 14), tip = get32(p + 24);
-    int forus = ifc[ifindex].addr && tip == ifc[ifindex].addr;
-    arp_learn(ifindex, sip, p + 8, forus);
-    if (op == 1 && forus) arp_send(ifindex, 2, p + 8, sip);
-}
-
-/* send the IP packet in obuf (len bytes) toward hop */
-static long link_send(int ifindex, long hop, long len)
-{
-    struct arpent *e;
-    long now = clock_ms();
-    if (is_lo(ifindex)) return net_send_eth(ifindex, bcastmac, ETH_IP, obuf, len);   /* no ARP */
-    if (hop == BCAST || (ifc[ifindex].mask != BCAST &&
-                         hop == netpart(ifc[ifindex].addr, ifc[ifindex].mask) + (M32 - 1 - ifc[ifindex].mask)))
-        return net_send_eth(ifindex, bcastmac, ETH_IP, obuf, len);
-    if ((e = arp_find(hop)) && e->state == 2 && now - e->time < 600000)
-        return net_send_eth(ifindex, e->mac, ETH_IP, obuf, len);
-    struct pend *p = &pend[0];                    /* hold it (the last one per hop) */
-    for (int i = 0; i < NPEND; i++) {
-        if (pend[i].len && pend[i].ip == hop) { p = &pend[i]; break; }
-        if (!pend[i].len || pend[i].time < p->time) p = &pend[i];
-    }
-    p->ip = hop;
-    p->ifindex = ifindex;
-    p->time = now;
-    p->len = len;
-    kmemcpy(p->data, obuf, len);
-    arp_send(ifindex, 1, 0, hop);
-    return len;
-}
-
-/* ---- IP ---- */
-
-/* send obuf: its payload (len bytes at obuf + 20) is ready */
-static long ip_send(long src, long dst, long proto, long len)
-{
-    long hop;
-    u8 *h = obuf;
-    if (len + 20 > 1500) return -EMSGSIZE;
-    int i = route(dst, &hop);
-    if (i < 0) return i;
-    if (!src) src = src_for(dst);
-    h[0] = 69;                                    /* version 4, 5 words of header */
-    h[1] = 0;
-    put16(h + 2, len + 20);
-    put16(h + 4, ipid);
-    ipid = ipid % 65535 + 1;
-    put16(h + 6, 16384);                          /* don't fragment */
-    h[8] = 64;
-    h[9] = (u8)proto;
-    put16(h + 10, 0);
-    put32(h + 12, src);
-    put32(h + 16, dst);
-    put16(h + 10, net_csum_fold(net_csum(h, 20, 0)));
-    long r = link_send(i, hop, len + 20);
-    return r < 0 ? r : len;
-}
-
-static long pseudo(long src, long dst, long proto, long len)
-{
-    return src / 65536 + src % 65536 + dst / 65536 + dst % 65536 + proto + len;
-}
-
-static void icmp_input(long src, long dst, u8 *ip, u8 *p, long n);
-static void udp_input(long src, long dst, u8 *p, long n, u8 *ip);
-static void tcp_input(long src, long dst, u8 *p, long n);
-static void raw_input(long proto, u8 *ip, long n);
-
-static void ip_input(u8 *p, long n)
-{
-    if (n < 20 || p[0] / 16 != 4) return;
-    long hl = p[0] % 16 * 4, tot = get16(p + 2);
-    if (hl < 20 || tot < hl || tot > n || net_csum_fold(net_csum(p, hl, 0)) != 0) return;
-    if (get16(p + 6) % 16384 >= 8192 || get16(p + 6) % 8192) return;   /* fragments */
-    long proto = p[9], src = get32(p + 12), dst = get32(p + 16);
-    raw_input(proto, p, tot);
-    if (proto == IPPROTO_ICMP) icmp_input(src, dst, p, p + hl, tot - hl);
-    else if (proto == IPPROTO_UDP) udp_input(src, dst, p + hl, tot - hl, p);
-    else if (proto == IPPROTO_TCP) tcp_input(src, dst, p + hl, tot - hl);
-}
-
-static void ip_rx(int ifindex, u8 *f, long len)
-{
-    u8 *p = f + ETH_HLEN;
-    long dst;
-    if (len < ETH_HLEN + 20) return;
-    dst = get32(p + 16);
-    struct ifc *c = &ifc[ifindex];
-    if (is_lo(ifindex)) { if (is_local(dst)) ip_input(p, len - ETH_HLEN); return; }
-    if (!c->addr || !(dst == c->addr || dst == BCAST ||
-                      dst == netpart(c->addr, c->mask) + (M32 - 1 - c->mask))) return;
-    if (get32(p + 12) && arp_find(get32(p + 12))) arp_learn(ifindex, get32(p + 12), f + 6, 0);
-    ip_input(p, len - ETH_HLEN);
-}
-
-/* ---- ICMP ---- */
-
-static void icmp_send(long src, long dst, long type, long code, u8 *data, long n)
-{
-    u8 *p = obuf + 20;
-    if (n > 1472) n = 1472;
-    p[0] = (u8)type;
-    p[1] = (u8)code;
-    put16(p + 2, 0);
-    kmemcpy(p + 4, data, n);
-    put16(p + 2, net_csum_fold(net_csum(p, n + 4, 0)));
-    ip_send(src, dst, IPPROTO_ICMP, n + 4);
-}
-
-static void icmp_input(long src, long dst, u8 *ip, u8 *p, long n)
-{
-    if (n < 8 || net_csum_fold(net_csum(p, n, 0)) != 0) return;
-    if (p[0] == 8 && is_local(dst)) icmp_send(dst, src, 0, 0, p + 4, n - 4);   /* echo */
-}
-
-/* "port unreachable", quoting the packet's header and 8 bytes */
-static void icmp_unreach(u8 *ip, long code)
-{
-    u8 q[32];
-    long hl = ip[0] % 16 * 4;
-    kmemset(q, 0, 4);
-    kmemcpy(q + 4, ip, hl + 8 > 28 ? 28 : hl + 8);
-    icmp_send(get32(ip + 16), get32(ip + 12), 3, code, q, (hl + 8 > 28 ? 28 : hl + 8) + 4);
-}
-
+/* the packet filter (inet4/pf.h) as ip.h calls it */
+static int pf_test(int dir, int ifindex, u8 *p, long n);
+static int pf_on(void);
+#include "inet4/ip.h"
 #include "inet4/udp.h"
 #include "inet4/tcp.h"
+#include "inet4/pf.h"
+
+static int pf_on(void) { return pf_enabled; }
 
 /* netstat: entry i of TCP, then of the datagram sockets */
 static char *tstates[] = { "CLOSED", "LISTEN", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT1",
                            "FIN_WAIT2", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "TIME_WAIT" };
+
+/* the jail a TCP connection belongs to: its socket's, a not yet
+ * accepted one's listener's, else the host's */
+static int tcb_jid(struct tcb *t)
+{
+    if (t->sock) return t->sock->jid;
+    if (t->parent && t->parent->sock) return t->parent->sock->jid;
+    return 0;
+}
 
 static int socktab(long i, long *v)
 {
     if (i < 0) return -1;
     if (i < ntcb) {
         struct tcb *t = tcb_at(i);
+        if (t && cur->jid && tcb_jid(t) != cur->jid) t = 0;   /* a jail sees its own */
         v[0] = t ? IPPROTO_TCP : 0;
         if (!t) return 0;
         v[1] = t->state;
@@ -318,7 +273,7 @@ static int socktab(long i, long *v)
     i -= ntcb;
     if (i >= NDG) return -1;
     struct dpcb *d = &dgs[i];
-    v[0] = d->used ? (d->raw ? 255 : IPPROTO_UDP) : 0;
+    v[0] = d->used && (!cur->jid || (d->sock && d->sock->jid == cur->jid)) ? (d->raw ? 255 : IPPROTO_UDP) : 0;
     v[1] = 0;
     v[2] = d->laddr; v[3] = d->raw ? d->proto : d->lport; v[4] = d->raddr; v[5] = d->rport;
     v[6] = d->qn; v[7] = 0;
@@ -329,10 +284,13 @@ static int socktab(long i, long *v)
 
 static int in_create(struct socket *s)
 {
+    int j = jail_ip4();                              /* a jail with ip4=disable: no AF_INET */
+    if (j < 0) return j;
     if (s->type == SOCK_STREAM) return s->proto && s->proto != IPPROTO_TCP ? -EPROTONOSUPPORT : tcp_create(s);
-    if (s->type == SOCK_DGRAM && s->proto == IPPROTO_ICMP) return dg_create(s, 1);   /* ping, for anyone */
+    if (s->type == SOCK_DGRAM && s->proto == IPPROTO_ICMP)   /* ping, for anyone but a jail (a raw socket in all but name) */
+        return jailed() ? -EPERM : dg_create(s, 1);
     if (s->type == SOCK_DGRAM) return s->proto && s->proto != IPPROTO_UDP ? -EPROTONOSUPPORT : dg_create(s, 0);
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;   /* raw: root on the host */
     return dg_create(s, 1);
 }
 
@@ -366,6 +324,9 @@ static long in_recv(struct socket *s, u8 *buf, long n, char *a, long *alen, long
     return s->type == SOCK_STREAM ? tcp_recv(s, buf, n, flags) : dg_recv(s, buf, n, a, alen, flags);
 }
 
+static long in_send_user(struct socket *s, long va, long n) { return tcp_send_user(s, va, n); }
+static long in_recv_user(struct socket *s, long va, long n, long flags) { return tcp_recv_user(s, va, n, flags); }
+
 static long in_poll(struct socket *s) { return s->type == SOCK_STREAM ? tcp_poll(s) : dg_poll(s); }
 static void in_close(struct socket *s) { if (s->type == SOCK_STREAM) tcp_close(s); else dg_close(s); }
 static int in_shutdown(struct socket *s, int how) { return s->type == SOCK_STREAM ? tcp_shutdown(s, how) : 0; }
@@ -378,6 +339,86 @@ static int in_getname(struct socket *s, char *a, long *alen, int peer)
     return dg_getname(s, a, alen, peer);
 }
 
+static long in_ttl(struct socket *s)
+{
+    if (s->type == SOCK_STREAM) {
+        struct tcb *t = tcb(s);
+        return t ? t->ttl : 64;
+    }
+    return dpcb(s)->ttl;
+}
+
+/* The family's options: IP_TTL (1-255), IP_TOS (0-255, the whole byte);
+ * TCP_NODELAY (TCP never waits for small segments anyway), TCP_MAXSEG
+ * (get: the connection's segment size; set before connecting: a cap
+ * on it), TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT; and of SOL_SOCKET
+ * what needs the connection: SO_ERROR, SO_KEEPALIVE, SO_SNDBUF and
+ * SO_RCVBUF (the fixed sizes), SO_ACCEPTCONN. Anything else is
+ * ENOPROTOOPT, so net.c answers the socket's own options. */
+static int in_setopt(struct socket *s, long level, long name, long val)
+{
+    struct tcb *t = s->type == SOCK_STREAM ? tcb(s) : 0;
+    if (s->type == SOCK_STREAM && !t) return -ENOTCONN;
+    if (level == IPPROTO_IP && (name == IP_TTL || name == IP_TOS)) {
+        if (name == IP_TTL ? val < 1 || val > 255 : val < 0 || val > 255) return -EINVAL;
+        if (t) { if (name == IP_TTL) t->ttl = val; else t->tos = val; }
+        else if (name == IP_TTL) dpcb(s)->ttl = val;
+        else dpcb(s)->tos = val;
+        return 0;
+    }
+    if (level == IPPROTO_TCP && t) {
+        switch (name) {
+        case TCP_NODELAY: t->nodelay = val != 0; return 0;
+        case TCP_MAXSEG:
+            if (val < 88 || val > 65535) return -EINVAL;
+            t->mss_cap = val;
+            if (t->state >= ESTAB && t->mss > val) t->mss = val;
+            return 0;
+        case TCP_KEEPIDLE: if (val < 1 || val > 32767) return -EINVAL; t->ka_idle = val; return 0;
+        case TCP_KEEPINTVL: if (val < 1 || val > 32767) return -EINVAL; t->ka_intvl = val; return 0;
+        case TCP_KEEPCNT: if (val < 1 || val > 127) return -EINVAL; t->ka_cnt = val; return 0;
+        }
+        return -ENOPROTOOPT;
+    }
+    if (level == SOL_SOCKET && name == SO_KEEPALIVE && t) {
+        t->keepalive = val != 0;
+        t->ka_probes = 0;
+        t->last_rx = clock_ms();
+        return 0;
+    }
+    return -ENOPROTOOPT;
+}
+
+static int in_getopt(struct socket *s, long level, long name, long *v, long *n)
+{
+    struct tcb *t = s->type == SOCK_STREAM ? tcb(s) : 0;
+    *n = 1;
+    if (level == IPPROTO_IP && name == IP_TTL) { v[0] = in_ttl(s); return 0; }
+    if (level == IPPROTO_IP && name == IP_TOS) { v[0] = t ? t->tos : s->type == SOCK_STREAM ? 0 : dpcb(s)->tos; return 0; }
+    if (level == IPPROTO_TCP && t) {
+        switch (name) {
+        case TCP_NODELAY: v[0] = t->nodelay; return 0;
+        case TCP_MAXSEG: v[0] = t->state >= ESTAB ? t->mss : t->mss_cap ? t->mss_cap : 536; return 0;
+        case TCP_KEEPIDLE: v[0] = t->ka_idle; return 0;
+        case TCP_KEEPINTVL: v[0] = t->ka_intvl; return 0;
+        case TCP_KEEPCNT: v[0] = t->ka_cnt; return 0;
+        }
+        return -ENOPROTOOPT;
+    }
+    if (level == SOL_SOCKET) {
+        switch (name) {
+        case SO_ERROR:                           /* the pending error, given once */
+            v[0] = t ? t->err : 0;
+            if (t) t->err = 0;
+            return 0;
+        case SO_KEEPALIVE: v[0] = t ? t->keepalive : 0; return 0;
+        case SO_SNDBUF: case SO_RCVBUF: v[0] = t ? tcp_bufsize(t) : NDQ * DGSMALL; return 0;
+        case SO_ACCEPTCONN: v[0] = t && t->state == LISTEN; return 0;
+        }
+    }
+    return -ENOPROTOOPT;
+}
+
 static int ifc_index(char *name)
 {
     for (int i = 1; i <= NNETDEV; i++) {
@@ -387,43 +428,119 @@ static int ifc_index(char *name)
     return 0;
 }
 
+/* entry n of the route table for SIOCGRTAB: the connected routes,
+ * then the static ones. The interface name goes in r.name. */
+static int rt_list_entry(long n, struct ifreq *r)
+{
+    long k = n;
+    for (int i = 1; i <= NNETDEV; i++) {
+        struct netdev *d = netdev_get(i);
+        if (!d || !ifc[i].addr || !mask_ok(ifc[i].mask)) continue;
+        if (!k--) {
+            r->v[0] = netpart(ifc[i].addr, ifc[i].mask);
+            r->v[1] = ifc[i].mask;
+            r->v[2] = 0;
+            r->v[3] = i;
+            r->v[4] = RTF_CONNECTED;
+            r->v[5] = r->v[6] = r->v[7] = 0;
+            safestrcpy(r->name, d->name, sizeof r->name);
+            return 0;
+        }
+    }
+    for (int i = 0; i < NRT; i++) {
+        if (!rt[i].used) continue;
+        if (!k--) {
+            long gw;
+            int out = rt[i].ifindex, resolved;
+            if (!out && (resolved = rt_resolve(&rt[i], &gw)) > 0) out = resolved;
+            r->v[0] = rt[i].dest;
+            r->v[1] = rt[i].mask;
+            r->v[2] = rt[i].gateway;
+            r->v[3] = out;
+            r->v[4] = RTF_STATIC | (!rt[i].mask ? RTF_DEFAULT : 0);
+            r->v[5] = r->v[6] = r->v[7] = 0;
+            struct netdev *d = netdev_get(out);
+            if (d) safestrcpy(r->name, d->name, sizeof r->name);
+            else r->name[0] = 0;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
 static long in_ioctl(struct socket *s, long req, long va)
 {
     struct ifreq r;
     int i;
+    if (pf_is_ioctl(req)) return pf_ioctl(req, va);        /* pfctl(8): structures of their own */
     if (copyin(cur, (char *)&r, va, sizeof r) < 0) return -EFAULT;
-    if (req == SIOCSRTGW || req == SIOCSIFADDR || req == SIOCSIFNETMASK)
-        if (cur->uid != 0) return -EPERM;
-    if (req == SIOCSRTGW) { gateway = r.v[0]; return 0; }
-    if (req == SIOCGRTGW) r.v[0] = gateway;
+    r.name[sizeof r.name - 1] = 0;
+    if (req == SIOCSRTGW || req == SIOCADDRT || req == SIOCDELRT ||
+        req == SIOCSIFADDR || req == SIOCSIFNETMASK || req == SIOCDHCP || req == SIOCDHCPD)
+        if (cur->uid != 0 || jailed()) return -EPERM;
+    if (req == SIOCSRTGW) return rt_set_default(r.v[0]);
+    if (req == SIOCADDRT) {
+        int ifindex = r.name[0] ? ifc_index(r.name) : 0;
+        if (r.name[0] && !ifindex) return -ENODEV;
+        return rt_add(r.v[0], r.v[1], r.v[2], ifindex);
+    }
+    if (req == SIOCDELRT) return rt_del(r.v[0], r.v[1]);
+    if (req == SIOCGRTAB) { if (rt_list_entry(r.v[0], &r) < 0) return -ENOENT; }
+    else if (req == SIOCGIPSTATS) {
+        r.v[0] = ipstat_forwarded;
+        r.v[1] = ipstat_noroute;
+        r.v[2] = ipstat_ttl;
+        r.v[3] = r.v[4] = r.v[5] = r.v[6] = r.v[7] = 0;
+    }
+    else if (req == SIOCGRTGW) r.v[0] = rt_default_gw();
     else if (req == SIOCGSOCKTAB) { if (socktab(r.v[0], r.v) < 0) return -ENOENT; }
     else {
         if (!(i = ifc_index(r.name))) return -ENODEV;
+        if (req == SIOCDHCP) return dg_dhcp_bind(s, i, 0);
+        if (req == SIOCDHCPD) return dg_dhcp_bind(s, i, 1);
         if (req == SIOCGIFADDR) r.v[0] = ifc[i].addr;
         else if (req == SIOCGIFNETMASK) r.v[0] = ifc[i].mask;
         else if (req == SIOCSIFADDR) {
             ifc[i].addr = r.v[0];
             if (!ifc[i].mask) ifc[i].mask = 4294967040;   /* /24 until told */
             return 0;
-        } else if (req == SIOCSIFNETMASK) { ifc[i].mask = r.v[0]; return 0; }
+        } else if (req == SIOCSIFNETMASK) {
+            if (!mask_ok(r.v[0])) return -EINVAL;
+            ifc[i].mask = r.v[0];
+            return 0;
+        }
         else return -ENOTTY;
     }
     return copyout(cur, va, (char *)&r, sizeof r) < 0 ? -EFAULT : 0;
 }
 
-static void in_tick(void) { tcp_tick(); }
+static void in_tick(void)
+{
+    long now = clock_ms();
+    ip4_expire(reass, now);
+    pend_expire(now);
+    tcp_tick();
+    tcp_flush();                                /* a polled driver's held-back ACKs */
+    static long pf_swept;
+    if (pf_on() && now - pf_swept >= 1000) { pf_swept = now; pf_expire(now); }   /* a pass a second */
+}
 
 /* the big tables live in frames, not in the module's image: insmod
  * then copies (and the linker writes) only code and small data */
-static long tframes, dframes;
+static long tframes, dframes, ipframes, rframes;
 
-static long frames_for(long size) { return (size + PAGE - 1) / PAGE; }
 
 static void tables_free(void)
 {
+    pf_tables_free();
     tcbs_release(0);
     if (tcbs) frames_release(tcbs, tframes);
     if (dgs) frames_release(dgs, dframes);
+    if (ipmem) frames_release(ipmem, ipframes);
+    if (reass) frames_release(reass, rframes);
+    for (int i = 0; i < NPEND; i++) pend_clear(&pend[i]);
+    ipmem = 0;
+    reass = 0;
     tcbs = 0;
     dgs = 0;
     ntcb = 0;
@@ -437,7 +554,11 @@ long mod_init(void)
     ntcb = 0;
     tcp_conns = 0;
     dgs = (struct dpcb *)frames_alloc((int)dframes);
-    if (!tcbs || !dgs) { tables_free(); return -ENOMEM; }
+    ipframes = frames_for(2 * IP4_MAX);
+    rframes = frames_for(IP4_REASS * sizeof(struct ip4_frag));
+    ipmem = (u8 *)frames_alloc((int)ipframes);
+    reass = (struct ip4_frag *)frames_alloc((int)rframes);
+    if (!tcbs || !dgs || !ipmem || !reass) { tables_free(); return -ENOMEM; }
     int lo = lo_index();
     if (lo && !ifc[lo].addr) { ifc[lo].addr = LOOPNET + 1; ifc[lo].mask = 4278190080; }
     ops.create = in_create;
@@ -445,14 +566,23 @@ long mod_init(void)
     ops.connect = in_connect;
     ops.listen = in_listen;
     ops.accept = in_accept;
+    ops.dgbuf = ipmem + IP4_MAX;
+    ops.dgmax = IP4_MAX;
     ops.send = in_send;
     ops.recv = in_recv;
+#ifdef NET_BYTES
+    ops.send_user = in_send_user;                 /* the core calls these for SOCK_STREAM only: TCP */
+    ops.recv_user = in_recv_user;
+#endif
     ops.poll = in_poll;
     ops.shutdown = in_shutdown;
     ops.close = in_close;
     ops.getname = in_getname;
     ops.ioctl = in_ioctl;
+    ops.setopt = in_setopt;
+    ops.getopt = in_getopt;
     ops.tick = in_tick;
+    ops.flush = tcp_flush;
     long r = net_register_family(AF_INET, &ops);
     if (r < 0) { tables_free(); return r; }
     if ((r = net_register_proto(ETH_IP, ip_rx)) < 0) { net_unregister_family(AF_INET); tables_free(); return r; }

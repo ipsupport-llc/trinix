@@ -1,0 +1,7 @@
+sftp-server_PROGS = sftp-server
+sftp-server_MAN = sftp-server.8
+sftp-server_LIBSRC = sftp-server-main.c sftp-common.c sftp-realpath.c \
+    sshbuf.c sshbuf-getput-basic.c sshbuf-misc.c ssherr.c \
+    atomicio.c fatal.c log.c ssherr-nolibcrypto.c match.c misc.c xmalloc.c compat.c \
+    $(patsubst ports/sftp-server/%,%,$(wildcard ports/sftp-server/openbsd-compat/*.c))
+$(OSO)/ports/sftp-server/%.tas: TRC += -I ports/sftp-server

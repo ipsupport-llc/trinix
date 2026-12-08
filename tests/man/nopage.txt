@@ -1,0 +1,3 @@
+# Programs in /bin that need no manual page (tests/man/commands.py);
+# the test programs of os/tests need none either.
+cryptotest      # the crypto port's known-answer tests and benchmarks (ports/crypto)

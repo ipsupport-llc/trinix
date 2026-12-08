@@ -109,6 +109,18 @@ def tbytes_write(path: str, data: bytes) -> None:
         f.write(data)
 
 
+def monotonic_ms() -> int:
+    import time
+    return time.monotonic_ns() // 1000000
+
+
+def sleep_ms(ms: int) -> None:
+    if ms < 0:
+        raise ValueError("sleep length must be non-negative")
+    import time
+    time.sleep(ms / 1000)
+
+
 def ed25519_verify(pub: bytes, sig: bytes, msg: bytes) -> bool:
     """Is sig an Ed25519 signature of msg by the key pub? (pkg/ed25519.py)"""
     import os
@@ -119,4 +131,4 @@ def ed25519_verify(pub: bytes, sig: bytes, msg: bytes) -> bool:
 
 
 TERNARY = ["tsum", "tdot", "tmul", "tmin", "tmax", "tshl"]
-__all__ = TERNARY + ["b27encode", "b27decode", "tbytes_read", "tbytes_write", "ed25519_verify"]
+__all__ = TERNARY + ["b27encode", "b27decode", "tbytes_read", "tbytes_write", "ed25519_verify", "monotonic_ms", "sleep_ms"]

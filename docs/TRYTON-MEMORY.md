@@ -2,6 +2,10 @@
 
 docs/TRYTON.md ("Memory") has the summary; this is the design, why it
 was chosen, and why it is sound on trivm. The code is os/lib/tygc.c.
+It runs on riscv64 as well (since 2026-12-04; before, programs there
+never collected): tld gives both machines `_data` and `_end`, and a
+riscv64 pointer is an aligned 8-byte word, so the same conservative scan
+of the data, the stack and the blocks finds every root.
 
 ## What it does
 
@@ -44,6 +48,10 @@ memory bounded by what it keeps, not by what it has ever allocated.
   literals. None of it is scanned, which keeps a collection's cost
   independent of the model, and none of it may hold the only pointer to
   a block.
+
+A str's storage is a leaf on both machines. On riscv64 it contains
+UTF-8 without a separate code point index. Text code may retain an
+interior pointer while it walks that string, just as it does on trivm.
 
 ## Why this design
 

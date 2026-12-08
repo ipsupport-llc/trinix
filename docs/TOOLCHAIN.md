@@ -1,6 +1,8 @@
 # Toolchain: tas, tld, trc, cc, tfs
 
-All tools except `tfs` are written in the C subset that `trc` compiles.
+All tools except `tfs` are written in the C subset that `trc` compiles;
+trc's binary back ends are plain C and are left out of the trc built
+for trivm (docs/TOOLCHAIN-TARGETS.md §2.1, rule 4).
 The host build (`make`) and the trinix build (`/usr/src`, `cc`) use the
 same sources and produce byte-identical binaries
 (`tests/self/run.sh`).
@@ -13,16 +15,18 @@ same sources and produce byte-identical binaries
 build for. Each is one binary with a core and a part per target
 (docs/TOOLCHAIN-TARGETS.md): trc's back ends behind the `be_*` hooks
 (tools/trc/target.c dispatches them), tas.c with tas/trivm.c and
-tas/rv64.c, tld.c with tld/trivm.c and tld/rv64.c. `trivm` is the default; `riscv64`
-is being added (docs/TOOLCHAIN-RV64.md has its assembler, formats and
-back end, and what is built so far). cc and /usr/src's Makefile do not
+tas/rv64.c and tas/x86_64.c, tld.c with tld/trivm.c, tld/rv64.c and
+tld/x86_64.c. `trivm` is the default; `riscv64` is being added
+(docs/TOOLCHAIN-RV64.md has its assembler, formats and back end, and
+what is built so far); `x86_64` likewise (docs/PORT-X86-64.md §2 has
+its assembler, formats and back end). cc and /usr/src's Makefile do not
 pass `--target` yet; the host Makefile passes `--target=trivm` to all
 three (tests/arch/clang.sh drops it from the trc commands it hands to
 clang).
 
 ## tas: assembler
 
-`tas [--target=trivm|riscv64] [-o out.o] in.tas`. There is one statement per
+`tas [--target=trivm|riscv64|x86_64] [-o out.o] in.tas`. There is one statement per
 line, and `;` starts a comment. tas.c is the core (lines, labels,
 symbols, sections, `.equ`, expressions, the two passes, relocation
 records, the object's layout); tas/trivm.c has the opcode table, the
@@ -99,12 +103,14 @@ static `readline`.
 
 ## tld: linker
 
-`tld [--target=trivm|riscv64] [-o out] [-r] [-s] [-b base] [-e entry] [-M map] files...`
+`tld [--target=trivm|riscv64|x86_64] [-o out] [-r] [-s] [-b base] [-p physbase] [-e entry] [-M map] files...`
 `tld -A lib.a objects...`
 
 tld.c and tldar.h are the core (reading objects and libraries,
 resolution, layout, maps, `-K`, `-A`); tld/trivm.c has the TOB3/TLIB
-numbers, the page, the relocation kinds and the TRX writer.
+numbers, the page, the relocation kinds and the TRX writer. `-p`
+sets the physical load base of an x86_64 ELF apart from `-b`'s
+virtual addresses (a kernel loaded at 1 MiB linked above 2 GiB).
 
 - **Libraries.** A file named `*.a` is a library. A member is linked
   only if it defines a symbol that is still undefined; the first member
@@ -151,7 +157,7 @@ difference.
 
 ## trc: C compiler
 
-`trc [--target=trivm|riscv64] [-I dir] [-D name[=v]] [-o out.tas] file.c`. The
+`trc [--target=trivm|riscv64|x86_64] [-I dir] [-D name[=v]] [-o out.tas] file.c`. The
 default include directory is `/usr/include`; on the host, pass `-I
 os/include`. The target's macros (`__trivm__`, the ternary machine),
 `__trinix__` (the OS) and `__TRC__` (this compiler) are predefined. Code for the machine (trytes, trit
@@ -207,10 +213,12 @@ second and drops the first.
 - **Expressions:** `?:` (its operands take the usual arithmetic
   conversions: `n ? 1 : x64` is 64-bit), the comma operator, compound
   assignments (`u32 += i64` and `u64 <<= i64` included), casts, `sizeof`
-  (in trytes).
+  (in trytes). A shift takes the type of its promoted left operand,
+  including when trc folds it at compile time.
 - **Initializers:** for globals they may contain addresses (`&x`,
   arrays, functions, string literals, plus or minus a constant); local
-  arrays and structs can be initialized too. A file-scope `int x;` is a
+  arrays and structs can be initialized too, including nested struct
+  members initialized from struct values. A file-scope `int x;` is a
   tentative definition (C11 6.9.2): a later `int x = 1;` defines it,
   and without one it is zero, in bss emitted at the end of the file.
 - **Constant expressions** take `offsetof(T, m)` (`&((T *)0)->m`, as

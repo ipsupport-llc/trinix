@@ -9,6 +9,7 @@
 #include "trc.h"
 #include "trivm/trivm.h"
 #include "rv64/rv64.h"
+#include "x86_64/x86_64.h"
 #include "peep.h"
 #include "tfconv.h"
 #include "bfconv.h"
@@ -27,9 +28,21 @@ static char *rv64_predef[] = {
     "__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__", 0
 };
 
+/* x86_64: docs/PORT-X86-64.md §2. LP64 with a signed char; SSE2 is
+ * part of the machine, floats travel in integer registers in stage 1 */
+static char *x86_64_predef[] = {
+    "__x86_64__", "1", "__x86_64", "1", "__LP64__", "1", "_LP64", "1",
+    "__SIZEOF_INT__", "4", "__SIZEOF_LONG__", "8", "__SIZEOF_POINTER__", "8",
+    "__ORDER_LITTLE_ENDIAN__", "1234", "__ORDER_BIG_ENDIAN__", "4321",
+    "__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__", 0
+};
+
 static struct target targets[] = {
     { "trivm", TGT_TRIVM, 1, 3, 3, trivm_predef },
+#ifndef __trivm__                       /* a trc running on trivm has no binary back end (nobin/stubs.c) */
     { "riscv64", TGT_RV64, 0, 8, 8, rv64_predef },
+    { "x86_64", TGT_X86_64, 0, 8, 8, x86_64_predef },
+#endif
     { 0, 0, 0, 0, 0, 0 }
 };
 
@@ -37,6 +50,8 @@ static struct target targets[] = {
  * native compiler), else trivm */
 #if defined(__trinix__) && defined(__riscv)
 struct target *T = &targets[1];
+#elif defined(__trinix__) && defined(__x86_64__)
+struct target *T = &targets[2];
 #else
 struct target *T = &targets[0];
 #endif
@@ -101,6 +116,7 @@ void target_init(void)
     switch (T->id) {
     case TGT_TRIVM: trivm_types(); break;
     case TGT_RV64: rv_types(); break;
+    case TGT_X86_64: x_types(); break;
     default: none();
     }
     for (int i = 0; T->predef[i]; i += 2) define_macro_str(T->predef[i], T->predef[i + 1]);
@@ -124,6 +140,7 @@ struct type *tgt_ctype(int ct)
     switch (T->id) {
     case TGT_TRIVM: return trivm_ctype(ct);
     case TGT_RV64: return rv_ctype(ct);
+    case TGT_X86_64: return x_ctype(ct);
     }
     none();
     return ty_int;
@@ -179,6 +196,7 @@ int tgt_fold(int op, struct cval *a, struct cval *b, struct type *t, struct cval
     switch (T->id) {
     case TGT_TRIVM: cv_set(r, trivm_fold(op, cv_long(a), cv_long(b), &ok)); return ok;
     case TGT_RV64: return rv_fold(op, a, b, t, r);
+    case TGT_X86_64: return x_fold(op, a, b, t, r);
     }
     none();
     return 0;
@@ -213,6 +231,7 @@ void tgt_convert(struct cval *v, struct type *from, struct type *to)
         cv_set(v, trivm_wrap(x, to));
         return;
     case TGT_RV64: rv_convert_cv(v, to); return;
+    case TGT_X86_64: x_convert_cv(v, to); return;
     }
     none();
 }
@@ -224,6 +243,7 @@ struct type *tgt_lit_type(struct node *n, int uns, int longs, int dec)
 {
     switch (T->id) {
     case TGT_RV64: return rv_lit_type(n, uns, longs, dec);
+    case TGT_X86_64: return x_lit_type(n, uns, longs, dec);
     case TGT_TRIVM:
         if (n->big || longs >= 2) return uns ? ty_ullong : ty_llong;
         if (uns) return n->val >= UMOD32 ? ty_ullong : ty_uint;
@@ -248,6 +268,7 @@ int tgt_str_units(long *s, int n, int cap)
             if (s[i] > 19682 || s[i] < -9841) s[i] = '?';
         return n;
     case TGT_RV64: return rv_str_units(s, n, cap);
+    case TGT_X86_64: return x_str_units(s, n, cap);
     }
     none();
     return n;
@@ -260,7 +281,7 @@ void tgt_fconst(char *digits, int nd, long dexp, int sign, struct type *t, long 
     *lo = *hi = 0;
     switch (T->id) {
     case TGT_TRIVM: __tf_from_dec(digits, nd, dexp, sign, is_dbl(t), lo, hi); return;
-    case TGT_RV64: __bf_from_dec(digits, nd, dexp, sign, is_dbl(t), lo, hi); return;
+    case TGT_RV64: case TGT_X86_64: __bf_from_dec(digits, nd, dexp, sign, is_dbl(t), lo, hi); return;
     }
     none();
 }
@@ -270,7 +291,7 @@ int tgt_farith(int op, struct node *a, struct node *b, struct type *t, long *lo,
     int c = op == OP_ADD ? '+' : op == OP_SUB ? '-' : op == OP_MUL ? '*' : '/';
     switch (T->id) {
     case TGT_TRIVM: return __tf_arith(c, a->w_lo, a->w_hi, b->w_lo, b->w_hi, is_dbl(t), lo, hi);
-    case TGT_RV64: return __bf_arith(c, a->w_lo, a->w_hi, b->w_lo, b->w_hi, is_dbl(t), lo, hi);
+    case TGT_RV64: case TGT_X86_64: return __bf_arith(c, a->w_lo, a->w_hi, b->w_lo, b->w_hi, is_dbl(t), lo, hi);
     }
     none();
     return 0;
@@ -281,7 +302,7 @@ void tgt_fconv(struct node *n, struct type *t, long *lo, long *hi)
     *lo = *hi = 0;
     switch (T->id) {
     case TGT_TRIVM: __tf_convert(n->w_lo, n->w_hi, is_dbl(n->ty), is_dbl(t), lo, hi); return;
-    case TGT_RV64: __bf_convert(n->w_lo, n->w_hi, is_dbl(n->ty), is_dbl(t), lo, hi); return;
+    case TGT_RV64: case TGT_X86_64: __bf_convert(n->w_lo, n->w_hi, is_dbl(n->ty), is_dbl(t), lo, hi); return;
     }
     none();
 }
@@ -300,7 +321,7 @@ int tgt_fcmp(int op, struct node *a, struct node *b)
     int c;
     switch (T->id) {
     case TGT_TRIVM: return -1;
-    case TGT_RV64:
+    case TGT_RV64: case TGT_X86_64:
         c = __bf_cmp(a->w_lo, a->w_hi, b->w_lo, b->w_hi, is_dbl(a->ty));
         if (c == 2) return op == OP_NE;            /* unordered: only != holds */
         return op == OP_EQ ? c == 0 : op == OP_NE ? c != 0 : op == OP_LT ? c < 0 :
@@ -317,7 +338,7 @@ void tgt_fto_int(struct node *n, struct type *t, struct cval *v)
 {
     int bits = t->size >= 8 || t->kind == TY_PTR ? 64 : 32;
     switch (T->id) {
-    case TGT_RV64:
+    case TGT_RV64: case TGT_X86_64:
         __bf_to_int(n->w_lo, n->w_hi, is_dbl(n->ty), t->uns && t->size >= 4, bits, &v->lo, &v->hi);
         return;
     }
@@ -329,7 +350,7 @@ int tgt_ffrom_int(struct cval *v, int uns, struct type *t, long *lo, long *hi)
 {
     switch (T->id) {
     case TGT_TRIVM: return 0;
-    case TGT_RV64: __bf_from_int(v->lo, v->hi, uns, is_dbl(t), lo, hi); return 1;
+    case TGT_RV64: case TGT_X86_64: __bf_from_int(v->lo, v->hi, uns, is_dbl(t), lo, hi); return 1;
     }
     none();
     return 0;
@@ -338,13 +359,13 @@ int tgt_ffrom_int(struct cval *v, int uns, struct type *t, long *lo, long *hi)
 void tgt_fneg(struct node *n, long *lo, long *hi)
 {
     *lo = *hi = 0;
-    switch (T->id) { case TGT_TRIVM: __tf_neg(n->w_lo, n->w_hi, is_dbl(n->ty), lo, hi); return; case TGT_RV64: __bf_neg(n->w_lo, n->w_hi, is_dbl(n->ty), lo, hi); return; }
+    switch (T->id) { case TGT_TRIVM: __tf_neg(n->w_lo, n->w_hi, is_dbl(n->ty), lo, hi); return; case TGT_RV64: case TGT_X86_64: __bf_neg(n->w_lo, n->w_hi, is_dbl(n->ty), lo, hi); return; }
     none();
 }
 
 int tgt_fiszero(struct node *n)
 {
-    switch (T->id) { case TGT_TRIVM: return __tf_iszero(n->w_lo, n->w_hi, is_dbl(n->ty)); case TGT_RV64: return __bf_iszero(n->w_lo, n->w_hi, is_dbl(n->ty)); }
+    switch (T->id) { case TGT_TRIVM: return __tf_iszero(n->w_lo, n->w_hi, is_dbl(n->ty)); case TGT_RV64: case TGT_X86_64: return __bf_iszero(n->w_lo, n->w_hi, is_dbl(n->ty)); }
     none();
     return 0;
 }
@@ -355,7 +376,7 @@ long tgt_array_size(struct type *elem, long len)
     long size = len < 0 ? 0 : elem->size * len;
     switch (T->id) {
     case TGT_TRIVM: return elem->kind != TY_CHAR ? (size + 2) / 3 * 3 : size;
-    case TGT_RV64: return size;
+    case TGT_RV64: case TGT_X86_64: return size;
     }
     none();
     return size;
@@ -397,108 +418,123 @@ void tgt_layout(struct type *t)
     switch (T->id) {
     case TGT_TRIVM: trivm_layout(t); return;
     case TGT_RV64: rv_layout(t); return;
+    case TGT_X86_64: x_layout(t); return;
     }
     none();
 }
 
 long tgt_align(struct type *t)
 {
-    switch (T->id) { case TGT_RV64: return rv_align(t); }
+    switch (T->id) { case TGT_RV64: return rv_align(t); case TGT_X86_64: return x_align(t); }
     return 1;
 }
 
 /* ---- the back end's hooks ---- */
 
-void be_file_begin(char *src) { switch (T->id) { case TGT_TRIVM: tv_file_begin(src); return; case TGT_RV64: rv_file_begin(src); return; } none(); }
-void be_file_end(void) { switch (T->id) { case TGT_TRIVM: tv_file_end(); return; case TGT_RV64: rv_file_end(); return; } none(); }
-void be_func_begin(struct sym *fn) { switch (T->id) { case TGT_TRIVM: tv_func_begin(fn); return; case TGT_RV64: rv_func_begin(fn); return; } none(); }
+void be_file_begin(char *src) { switch (T->id) { case TGT_TRIVM: tv_file_begin(src); return; case TGT_RV64: rv_file_begin(src); return; case TGT_X86_64: x_file_begin(src); return; } none(); }
+void be_file_end(void) { switch (T->id) { case TGT_TRIVM: tv_file_end(); return; case TGT_RV64: rv_file_end(); return; case TGT_X86_64: x_file_end(); return; } none(); }
+void be_func_begin(struct sym *fn) { switch (T->id) { case TGT_TRIVM: tv_func_begin(fn); return; case TGT_RV64: rv_func_begin(fn); return; case TGT_X86_64: x_func_begin(fn); return; } none(); }
 
 long be_param_home(struct type *t)
 {
-    switch (T->id) { case TGT_TRIVM: return tv_param_home(t); case TGT_RV64: return rv_param_home(t); }
+    switch (T->id) { case TGT_TRIVM: return tv_param_home(t); case TGT_RV64: return rv_param_home(t); case TGT_X86_64: return x_param_home(t); }
     none();
     return 0;
 }
 
 void be_func_end(struct sym *fn, int ret_label, struct sym **pregs, int npregs)
 {
-    switch (T->id) { case TGT_TRIVM: tv_func_end(fn, ret_label, pregs, npregs); return; case TGT_RV64: rv_func_end(fn, ret_label, pregs, npregs); return; }
+    switch (T->id) { case TGT_TRIVM: tv_func_end(fn, ret_label, pregs, npregs); return; case TGT_RV64: rv_func_end(fn, ret_label, pregs, npregs); return; case TGT_X86_64: x_func_end(fn, ret_label, pregs, npregs); return; }
     none();
 }
 
-void be_expr(struct node *n) { switch (T->id) { case TGT_TRIVM: tv_expr(n); return; case TGT_RV64: rv_expr(n); return; } none(); }
-void be_void(struct node *n) { switch (T->id) { case TGT_TRIVM: tv_void(n); return; case TGT_RV64: rv_void(n); return; } none(); }
+void be_expr(struct node *n) { switch (T->id) { case TGT_TRIVM: tv_expr(n); return; case TGT_RV64: rv_expr(n); return; case TGT_X86_64: x_expr(n); return; } none(); }
+void be_void(struct node *n) { switch (T->id) { case TGT_TRIVM: tv_void(n); return; case TGT_RV64: rv_void(n); return; case TGT_X86_64: x_void(n); return; } none(); }
 
 void be_branch(struct node *n, int label, int jump_if)
 {
-    switch (T->id) { case TGT_TRIVM: tv_branch(n, label, jump_if); return; case TGT_RV64: rv_cond(n, label, jump_if); return; }
+    switch (T->id) { case TGT_TRIVM: tv_branch(n, label, jump_if); return; case TGT_RV64: rv_cond(n, label, jump_if); return; case TGT_X86_64: x_cond(n, label, jump_if); return; }
     none();
 }
 
 void be_return(struct node *e, struct type *rettype)
 {
-    switch (T->id) { case TGT_TRIVM: tv_return(e, rettype); return; case TGT_RV64: rv_return(e, rettype); return; }
+    switch (T->id) { case TGT_TRIVM: tv_return(e, rettype); return; case TGT_RV64: rv_return(e, rettype); return; case TGT_X86_64: x_return(e, rettype); return; }
     none();
 }
 
 long be_switch_value(struct node *v)
 {
-    switch (T->id) { case TGT_TRIVM: return tv_switch_value(v); case TGT_RV64: return rv_switch_value(v); }
+    switch (T->id) { case TGT_TRIVM: return tv_switch_value(v); case TGT_RV64: return rv_switch_value(v); case TGT_X86_64: return x_switch_value(v); }
     none();
     return 0;
 }
 
 void be_switch(long slot, long *vals, int *labels, int n, int deflabel)
 {
-    switch (T->id) { case TGT_TRIVM: tv_switch(slot, vals, labels, n, deflabel); return; case TGT_RV64: rv_switch(slot, vals, labels, n, deflabel); return; }
+    switch (T->id) { case TGT_TRIVM: tv_switch(slot, vals, labels, n, deflabel); return; case TGT_RV64: rv_switch(slot, vals, labels, n, deflabel); return; case TGT_X86_64: x_switch(slot, vals, labels, n, deflabel); return; }
     none();
 }
 
-void be_goto(char *name) { switch (T->id) { case TGT_TRIVM: tv_goto(name); return; case TGT_RV64: rv_goto(name); return; } none(); }
+void be_goto(char *name) { switch (T->id) { case TGT_TRIVM: tv_goto(name); return; case TGT_RV64: rv_goto(name); return; case TGT_X86_64: x_goto(name); return; } none(); }
 
 int be_jump_line(char *buf, int size, int l)
 {
-    switch (T->id) { case TGT_TRIVM: return tv_jump_line(buf, size, l); case TGT_RV64: return rv_jump_line(buf, size, l); }
+    switch (T->id) { case TGT_TRIVM: return tv_jump_line(buf, size, l); case TGT_RV64: return rv_jump_line(buf, size, l); case TGT_X86_64: return x_jump_line(buf, size, l); }
     none();
     return 0;
 }
 
 long be_frame_slot(long size)
 {
-    switch (T->id) { case TGT_TRIVM: return tv_frame_slot(size); case TGT_RV64: return rv_frame_slot(size); }
+    switch (T->id) { case TGT_TRIVM: return tv_frame_slot(size); case TGT_RV64: return rv_frame_slot(size); case TGT_X86_64: return x_frame_slot(size); }
     none();
     return 0;
 }
 
-int be_nregs(void) { switch (T->id) { case TGT_TRIVM: return tv_nregs(); case TGT_RV64: return rv_nregs(); } none(); return 0; }
-int be_regnum(int i) { switch (T->id) { case TGT_TRIVM: return tv_regnum(i); case TGT_RV64: return rv_regnum(i); } none(); return 0; }
-int be_reg_ok(struct type *t) { switch (T->id) { case TGT_TRIVM: return tv_reg_ok(t); case TGT_RV64: return rv_reg_ok(t); } none(); return 0; }
+int be_nregs(void) { switch (T->id) { case TGT_TRIVM: return tv_nregs(); case TGT_RV64: return rv_nregs(); case TGT_X86_64: return x_nregs(); } none(); return 0; }
+int be_regnum(int i) { switch (T->id) { case TGT_TRIVM: return tv_regnum(i); case TGT_RV64: return rv_regnum(i); case TGT_X86_64: return x_regnum(i); } none(); return 0; }
+int be_reg_ok(struct type *t) { switch (T->id) { case TGT_TRIVM: return tv_reg_ok(t); case TGT_RV64: return rv_reg_ok(t); case TGT_X86_64: return x_reg_ok(t); } none(); return 0; }
 
 void be_data(char *label, struct type *t, struct ditem *d, int n, int isstatic)
 {
-    switch (T->id) { case TGT_TRIVM: tv_data(label, t, d, n, isstatic); return; case TGT_RV64: rv_data(label, t, d, n, isstatic); return; }
+    switch (T->id) { case TGT_TRIVM: tv_data(label, t, d, n, isstatic); return; case TGT_RV64: rv_data(label, t, d, n, isstatic); return; case TGT_X86_64: x_data(label, t, d, n, isstatic); return; }
     none();
 }
 
 void be_bss(char *label, long size, int isstatic)
 {
-    switch (T->id) { case TGT_TRIVM: tv_bss(label, size, isstatic); return; case TGT_RV64: rv_bss(label, size, isstatic); return; }
+    switch (T->id) { case TGT_TRIVM: tv_bss(label, size, isstatic); return; case TGT_RV64: rv_bss(label, size, isstatic); return; case TGT_X86_64: x_bss(label, size, isstatic); return; }
     none();
 }
 
 void be_local_init(long off, struct type *t, struct item *items, int n, int reg)
 {
-    switch (T->id) { case TGT_TRIVM: tv_local_init(off, t, items, n, reg); return; case TGT_RV64: rv_local_init(off, t, items, n, reg); return; }
+    switch (T->id) { case TGT_TRIVM: tv_local_init(off, t, items, n, reg); return; case TGT_RV64: rv_local_init(off, t, items, n, reg); return; case TGT_X86_64: x_local_init(off, t, items, n, reg); return; }
     none();
 }
 
-void be_strings(void) { switch (T->id) { case TGT_TRIVM: tv_strings(); return; case TGT_RV64: rv_strings(); return; } none(); }
+void be_strings(void) { switch (T->id) { case TGT_TRIVM: tv_strings(); return; case TGT_RV64: rv_strings(); return; case TGT_X86_64: x_strings(); return; } none(); }
 
 /* ---- the peephole engine's table ---- */
 
-int pk_kind(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_kind(p); case TGT_RV64: return PK_OTHER; } none(); return 0; }
-int pk_acc_use(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_acc_use(p); case TGT_RV64: return 1; } none(); return 1; }
-int pk_writes_first(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_writes_first(p); case TGT_RV64: return 0; } none(); return 0; }
-int pk_is_move(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_is_move(p); case TGT_RV64: return 0; } none(); return 0; }
-int pk_is_acc(char *a) { switch (T->id) { case TGT_TRIVM: return tv_pk_is_acc(a); case TGT_RV64: return 0; } none(); return 0; }
-int pk_plain_reg(char *a) { switch (T->id) { case TGT_TRIVM: return tv_pk_plain_reg(a); case TGT_RV64: return 0; } none(); return 0; }
+int pk_kind(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_kind(p); case TGT_RV64: return rv_pk_kind(p); case TGT_X86_64: return PK_OTHER; } none(); return 0; }
+int pk_acc_use(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_acc_use(p); case TGT_RV64: return rv_pk_acc_use(p); case TGT_X86_64: return 1; } none(); return 1; }
+int pk_writes_first(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_writes_first(p); case TGT_RV64: return rv_pk_writes_first(p); case TGT_X86_64: return 0; } none(); return 0; }
+int pk_is_move(struct pline *p) { switch (T->id) { case TGT_TRIVM: return tv_pk_is_move(p); case TGT_RV64: return rv_pk_is_move(p); case TGT_X86_64: return 0; } none(); return 0; }
+int pk_is_acc(char *a) { switch (T->id) { case TGT_TRIVM: return tv_pk_is_acc(a); case TGT_RV64: return rv_pk_is_acc(a); case TGT_X86_64: return 0; } none(); return 0; }
+int pk_reg_use(struct pline *p, char *r) { switch (T->id) { case TGT_TRIVM: return -1; case TGT_RV64: return rv_pk_reg_use(p, r); case TGT_X86_64: return -1; } none(); return -1; }
+int pk_scratch(char *r) { switch (T->id) { case TGT_TRIVM: return 0; case TGT_RV64: return rv_pk_scratch(r); case TGT_X86_64: return 0; } none(); return 0; }
+int pk_live_at_end(char *r) { switch (T->id) { case TGT_TRIVM: return 1; case TGT_RV64: return rv_pk_live_at_end(r); case TGT_X86_64: return 1; } none(); return 1; }
+/* __builtin_va_first: the frame offset of a variadic function's first
+ * unnamed argument (binary targets) */
+long tgt_va_first(void)
+{
+    if (T->id == TGT_RV64) return rv_va_first();
+    error("__builtin_va_first is for riscv64", 0);
+    return 0;
+}
+
+int pk_add_kind(struct pline *p) { return T->id == TGT_RV64 ? rv_pk_add_kind(p) : 0; }
+int pk_reads_only(struct pline *p) { switch (T->id) { case TGT_TRIVM: return 0; case TGT_RV64: return rv_pk_reads_only(p); case TGT_X86_64: return 0; } none(); return 0; }
+int pk_plain_reg(char *a) { switch (T->id) { case TGT_TRIVM: return tv_pk_plain_reg(a); case TGT_RV64: return rv_pk_plain_reg(a); case TGT_X86_64: return 0; } none(); return 0; }

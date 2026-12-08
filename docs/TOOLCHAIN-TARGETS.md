@@ -315,10 +315,16 @@ trinix word (3 trytes).
 3. **The back end knows the machine, not C's syntax.** It gets typed
    expression trees and statement-level calls (branch, label, return,
    switch, data object) and writes assembly text.
-4. **The toolchain's own code stays in the trc subset**: no unsigned
-   arithmetic, no bit operators in hot code, no floating point, no
-   struct values (trc.h). It must give the same output on a 64-bit
-   host, on trivm (27-trit `long`) and on riscv64 (§2.3).
+4. **Two schemes in the toolchain's own code** (owner, 2026-12-07).
+   The shared parts of trc (front end, cval, the peephole engine) and
+   the trivm back end stay in the trc subset: no unsigned arithmetic,
+   no bit operators, no floating point, no struct values (trc.h). They
+   must give the same output on a 64-bit host, on trivm (27-trit
+   `long`) and on riscv64 (§2.3). The binary back ends
+   (tools/trc/rv64/ and those after it) are plain C: a trc built for
+   trivm leaves them out (tools/trc/nobin/stubs.c) and compiles for
+   trivm only; one built on a binary machine compiles for every
+   target.
 5. **trivm's output does not change.** Stage 1 is gated on byte
    identity (TOOLCHAIN-TARGETS-PLAN.md §6).
 
@@ -539,7 +545,7 @@ tools/trc/   cpp.c lex.c parse.c conv.c decl.c types.c init.c stmt.c regs.c out.
              peep.c (the engine; a mnemonic table per target)
              cval.c target.c target.h trc.h
              tools/trc/trivm/expr.c tools/trc/trivm/ops.c tools/trc/trivm/wide.c tools/trc/trivm/frame.c tools/trc/trivm/peep.c tfconv.c
-             tools/trc/rv64/expr.c tools/trc/rv64/ops.c tools/trc/rv64/call.c tools/trc/rv64/frame.c rv64_peep.c bfconv.c
+             tools/trc/rv64/expr.c tools/trc/rv64/ops.c tools/trc/rv64/call.c tools/trc/rv64/frame.c tools/trc/rv64/alloc.c rv64_peep.c bfconv.c
 tools/       tas.c tas/trivm.c tas/rv64.c  tld.c tld/trivm.c tld/rv64.c tldar.h wio.h
 ```
 

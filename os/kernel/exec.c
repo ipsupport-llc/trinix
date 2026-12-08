@@ -48,6 +48,7 @@ static int add_arg(struct xargs *x, char *s, int at)
 }
 
 static int load(struct xargs *x, char *path, int depth);
+static int load_image(struct xargs *x, char *path, struct inode *ip, long setuid, long setgid);
 
 int do_exec(char *path, long argv_va, long envp_va)
 {
@@ -98,7 +99,14 @@ static int load(struct xargs *x, char *path, int depth)
         if ((r = add_arg(x, ipath, 0)) < 0) return r;
         return load(x, ipath, depth + 1);
     }
+    return load_image(x, path, ip, setuid, setgid);
+}
 
+/* the image of ip, and the switch to it. A function of its own: its big
+ * locals (a scratch proc and tgroup, argv and envp) take the kernel
+ * stack once, not once per #! level of load()'s recursion */
+static int load_image(struct xargs *x, char *path, struct inode *ip, long setuid, long setgid)
+{
     /* 3. build the new image in a scratch process slot's page table */
     struct proc tmp;
     struct tgroup tmg;
@@ -141,6 +149,7 @@ static int load(struct xargs *x, char *path, int depth)
 
     /* 5. commit */
     uvm_free(cur);
+    mm_free(cur->tg);                             /* the old image's mappings */
     cur->tg->pt = tmg.pt;
     cur->tg->heap_lo = tmg.brk;
     cur->tg->brk = tmg.brk;
@@ -158,6 +167,7 @@ static int load(struct xargs *x, char *path, int depth)
     }
     sig_exec_reset(cur);
     cur->ctid = 0;                                /* a thread's join word is in the old image */
+    cur->cancel = 0;                              /* a new program: enabled, nothing asked (POSIX) */
     if (setuid >= 0) cur->uid = (int)setuid;
     if (setgid >= 0) cur->gid = (int)setgid;
     cur->suid = cur->uid;                         /* the saved ids, as POSIX */
