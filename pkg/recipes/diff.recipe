@@ -1,0 +1,14 @@
+# diff: trinix's own diff (pkg/src/diff)
+name = diff
+version = 1.0
+revision = 1
+summary = compare files line by line: diff -u OLD NEW, diff -r for directories
+license = Apache-2.0
+machines = trivm riscv64 x86_64
+depends =
+file = bin/diff {build}/pkg/diff/diff.{x}
+link = bin/diff
+file = share/man/man1/diff.md man/man1/diff.md
+link = share/man/man1/diff.md
+file = share/licenses/diff LICENSE
+link = share/licenses/diff

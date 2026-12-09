@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_MUL_DIGS_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -52,6 +55,10 @@ mp_err s_mp_mul_digs(const mp_int *a, const mp_int *b, mp_int *c, int digs)
 
       /* compute the columns of the output and propagate the carry */
       for (iy = 0; iy < pb; iy++) {
+#ifdef MP_TRINIX_X86
+         LTM_STEP(*tmpt, tmpx, *tmpy, *tmpt, u);
+         tmpt++; tmpy++;
+#else
          /* compute the column as a mp_word */
          r       = (mp_word)*tmpt +
                    ((mp_word)tmpx * (mp_word)*tmpy++) +
@@ -62,6 +69,7 @@ mp_err s_mp_mul_digs(const mp_int *a, const mp_int *b, mp_int *c, int digs)
 
          /* get the carry word from the result */
          u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
       }
       /* set carry if it is placed below digs */
       if ((ix + iy) < digs) {

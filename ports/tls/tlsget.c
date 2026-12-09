@@ -75,7 +75,7 @@ static void kat(void)
     unsigned char k[16], iv[12], p[64], a[20], h[16], zero[16], j[16], ej0[16], tag[16], out[64];
     struct ghash g;
     symmetric_key sk;
-    long y[4], i;
+    long y[GHASH_WORDS], i;
     tls_setup();
     /* the GCM specification's test case 4 (AES-128) */
     unhex("feffe9928665731c6d6a8f9467308308", k);
@@ -98,7 +98,7 @@ static void kat(void)
         for (m = 0; m < 16 && i + m < 60; m++) out[i + m] = (unsigned char)(p[i + m] ^ ks[m]);
     }
     check("aes-128-gcm case 4 ciphertext", out, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091");
-    y[0] = y[1] = y[2] = y[3] = 0;
+    ghash_zero(y);
     ghash_add(&g, y, a, 20);
     ghash_add(&g, y, out, 60);
     ghash_tag(&g, y, 20, 60, ej0, tag);
@@ -123,6 +123,25 @@ static void kat(void)
     exit(fails != 0);
 }
 
+/* tlsget -g KB: GHASH over KB kilobytes, its time and instructions */
+static void gbench(long kb)
+{
+    struct ghash g;
+    unsigned char h[16], buf[1024];
+    long y[8], i, t0, u0;
+    tls_setup();
+    memset(h, 7, 16);
+    memset(buf, 0x5a, sizeof buf);
+    ghash_init(&g, h);
+    ghash_zero(y);
+    t0 = ms();
+    u0 = uinstret();
+    for (i = 0; i < kb; i++) ghash_add(&g, y, buf, 1024);
+    printf("ghash %ld KB: %ld ms, %ld million user instructions (state %ld)\n",
+           kb, ms() - t0, u0 < 0 ? -1 : (uinstret() - u0) / 1000, y[0]);
+    exit(0);
+}
+
 int main(int argc, char **argv)
 {
     int verify = 1, quiet = 0, suite = 0, fd, i = 1;
@@ -136,6 +155,7 @@ int main(int argc, char **argv)
     unsigned char buf[4096];
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "-t")) kat();
+        else if (!strcmp(argv[i], "-g") && i + 1 < argc) gbench(atol(argv[++i]));
         else if (!strcmp(argv[i], "-k")) verify = 0;
         else if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) { i++; suite = !strcmp(argv[i], "aes") ? 0x1301 : 0x1303; }
@@ -144,7 +164,7 @@ int main(int argc, char **argv)
         else break;
     }
     if (argc - i < 2) {
-        fprintf(stderr, "usage: tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]\n       tlsget -t\n");
+        fprintf(stderr, "usage: tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]\n       tlsget -t\n       tlsget -g KB\n");
         return 2;
     }
     host = argv[i];

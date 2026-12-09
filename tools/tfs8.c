@@ -11,7 +11,7 @@
  *           word 6 the superblock's block, kernel slots A and B
  *   1..     slot A, then slot B: SLOT8 blocks each, the kernel's ELF
  *           file in words (the firmware loads it, os/boot/riscv64)
- *   super   superblock: magic "TFS8", nblocks, ninodes, inodestart,
+ *   super   superblock: magic "TFS9", nblocks, ninodes, inodestart,
  *           ninodeblocks, bmapstart, nbmap, datastart, state (1 clean)
  *   inodes  27 words (216 bytes) each, 18 to a block
  *   bitmap  one byte per block
@@ -22,6 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #define TFS8 1
 
 static FILE *img;
@@ -42,8 +47,19 @@ static void raw_write8(long b, unsigned char *d)
 }
 
 #include "tfscore.h"
+static void ck_sync(void)
+{
+    if (fflush(img)) die("flush failed", 0);
+#ifdef _WIN32
+    if (_commit(_fileno(img))) die("sync failed", 0);
+#else
+    if (fsync(fileno(img))) die("sync failed", 0);
+#endif
+}
+
 #include "tfsck.h"
 #include "tfsgrow.h"
+#include "tfsexport.h"
 
 #define SLOT8 128                      /* blocks per kernel slot: 512 KiB, twice today's kernel */
 
@@ -61,8 +77,9 @@ static long *read_kernel(const char *path, long *hdr)
     if (!b || !k) die("out of memory for", path);
     if (fread(b, 1, size, f) != (size_t)size) die("read", path);
     fclose(f);
-    if (size < 64 || memcmp(b, "\177ELF", 4) || b[4] != 2 || b[18] + 256 * b[19] != 243)
-        die("not a riscv64 ELF executable", path);
+    if (size < 64 || memcmp(b, "\177ELF", 4) || b[4] != 2 ||
+        !(b[18] + 256 * b[19] == 243 || b[18] + 256 * b[19] == 62))   /* EM_RISCV or EM_X86_64 */
+        die("not a kernel ELF executable (riscv64 or x86-64)", path);
     for (long i = 0; i < words; i++) {
         unsigned long v = 0;
         for (int j = 7; j >= 0; j--) v = v * 256 + b[i * 8 + j];
@@ -220,6 +237,7 @@ int tfs8_main(int argc, char **argv)
         if (!t) die("no such base tree", argv[3]);
         clear_dir(t, sys);
     }
+    else if (!strcmp(cmd, "export") && argc == 5) cmd_export(argv[3], argv[4]);
     else if (!strcmp(cmd, "mkdir") && argc == 4) {
         long dir = nameiparent(argv[3], last);
         if (!dirlookup(dir, last)) make_dir(dir, last);
@@ -270,7 +288,7 @@ int tfs8_main(int argc, char **argv)
         bmap_flush();
         fclose(img);
         return r;
-    } else if (!strcmp(cmd, "grow") && argc == 4) cmd_grow(atol(argv[3]));
+    } else if (!strcmp(cmd, "grow") && (argc == 4 || argc == 5)) cmd_grow(atol(argv[3]), argc == 5 ? atol(argv[4]) : 0);
     else die("bad command or arguments for a binary image", cmd);
     bmap_flush();
     fclose(img);

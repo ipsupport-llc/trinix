@@ -15,7 +15,7 @@
 #define NSEC 3
 #define HASH 2048
 
-enum { TGT_TRIVM = 1, TGT_RV64 = 2 };
+enum { TGT_TRIVM = 1, TGT_RV64 = 2, TGT_X86_64 = 3 };
 
 struct sym {
     char *name;
@@ -79,4 +79,13 @@ void rv_put_magic(FILE *f);
 void rv_put_num(FILE *f, long v);
 void rv_put_str(FILE *f, char *s);
 void rv_put_units(FILE *f, long *u, long n);
+
+/* tas/x86_64.c, tas/x86_64d.c */
+void x_instr(char *mn, char *rest);
+int x_directive(char *d, char *rest);
+void x_align(void);
+void x_put_magic(FILE *f);
+void x_put_num(FILE *f, long v);
+void x_put_str(FILE *f, char *s);
+void x_put_units(FILE *f, long *u, long n);
 #endif

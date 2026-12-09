@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_MP_DR_REDUCE_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -50,9 +53,14 @@ top:
 
    /* compute (x mod B**m) + k * [x/B**m] inline and inplace */
    for (i = 0; i < m; i++) {
+#ifdef MP_TRINIX_X86
+      LTM_STEP(*tmpx1, *tmpx2, k, *tmpx1, mu);
+      tmpx1++; tmpx2++;
+#else
       r         = ((mp_word)*tmpx2++ * (mp_word)k) + *tmpx1 + mu;
       *tmpx1++  = (mp_digit)(r & MP_MASK);
       mu        = (mp_digit)(r >> ((mp_word)MP_DIGIT_BIT));
+#endif
    }
 
    /* set final carry */

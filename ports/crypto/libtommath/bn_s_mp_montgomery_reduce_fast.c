@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_MONTGOMERY_REDUCE_FAST_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -65,6 +68,56 @@ mp_err s_mp_montgomery_reduce_fast(mp_int *x, const mp_int *n, mp_digit rho)
       q = w / 65536;
       xd[i - nu] = w - q * 65536;
       w = q;
+      i++;
+   }
+   k = i - nu;
+   MP_ZERO_DIGITS(xd + k, olduse - k);
+   x->used = k;
+   mp_clamp(x);
+   if (mp_cmp_mag(x, n) != MP_LT) {
+      return s_mp_sub(x, n, x);
+   }
+   return MP_OKAY;
+}
+#elif defined(MP_TRINIX_X86)
+/* trinix on x86-64: the trivm branch's product scanning with the
+ * column in a (hi, lo) pair (ltm_col, tommath_x86.h) */
+mp_err s_mp_montgomery_reduce_fast(mp_int *x, const mp_int *n, mp_digit rho)
+{
+   unsigned long hi = 0, lo = 0, d;
+   mp_digit q, *xd = NULL;
+   int      i, k, nu = n->used, xu = x->used, olduse = x->used;
+   mp_err   err;
+   mp_digit M[MP_WARRAY];
+
+   if (xu > MP_WARRAY) {
+      return MP_VAL;
+   }
+   if (x->alloc < (nu + 1)) {
+      if ((err = mp_grow(x, nu + 1)) != MP_OKAY) {
+         return err;
+      }
+   }
+   xd = x->dp;
+   for (i = 0; i < nu; i++) {
+      if (i < xu) { d = xd[i]; lo += d; hi += (lo < d); }
+      ltm_col(M, n->dp + i, i, &hi, &lo);
+      q = (mp_digit)((lo & MP_MASK) * rho) & MP_MASK;
+      M[i] = q;
+      ltm_col(&q, n->dp, 1, &hi, &lo);   /* now the low digit is 0 */
+      LTM_SHR60(hi, lo);
+   }
+   for (i = nu; i < 2 * nu || i < xu; i++) {
+      if (i < xu) { d = xd[i]; lo += d; hi += (lo < d); }
+      if (i < 2 * nu - 1) {
+         ltm_col(M + (i - nu + 1), n->dp + (nu - 1), 2 * nu - 1 - i, &hi, &lo);
+      }
+      xd[i - nu] = LTM_LO60(hi, lo);
+      LTM_SHR60(hi, lo);
+   }
+   while (hi != 0 || lo != 0) {
+      xd[i - nu] = LTM_LO60(hi, lo);
+      LTM_SHR60(hi, lo);
       i++;
    }
    k = i - nu;

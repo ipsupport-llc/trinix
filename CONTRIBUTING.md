@@ -95,11 +95,11 @@ These come from real breakage. Do not relax them.
 |---|---|---|
 | `trinix.sh` | build what changed, install into out/disk-MACHINE.img, boot | the entry point (`--arch M`, `--fresh`, `--disk N`, `--cpus N`, `-N h:g`, `--nonet`) |
 | `Makefile` | host tools, kernel, libc, programs, ports, `make test` | one build for everything; `make help` lists targets |
-| `emulator/` | the emulator `trivm`, one program for both machines | src/main.c picks the machine; src/host.h is all it needs from the host OS (console, waiting, sockets, time, entropy), host/posix.c for macOS and Linux, host/win32.c for Windows (`make emulator-windows`); launcher/ the release launchers (trinix for macOS and Linux, trinix.ps1 and trinix.cmd for Windows); src/trivm/ the ternary one: cpu.c (decode cache, execution), dev.c (MMIO devices, console, disk, clock), fpu.c, mon.c (status line), crash.c (crash reports with symbols), net.c (the NIC's DMA to tryte memory), tri.c (trit arithmetic), main.c, and its headers; src/rv64/ the binary machine, `trivm -m rv64` (docs/ISA-RV64.md); src/slirp/ the user-mode network gateway and the NIC (nic.c) both use; tests/test_tri.c |
+| `emulator/` | the emulator `trivm`, one program for both machines | src/main.c picks the machine; src/host.h is all it needs from the host OS (console, waiting, sockets, time, entropy), host/posix.c for macOS and Linux, host/win32.c for Windows (`make emulator-windows`); launcher/ the release launchers (trinix for macOS and Linux, trinix.ps1 and trinix.cmd for Windows); src/trivm/ the ternary one: cpu.c (decode cache, execution), dev.c (MMIO devices, console, disk, clock), fpu.c, mon.c (status line), crash.c (crash reports with symbols), net.c (the NIC's DMA to tryte memory), tri.c (trit arithmetic), main.c, and its headers; src/rv64/ the binary machine, `trivm -m rv64` (docs/ISA-RV64.md); src/slirp/ the user-mode network gateway and the NIC (nic.c) both use; src/disk.c the disk image both use (opened, flushed onto the host's disk, closed); tests/test_tri.c |
 | `tools/tas/` | assembler: tas.c and tas.h the core, trivm.c and rv64.c (+ rv64d.c directives, rv64f.c F and D, rv64enc.h encodings, shared with tld) a machine each | `.tas` → TOB3 (trivm) or TOB8 (riscv64) objects |
 | `tools/tld/` | linker: tld.c and tld.h the core (libraries `-A`, relocatable links `-r`, maps `-M`/`-K`, tldar.h the archive index), trivm.c and rv64.c a machine each | TRX executables (trivm), static ELF64 (riscv64) |
 | `tools/trc/` | the C compiler | the front end at the top (lex, cpp, parse, decl, types, conv, cval, stmt, init, regs, peep, out, target.c with each machine's facts, tfconv and bfconv shared with libc: ternary and IEEE floats); a back end per machine: trivm/ (expr, ops, assign, wide, frame, peep) and rv64/ (types, expr, ops, call, frame, float) |
-| `tools/tfs.c`, `tfs8.c`, `tfscore.h`, `tfsck.h`, `tfsgrow.h`, `tfsboot.h` | host tool for disk images: mkfs, put/get, ls, cat, fsck, grow, kernel slots, upgrade; `mkfs8` and the binary TFS of riscv64 (tfs8.c) | tfscore.h (file system) and tfsck.h (checker) are shared with trinix's own /sbin/fsck (tools/fsck.c); compiled with `TFS8` they are the binary TFS (tfs8.c, /sbin/fsck on riscv64) |
+| `tools/tfs.c`, `tfs8.c`, `tfscore.h`, `tfsck.h`, `tfsgrow.h`, `tfsboot.h`, `tfsexport.h` | host tool for disk images: mkfs, put/get, ls, cat, fsck, grow, kernel slots, upgrade, export (a tree out, for the base set); `mkfs8` and the binary TFS of riscv64 (tfs8.c) | tfscore.h (file system) and tfsck.h (checker) are shared with trinix's own /sbin/fsck (tools/fsck.c); compiled with `TFS8` they are the binary TFS (tfs8.c, /sbin/fsck on riscv64) |
 | `os/boot/` | boot.c, the boot program every firmware shares; a firmware per machine: trivm/ (bios.c, start.tas), riscv64/ (bios.c, start.tas) | kernel slots A/B with checksums and a tries counter, the boot menu, struct bootinfo for the kernel (`<sys/boot.h>`) |
 | `os/kernel/` | trinix kernel | see "The kernel" below |
 | `os/modules/` | loadable kernel modules: hello, inet4 (IPv4); the machine's drivers in arch/trivm/: tnic (NIC driver) | linked in user space by insmod against /boot/kernel.map |
@@ -110,7 +110,9 @@ These come from real breakage. Do not relax them.
 | `os/etc/` | /etc defaults (rc, rc.net, profile, hosts, resolv.conf...); the services: rc.subr, rc.d/, defaults/rc.conf, rc.conf (docs/OS.md "Services") | install.sh keeps local edits of them (rc.conf too); rc.subr, rc.d and defaults/ are replaced |
 | `os/install.sh`, `os/mkdisk.sh`, `os/gensrcmk.sh` | fill an image; make one; write /usr/src/Makefile for builds inside trinix | |
 | `ports/` | third-party code: sbase, neatvi (vi), kilo, deco, pdpmake (make), gzip/zlib, bzip2, crypto (libtomcrypt, libtommath, curve25519 from dropbear), dropbear (ssh server, client, scp); tls is trinix's own TLS 1.3 client (with Mozilla's CA bundle) | each has Makefile.trinix and its licenses |
+| `licenses/` | what of others' software the release files carry: `components` (one block each: license, text, where it goes), `check.py` (its one reader and checker, with the header scan), texts made from sources' headers, those of what the emulator's builds link in (musl, zig's compiler_rt, MinGW-w64, winpthreads); read by install.sh, the recipes, release/build.py and the site | licenses/README.md |
 | `nn/` | host side of the NN work: training/conversion scripts, small models | `digits.tnn` is the test model; trilm/ converts TriLM |
+| `man/` | the manual: manN/NAME.md, Markdown in the shape of man/man7/man.md; troff2md.py converts the ports' own troff pages at build time | installed in /usr/share/man, shown by os/bin/man.c through mdv; a top directory because the pages cover os/, tools/, ports/ and pkg/ alike, and docs/ is the contracts |
 | `tests/` | all suites; `run-all.sh` runs them in parallel | see "Tests" |
 | `docs/` | the contracts and the plan | |
 
@@ -137,14 +139,36 @@ here):
   `install.trinix` (ports/README.md).
 - **Tests: one suite, one directory** under `tests/`, named as the
   suite is named in tests/run-all.sh (suites of one area may share a
-  parent: tests/rv64/{core,enc,cc,os,inet,ssh,self,boot,smp,threads,pkg}
+  parent: tests/rv64/{core,enc,cc,os,inet,ssh,self,boot,smp,threads,posix,jobs,pkg,sysupdate,utils}
   are the suites rv64, rv64enc, rv64cc, rv64os, rv64inet, rv64ssh,
-  rv64self, rv64boot, rv64smp, rv64threads and rv64pkg), started by its `run.sh` (or `run.py`); its data
+  rv64self, rv64boot, rv64smp, rv64threads, rv64posix, rv64jobs, rv64pkg, rv64sysupdate and rv64utils), started by its `run.sh` (or `run.py`); its data
   files sit next to it; helpers shared by several suites go to
   `tests/lib/` (drive.py, autologin, sha512crypt.py).
 - **Documents** are in `docs/`: a contract per subject (ISA.md,
   OS.md, NET.md, TOOLCHAIN.md, TRYTON*.md), plans (ARCH.md),
   logs (ARCH-LOG*.md); a port documents itself in its TRINIX.md.
+- **A command comes with its manual page**, in the same commit:
+  `man/man1/NAME.md` (section 8 for administration), written from the
+  program's code in the shape of man/man7/man.md, with a STANDARDS
+  section saying what of POSIX it does and leaves out; a new system
+  call gets its section 2 page, a new file format its section 5 page,
+  and a change of options or behaviour changes the page. A port with
+  its own troff page names it as `NAME_MAN` in its Makefile.trinix,
+  with trinix's part in PAGE.trinix.md beside it; a package ships its
+  pages (docs/PKG.md). The suite man fails on a command in /bin, /sbin
+  or /pkg/bin without a page, and on a page out of shape.
+- **A port's license** goes with it: its block in licenses/components
+  (name, authors from the sources' copyright lines, license as an SPDX
+  expression, the path of its text, where it goes), its line in NOTICE
+  and in tests/licenses/want, and for a package `file =
+  share/licenses/NAME TEXT` and `link = share/licenses/NAME` in its
+  recipe (licenses/README.md); a package of trinix's own ships LICENSE
+  that way. A file with a notice its port's license file lacks (code
+  taken from elsewhere) goes into a licenses/NAME.txt: the suite
+  licenses scans the headers and fails on a copyright line that no
+  component's text has. No GPL code in the base (a GPL program, like
+  screen, only as a package, with `source = share/licenses/NAME.SOURCE`
+  and its link in the recipe).
 - **Object names** come from the path below the tool's own directory
   when basenames repeat (os/gensrcmk.sh: `trivm_expr.o`, `rv64_expr.o`);
   the host build mirrors the source tree under out/.
@@ -211,10 +235,11 @@ docs/TOOLCHAIN.md is the contract. What you need to know to change it:
 docs/OS.md is the contract. Files: main.c (boot, kprintf, kmem*), mem.c
 (frames, page tables, uvm_*), proc.c (processes, scheduler, sleep and
 wakeup, timer), trap.c (traps, system call dispatch), sysfile.c (file
-system calls), sysproc.c (fcntl, sessions, set*id), file.c (open files,
-pipes), fs.c (TFS: inodes, block trees, directories), bio.c (buffer
-cache), dev.c (devices, poll), tty.c (line discipline, console,
-sessions), pty.c (pseudo-terminals), random.c (/dev/urandom), signal.c, exec.c, procfs.c (/proc), bootinfo.c (what the BIOS handed over), core.c (core dumps), smp.c (harts,
+system calls), sysproc.c (fcntl, sessions, set*id, chroot, nice
+values), file.c (open files, pipes), fifo.c (named pipes, mknod),
+flock.c (record locks, flock), fs.c (TFS: inodes, block trees, paths), fsdir.c (directory updates), bio.c (buffer
+cache, the disk's flush), dev.c (devices, poll), tty.c (line discipline, console,
+sessions), pty.c (pseudo-terminals), random.c (/dev/urandom), signal.c, sigctl.c (signal masks, sigsuspend, interval timers, sched_yield), mmap.c (mmap, munmap, mprotect), exec.c, procfs.c (/proc), bootinfo.c (what the BIOS handed over), core.c (core dumps), smp.c (harts,
 the big lock, TLB shootdown), thread.c (threads, futexes), module.c
 (insmod), net.c + net.h (network core), fd.c (descriptor tables,
 RLIMIT_NOFILE), ktab.c (tables that grow in chunks of frames: files,
@@ -251,7 +276,10 @@ How it works, and what bites:
 - **Blocking = restart.** A call that cannot finish does `sleep_on(chan)`
   and returns; the TRAP instruction is re-executed when the process
   wakes. So a blocking system call must be idempotent up to the point it
-  sleeps. `wakeup(chan)` wakes sleepers on chan and every poll() sleeper.
+  sleeps, or keep what it did in the thread and undo it where the wait
+  can end otherwise (fifo.c's open: a record in struct proc, undone
+  before a handler runs and when the thread leaves). `wakeup(chan)`
+  wakes sleepers on chan and every poll() sleeper.
 - **One big kernel lock (BKL).** Taken on kernel entry, dropped on exit
   (smp.c). The globals `cur`, `curtf`, `this_cpu`, `need_resched`,
   `blocked`, `restarted`, `irq_from_user`, `namei_err` belong to the
@@ -281,7 +309,7 @@ How it works, and what bites:
   dispatch, sockets) plus modules (tnic.ko, inet4.ko). Frames and
   socket data are bytes, `u8` (net.h), one a tryte on trivm. See
   docs/NET.md.
-- **Disk format** (OS.md "Disk layout"): inode layout 2 (magic 1594324):
+- **Disk format** (OS.md "Disk layout"): layout 3 (magic 1594325, names of up to 255):
   16 direct blocks, then single, double, triple indirect.
 
 ## Userland, libc and data
@@ -321,7 +349,8 @@ rejected at compile time with a clear message (tests/ty/reject/).
 
 ## Tests
 
-`make test` runs tests/run-all.sh: every suite in parallel, logs in
+`make test` runs tests/run-all.sh: every suite in parallel (`TEST_JOBS=N
+make test`: at most N at a time, for a small machine), logs in
 out/test-logs/. Run one suite directly: `sh tests/os/run.sh`,
 `sh tests/isa/run.sh`, `python3 -I tests/tty/run.py`, etc.
 
@@ -329,7 +358,7 @@ out/test-logs/. Run one suite directly: `sh tests/os/run.sh`,
 |---|---|
 | tri | trit codec of the emulator |
 | rv64csr | the RV64 core's CSRRS/CSRRC on mip: a device's SEIP is never latched into the software bits |
-| isa | bare-metal programs: ALU, exceptions, FPU, timer, disk, SMP, indexed loads |
+| isa | bare-metal programs: ALU, exceptions, FPU, timer, disk (and its flush: none asked of the host with nothing written), SMP, indexed loads |
 | cc | trc against the host C compiler, program by program |
 | tools | tas and tld refuse bad input with a message (no hang, crash or silently wrong object) and take good input, both targets (also in `make test-quick`) |
 | arch | clang `-fsyntax-only` (riscv64 target, `__trinix__` without `__trivm__`) over every file trc compiles: kernel, modules, libc, programs, ports; kernel and module files also with `-Werror=format` (kprintf); the known errors are in tests/arch/clang-allow.txt (none in the kernel), a new one fails; skipped without clang (also in `make test-quick`, `make archcheck`) |
@@ -337,13 +366,18 @@ out/test-logs/. Run one suite directly: `sh tests/os/run.sh`,
 | os | trinix end to end (session1.txt): files, pipes, faults, signals, ^C, users, persistence |
 | sh | shell script behavior compared with dash, on trivm and riscv64 |
 | self | the toolchain, libc and kernel rebuilt inside trinix, byte-identical |
-| tty | through a real pty: status line, raw mode, top, kilo, vi, line editing |
+| tty | through a real pty: status line, raw mode, top, kilo, vi, the console's ONLCR (off: a newline reaches the host as a bare LF), line editing |
+| man | the manual: every page in the shape of man(7) (tests/man/shape.py), a page for every command on a new disk (commands.py), and man inside trinix on trivm and riscv64: by file, by NAME line, by section, a package's page, MANPATH, -k, -f, through a pipe and in the pager |
+| licenses | licenses/check.py (the manifest's form and SPDX ids, every port has its block and NOTICE line, every text exists, packages ship theirs, the header scan) and the manifest against tests/licenses/want; planted notices the scan must find; a new disk of each machine has the base's texts in /usr/share/licenses and the default packages' in /pkg/share/licenses (screen's SOURCE note too); pkg install lua brings its text |
 | fsck | fsck finds and repairs damage; tfs grow; the same on the binary TFS (tests/fsck/tfs8.sh, every damage of corrupt8.py) |
 | boot | the BIOS: kernel slots, kinstall, checksum and tries fallback, boot menu, /proc/bootinfo, tfs upgrade |
 | baseab | the base in trees /system/A and B paired with the kernel slots: install.sh --update switches kernel and base together; a failed update falls back to both |
 | zip | gzip, bzip2, tar, sha256sum agree with the host |
+| launcher | on the host, against a fake mirror over HTTPS: install.sh piped to sh, then `trinix update`: the newest already, the release line's order (rc.9 < rc.10 < the release < 0.1.10), an archive not matching SHA256SUMS and (with minisign) SHA256SUMS not signed refused, the disk and the old release untouched, an unpacked archive's launcher changes nothing; install.sh and trinix (install.ps1 and trinix.ps1) carry the same fetch-and-check text; with pwsh, or docker with mcr.microsoft.com/powershell already pulled, install.ps1 and trinix.ps1 parse and do the same (tests/launcher/ps.ps1), skipped otherwise |
 | smp | 4 harts; the os and self suites at 4 harts |
 | threads | pthreads at 4 harts: mutex, cond, barrier, futex, errno, malloc/stdio, fork, exit/exec/^C, guard page, TLB shootdown |
+| posix | POSIX tier 1 at 4 harts (os/tests/posixtest.c): mmap/munmap/mprotect (anonymous, shared over fork and threads, files, no lost frames), signal masks, sigsuspend, setitimer, posix_spawn, ftw/nftw, wordexp, semaphores (threads, processes, named); then os/tests/masktest.c: the mask back after a handler, sigsuspend not ended by an ignored or a stop signal, SIG_IGN discarding a pending signal, pending signals over thread exit and exec; then os/tests/calltest.c: rename onto the same file and without write permission on the target directory, klog's append for root only, flock(), chroot, named pipes and mknod, nice values (a spinner at nice 19 among more spinners than harts gets far fewer ticks), sync and fsync; then os/tests/fifotest.c: the open of a named pipe (both orders, O_NONBLOCK, two readers, a writer come and gone, one that failed with EMFILE, EINTR, a killed and a stopped opener, racing pairs); then os/tests/libctest.c: strtol/strtoll's ERANGE, sem_open's new file where none can be planted, wordexp's WRDE_NOCMD inside `${ }`, posix_spawn from two threads, pututxline from racing processes, who over a crafted record file; the emulator's flushes of the disk in `$TRIVM_FLUSH_LOG` |
+| jobs | job control at 2 harts: stop and continue in the kernel (os/tests/jobtest.c: waitpid's WUNTRACED/WCONTINUED, SIGCHLD, a stopped sleeper, orphaned groups, threads, forks while the group stops), then sh: ^Z, ps's T, jobs, bg, fg, kill and wait with %job, a background read (SIGTTIN), jobs in a pipeline and a subshell, fg in a subshell, `sh -m &`, ^\ while the shell reads |
 | nn | the digits MLP, logits equal to the host's |
 | net | the NIC and gateway, bare metal on trivm and riscv64 (one guest.c: ARP, ICMP, UDP, DNS, TCP, forwards, RX disarm, WFI woken by a frame, IRQ 4) |
 | inet | the IPv4 stack in trinix: loopback, NIC, HTTP both ways, port forwards |
@@ -353,6 +387,7 @@ out/test-logs/. Run one suite directly: `sh tests/os/run.sh`,
 | ssh | the host's ssh and scp into trinix's dropbear: keys, passwords, a pty session |
 | trilm | TriLM 99M in Tryton: tokens and logits equal CPython's (skipped without `make trilm`) |
 | openai | nn/trilm/serve.ty, TriLM behind an OpenAI-compatible API in trinix, answers equal CPython's (skipped without `make trilm`) |
+| tlz | tlz (pkg/src/tlz), lossless text compression with TriLM and an arithmetic coder: small texts pack and unpack in trinix and under CPython, the packed bytes identical (the tnn CDF in C against its Python twin), cross-unpack both ways, the sizes printed against gzip -9 and bzip2 -9 (skipped without `make trilm`) |
 | rv64 | `trivm -m rv64`: our programs (host calls, devices, traps, S/U, Sv39, timer) and riscv-tests (fetched at a pinned revision; skipped offline) |
 | rv64enc | tas --target=riscv64 against the official riscv-opcodes table (fetched at a pinned commit; skipped offline) |
 | rv64cc | tests/cc and tests/rv64/cc built for riscv64 (trc, tas, tld); run with `trivm -m rv64` and compared with the host cc: floating point (fpops, fpsat), and, linked with libc, printf/strtod (fpio) and libm within 1 ulp (libm, ulpcmp.py) |
@@ -361,8 +396,16 @@ out/test-logs/. Run one suite directly: `sh tests/os/run.sh`,
 | rv64ssh | dropbear on riscv64 through the emulated NIC, with SSH and SCP |
 | rv64smp | riscv64 on four harts started by the firmware through SBI: every hart runs user code, nproc says 4, rv64self (make -j4) passes on them |
 | rv64threads | the threads suite on four riscv64 harts |
+| rv64posix | the posix suite on four riscv64 harts |
+| rv64jobs | the jobs suite on riscv64 |
+| rv64trilm | TriLM 99M on riscv64 in Tryton: tokens and logits equal CPython's, the model in its byte form (BCT words) on the binary TFS, tokens per second on 1 and 4 harts (skipped without `make trilm`) |
+| rv64tlz | tlz on riscv64: small texts pack and unpack there and under CPython (whose packed bytes suite tlz proves are trivm's), packed bytes identical, cross-unpack both ways (skipped without `make trilm`) |
 | pkg | packages (docs/PKG.md): first pkg's bookkeeping under CPython (tests/pkg/host.sh: dependencies, link conflicts, release migration, the lock, gc); then in trinix the default ones on a new disk; update checks the signed index of the mock mirror.trinixos.com; install, run, remove; a tampered index refused; upgrade to a new revision |
 | rv64pkg | the pkg suite on riscv64 |
+| sysupdate | base updates from a mirror (docs/PKG.md "The base set"): a disk at X.Y.0, the mock mirror's X.Y.1 (pkg/mkbase.py from a second image); pkg update, sysupdate check and a login shell say it is there; sysupdate writes the idle tree and the kernel slot bound to it, and refuses a second one before the reboot; the reboot runs X.Y.1 (os-release, kernel.bootslot, kernel.basetree), an /etc edit, a /home file and an installed package stay, the tree written equals the image's file for file (`tfs export`); nothing newer is said so; a tampered base index and an older serial are refused; X.Y.2 whose kernel never starts falls back to X.Y.1 and its tree |
+| rv64sysupdate | the sysupdate suite on riscv64 |
+| utils | the POSIX utilities in trinix: awk, diff and patch (packages) and pr against the host's builds of the same sources, diff and patch both ways with the host's, stty -a/-g and setting modes (not -cs8, not a negative -g field), pr's bounds and -t -F, diff -N DIR FILE and a huge context, patch's refusal of `..` and absolute names, awk's math errors and POSIX classes, getconf, who after a login and after the session ended; tests/utils/calls.sh: grep -w and sed with \< and \>, mkfifo, mknod, flock, chroot, nice, renice, cron's month field |
+| rv64utils | the utils suite on riscv64 |
 | rv64self | riscv64 trinix rebuilds itself from /usr/src (`make toolchain libc kernel bin` with the generated Makefile): every result byte-identical to the host's build, then make install, the installed cc builds a program, and `make installkernel` puts the new kernel into slot B, which the firmware boots after a reboot |
 | rv64boot | riscv64's firmware (os/boot/riscv64 around os/boot/boot.c) boots from kernel slot A or B of the binary TFS: kinstall and a confirmed trial boot, a damaged slot found by its checksum, the tries counter after a kernel that never comes up |
 

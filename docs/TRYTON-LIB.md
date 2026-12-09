@@ -1,11 +1,32 @@
-# Tryton's library: files, os, subprocess, hashlib, json, sqlite3
+# Tryton's library: files, os, subprocess, hashlib, json, sqlite3, zlib, term, time, random
 
 Part of the Tryton contract (docs/TRYTON.md), split out by topic: the
 modules a program like pkg (docs/PKG.md) needs. As everywhere in
 Tryton, a program prints what CPython prints; what cannot be held to
 that is a compile-time error or stops the program. The tests are
-tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty and sqlites.ty (run by tests/ty/run.sh against the
+tests/ty/files.ty, osfs.ty, procs.ty, hashes.ty, jsons.ty, sqlites.ty and zlib.ty (run by tests/ty/run.sh against the
 host's python3).
+
+## str methods beyond the core
+
+In addition to the core methods of docs/TRYTON.md, a str has:
+
+- `ljust(width[, fillchar])`, `rjust(width[, fillchar])`,
+  `center(width[, fillchar])` and `zfill(width)`. Widths count code
+  points on every machine. A fill character is one code point; the
+  default is a space. `center` puts the extra character on CPython's
+  side (right for an even width, left for an odd one).
+- `title()`, `capitalize()`, `swapcase()`, `isupper()`, `islower()`
+  and `isalnum()`. Like `upper()` and `isalpha()`, these know ASCII
+  only; text beyond ASCII stops with NotImplementedError rather than
+  answering differently from Python.
+- `partition(sep)` and `rpartition(sep)`, giving a
+  `tuple[str, str, str]`; an empty separator raises ValueError.
+- `splitlines()` and `splitlines(keepends)`, with Python's line
+  boundaries (`\n`, `\r`, `\r\n`, `\v`, `\f`, U+001C..U+001E,
+  U+0085, U+2028 and U+2029), decoded as code points on riscv64 too.
+- `removeprefix(prefix)` and `removesuffix(suffix)`, and repetition
+  `s * n`/`n * s` (also in the core).
 
 ## Files: open()
 
@@ -49,10 +70,15 @@ with open("notes.txt") as f:
   `with`) before reading them again.
 - `open(path).read()` alone reads the file at once and closes it.
 
-### Trytes on disk: text files and byte files
+### Text files and byte files
 
-A trinix file holds trytes, not bytes (docs/OS.md). Two kinds of files
-live side by side, and the mode says which one a program means:
+On riscv64, text files are UTF-8 and binary files expose the stored
+bytes. Text reads count code points, including when a UTF-8 sequence
+crosses a buffer boundary. Text writes return the code point count.
+Invalid UTF-8 raises UnicodeDecodeError in text mode.
+
+On trivm, a file holds trytes (docs/OS.md). The mode selects their
+interpretation:
 
 - **Text** (`"r"`, `"w"`, `"a"`): one code point per tryte, as every
   trinix tool writes text (`tfs put` turns the host's UTF-8 into
@@ -70,6 +96,8 @@ live side by side, and the mode says which one a program means:
   cannot be seen from the file. A tryte outside 0..255 (text beyond
   Latin-1, a program) stops the program with a ValueError that names
   the way out:
+- `bytes.decode()` on trivm raises `ValueError` for a code point
+  above 9841, which a tryte cannot hold.
 - **The byte view**, `tryton.tbytes_read(path)` and
   `tryton.tbytes_write(path, data)`: the file as `<tbytes.h>` maps it,
   UTF-8 for each code point and four bytes for a negative tryte, as
@@ -208,6 +236,8 @@ ternary builtins (also builtins without the import), and
 | `b27decode(s: str) -> bytes` | the inverse; ValueError for a length b27encode does not give, a symbol outside the alphabet, or a value too big for the length; upper case is taken as lower case |
 | `tbytes_read(path) -> bytes` | the file's byte view (above) |
 | `tbytes_write(path, data)` | the file from its byte view |
+| `monotonic_ms() -> int` | milliseconds of monotonic time (the epoch is unspecified) |
+| `sleep_ms(ms)` | sleep ms milliseconds; ValueError when negative |
 
 tests/ty/tryton.py is the same module for CPython, so pkg.ty runs
 unchanged on the host.
@@ -261,11 +291,13 @@ print(json.dumps(deps), back == deps)
 - A malformed document raises `json.JSONDecodeError` (a ValueError)
   with CPython's text and position (`Expecting ',' delimiter: line 1
   column 4 (char 3)`, `Illegal trailing comma before end of array`,
-  ...). The whole document is checked first, so that error comes as in
+  ...). Positions and columns count code points. The whole document is
+  checked first, so that error comes as in
   CPython even when the shape would not have fit.
 - A document that does not fit the type (an object where a list is
   wanted, true for an int), null, a number with a fraction or exponent,
-  an int beyond a word, or a string a str cannot hold (NUL, above 9841)
+  an int beyond a word, or a string a str cannot hold (NUL, an unpaired
+  surrogate, or a code point above 9841 on trivm)
   is valid for CPython, so it stops the program (TypeError, ValueError,
   OverflowError), which `except` cannot hide.
 - Not in v1: tuples or dicts with non-str keys as loads() targets
@@ -339,12 +371,164 @@ SQLite; ty links it when a program imports sqlite3.
   with no row left (None), and `lastrowid` before any execute (None).
   They wait for open questions 1 (an `object` type, or Optional) and 6
   (floats) in TRYTON.md.
-- Text: SQLite works in UTF-8 and a str is code points, so the SQL,
-  bound text, column text and messages are converted (characters above
-  9841 in a column stop the program, as decode() does). The database
-  file is SQLite's own format, one byte per tryte, which the host's
-  sqlite3 reads (ports/sqlite/TRINIX.md). The path is passed as trinix's
-  file names are, one code point per tryte.
+- SQLite uses UTF-8 for SQL, bound text, column text and messages.
+  Tryton converts between UTF-8 and native trytes on trivm, and keeps
+  the UTF-8 on riscv64. The database file uses SQLite's portable byte
+  format (ports/sqlite/TRINIX.md). Paths use the OS representation:
+  code points on trivm and UTF-8 on riscv64.
 - Not in v1: named parameters (`:name` with a dict), `Row` and
   `row_factory`, `description`, `isolation_level` and `autocommit`,
   `create_function`, `iterdump`, `backup`, `sqlite3.Warning`.
+
+## zlib
+
+`zlib.compress(data, level)` and `zlib.decompress(data)`: the zlib
+stream (RFC 1950) of bytes, and back. `zlib.decompressobj()` is the
+streaming inflater for data in pieces and for a stream that ends inside
+a longer buffer (a packfile's entries, one after another):
+`d.decompress(data)` gives the output this input produces, `d.eof` is
+true when the stream's end was reached, `d.unused_data` what followed
+it in the input. After eof, `decompress(data)` returns `b''` and appends
+its input to `unused_data`. Errors are catchable `zlib.error` with zlib's
+messages (`Error -3 while decompressing data: ...`); a level outside
+-1..9 raises `zlib.error` ("Bad compression level"). A program importing
+zlib cannot define an exception class named `error`: v1's exception
+class names are global, as with sqlite3's classes.
+
+The output is CPython's zlib's for the same input and level, the same
+zlib 1.3.1 the gzip port builds (ports/gzip). It is in /usr/lib/libz.a,
+which ty links into a program that imports zlib. A decompress object
+has no name for annotations in v1 (like hashlib's). Not in v1:
+compressobj(), crc32(), adler32(), compress(data, level, wbits) beyond
+the zlib format (no raw deflate or gzip headers), decompress(data,
+wbits, bufsize).
+
+## term: terminal programs
+
+`import term` provides a full-screen terminal session and small widgets.
+The CPython twin is tests/ty/term.py; tests/ty/pyrun.py loads it for host
+programs. Run the example with `ty tests/ty/term.ty` in the source tree
+(or copy term.ty into trinix and run `ty term.ty`). With redirected input
+or output it runs deterministic widget checks instead. The same source
+is the differential test and the interactive example.
+
+- `start() -> bool`: returns false unless both fd 0 and fd 1 are terminals.
+  Saves termios, enters raw mode with signal-generating Ctrl-C, selects
+  the alternate screen and hides the cursor. Repeated starts are harmless.
+  `stop()` restores the saved modes, attributes, cursor and screen; call
+  it in `finally`. Exit and HUP, TERM, QUIT and TSTP also restore them;
+  those signals then retain their previous action. A suspended program
+  remains in cooked mode on resumption; it may call start again.
+- `interrupts()`: opt in to KeyboardInterrupt on SIGINT during plain
+  blocking I/O, without changing terminal modes or output. It changes
+  only the default SIGINT disposition; an inherited ignored signal stays
+  ignored. Interrupted socket I/O and input() raise KeyboardInterrupt;
+  subprocess.run reaps its child before raising a pending interrupt.
+  CPU-only loops do not check the flag. Full-screen start() overrides
+  this with its Ctrl-C key event until stop(). CPython already raises
+  KeyboardInterrupt, so its twin is a no-op.
+- `size() -> list[int]`: `[rows, columns]`, with 24 by 80 as fallback.
+- `key(milliseconds: int) -> str`: waits at most that long (-1 waits
+  indefinitely). Empty means timeout; `EOF` means closed input. A printable
+  code point is returned as itself. Named keys are `ENTER`, `BACKSPACE`
+  (both BS and DEL), `DELETE`, `TAB`, `ESCAPE`, `UP`, `DOWN`, `LEFT`,
+  `RIGHT`, `HOME`, `END`, `PGUP`, `PGDN`, `CTRL-A` through `CTRL-Z`
+  (Enter, Tab and Backspace take precedence), and `RESIZE` for SIGWINCH.
+  Unknown escape sequences return `UNKNOWN`. Escape has a 60 ms
+  continuation timeout. CSI and SS3 xterm/screen/console spellings are
+  accepted, with termcap key capabilities when available. `decode(str)`
+  decodes a complete sequence without reading; it uses the fixed spellings.
+  Ctrl-C is an event while reading keys; during blocking I/O it interrupts
+  the operation on trinix (InterruptedError); on CPython it queues an event.
+  Use a bounded I/O timeout and poll keys between reads for portable cancellation.
+- `frame(str)`: submits the composed frame with one write in the normal
+  case, completing a short write if necessary. It also works with pipes.
+  All the following output helpers return strings without writing:
+  `move(row, column)` (zero based), `clear()`, `style(fg, bg, bold)`
+  (0..7, -1 default), `inverse()`, `alternate(bool)` and `cursor(bool)`
+  (true shows it).
+- `columns(str)` counts code points; `cut(str, start, count)` slices in
+  code points, clamping negative start/count to zero. On trivm a code
+  point is a tryte; on riscv64 the helpers decode UTF-8. Each code point
+  occupies one column by this module's contract, including combining and
+  East Asian characters; this is not Unicode display-width calculation.
+- `view(text, width, height, offset)` wraps physical lines and renders
+  height rows at row zero. Offset is rows back from the bottom, clamped
+  at the first row. `status(text, width)` clips and pads a single line.
+  Both replace terminal control characters with spaces, so model/tool
+  text cannot inject escapes. Reserve a column to avoid terminal wrapping.
+- `paint(lines, styles, width, height, offset)` is view for a
+  list[str] of lines, each drawn in its style: `styles[i]`, a string from
+  style() or inverse() (empty, or past the end of styles: the default).
+  The lines are cleaned as view's text; the styles are the caller's.
+- One history line editor belongs to the session: `line(key)` updates it
+  and returns `submit`, `eof`, `cancel`, or empty. `text()` gets its text;
+  `editor(width)` renders a horizontally scrolling line with an inverse
+  cursor. Enter submits; Ctrl-D/EOF exits; Ctrl-C cancels and clears;
+  `RESET` clears after submission. Left/Right, Home/End (Ctrl-A/E),
+  Backspace/Delete, Ctrl-U/K and Up/Down history work. History retains
+  1000 distinct consecutive submitted lines and a draft while browsing;
+  lines beginning with a space are not kept. `history()` returns a copy,
+  oldest first, and `sethistory(list[str])` replaces it and clears the
+  editing line, so a program can load and save it.
+- `answer(key)` is a nonblocking yes/no/all widget: returns `y`, `n`, `a`
+  or empty for another key. It accepts uppercase; Escape, Ctrl-C, Ctrl-D
+  and EOF decline. The caller draws the question and waits for keys.
+
+Compose view, status and editor with move/style, then call frame once.
+Use size again after RESIZE, and stop in a finally block. The library
+has one terminal session and editor per process; start/stop retain history.
+
+## time: clocks and sleep
+
+`import time` gives whole seconds: Tryton v1 has no floats
+(docs/TRYTON.md), so where CPython returns a float these return `int`,
+as `settimeout` already takes whole seconds. `strftime`/`gmtime` are
+out: a `struct_time`'s named fields have no honest type in v1.
+
+- `time() -> int`: seconds since 1970-01-01 UTC.
+- `monotonic() -> int`: seconds on a clock that never goes back; the
+  origin is power-on, so only differences mean anything.
+- `sleep(seconds: int)`: sleeps; a negative value raises ValueError.
+  Under `term.interrupts()` a pending Ctrl-C raises KeyboardInterrupt
+  from it, as from `input()`; another caught signal ends the wait early
+  and the sleep resumes.
+
+The test is tests/ty/times.ty; the KeyboardInterrupt path is
+os/lib/tytime.c through tyexc.c's flag.
+
+## random: CPython's MT19937, integer draws only
+
+`import random` is CPython's generator, not a library lookalike: the
+same MT19937 initialization and twisting as `_randommodule.c`. `seed(n)`
+takes the absolute value of the int and splits it into 32-bit words,
+least significant first, through `init_by_array`; negative seeds and
+seeds wider than 32 bits therefore match CPython. Without a seed the
+state is initialized from 624 words of `os.urandom`, little endian, as
+CPython's module object is.
+
+- `getrandbits(k) -> int` returns the same bits in the same order as
+  CPython. `randrange(stop)` and `randrange(start, stop[, step])`,
+  `randint(a, b)`, `choice(seq)` for a list or str, `shuffle(list)` and
+  `sample(list, k)` use CPython's `_randbelow`: enough bits, retrying
+  while the result is out of range. `sample` also uses CPython's two
+  algorithms and the same size boundary, so seeded sequences agree even
+  where the number of underlying draws matters. Error strings match
+  CPython for an empty sequence or range and a sample larger than the
+  population.
+- A Tryton int is 27 trits. `k` up to 41 always fits. For `k == 42` a
+  result above ±3812798742493 raises OverflowError; `k > 42` raises it
+  always. `randrange`/`randint` do not have this limit when their bound
+  fits the word: rejection compares the high and low 32-bit parts before
+  composing a 42-bit candidate, so no out-of-range candidate is formed.
+- `random()`, `uniform()` and the float distributions (`triangular`,
+  `betavariate`, `expovariate`, `gammavariate`, `gauss`,
+  `lognormvariate`, `normalvariate`, `vonmisesvariate`, `paretovariate`,
+  `weibullvariate`) are compile-time errors naming the missing float
+  type. `getstate`/`setstate` are not in v1.
+
+The runtime is os/lib/tyrandom.c; the compiler table is os/bin/ty/random.c. Its 32-bit arithmetic is exact on both
+machines: results are reduced modulo 2^32, multiplication is done in
+16-bit halves so no intermediate leaves the 27-trit range. The fixed
+seed vectors and both sample algorithms are in tests/ty/randoms.ty;
+tests/ty/snake.ty uses seeded `choice` for food.

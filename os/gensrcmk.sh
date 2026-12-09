@@ -8,6 +8,8 @@
 #   TOOL_SRC  one-file tools        TAS_SRC, TLD_SRC, TRC_SRC  the
 #                                   sources of tas, tld and trc
 #   MACHINE   trivm or riscv64      KERN_LDFLAGS  how the kernel links
+#   KERN_STUB_BASE  riscv64: where kzip's decompressor links (the
+#             kernel is compressed for its slot, tools/kzip.c)
 # (the tools inside trinix build for the machine they run on).
 # Sources are repository paths. /usr/src mirrors the repository with os/
 # dropped (os/lib/x.c is lib/x.c, tools/ stays tools/: os/install.sh);
@@ -110,7 +112,14 @@ printf '$(O)/lib/libc.a:%s\n\techo%s > $(O)/lib/libc.list\n\ttld -A $@ @$(O)/lib
 # kernel
 printf 'kernel: dirs $(O)/kernel/kernel\n'
 for s in $KERN_SRC; do rule kernel $s; done
-printf '$(O)/kernel/kernel:%s\n\ttld %s -e _start -M $(O)/kernel/kernel.map -o $@%s\n' "$KOBJS" "$KERN_LDFLAGS" "$KOBJS"
+if [ -n "$KERN_STUB_BASE" ]; then      # riscv64: linked, then compressed for the slot (kzip)
+    printf '$(O)/kernel/kernel-full:%s\n\ttld %s -e _start -M $(O)/kernel/kernel.map -o $@%s\n' "$KOBJS" "$KERN_LDFLAGS" "$KOBJS"
+    printf '$(O)/kernel/kzstub.o: boot/%s/kzstub.tas\n\ttas -o $@ boot/%s/kzstub.tas\n' $MACHINE $MACHINE
+    printf '$(O)/kernel/kzstub: $(O)/kernel/kzstub.o\n\ttld -b %s -e kz_start -o $@ $(O)/kernel/kzstub.o\n' "$KERN_STUB_BASE"
+    printf '$(O)/kernel/kernel: $(O)/kernel/kernel-full $(O)/kernel/kzstub\n\tkzip -o $@ $(O)/kernel/kzstub $(O)/kernel/kernel-full\n'
+else
+    printf '$(O)/kernel/kernel:%s\n\ttld %s -e _start -M $(O)/kernel/kernel.map -o $@%s\n' "$KOBJS" "$KERN_LDFLAGS" "$KOBJS"
+fi
 # into the slot not running now, on trial (kinstall, every machine)
 printf 'installkernel: kernel\n\tkinstall $(O)/kernel/kernel $(O)/kernel/kernel.map\n\tcp $(O)/kernel/kernel.map /boot/kernel.map\n\n'
 # programs

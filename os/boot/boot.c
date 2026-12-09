@@ -33,6 +33,7 @@
 #define BLK_BUF   12
 #define BLK_STAT  13
 #define BLK_SIZE  14
+#define IRQ_CON   2
 #define MEMSZ     30
 #define NHARTS    53
 #define CLOCK     61
@@ -62,6 +63,18 @@ static void cputn(long v)
     while (i > 0) cputc(b[--i]);
 }
 
+/* Leave the power event pending for the kernel and end a menu wait.
+ * An already consumed console event can still be ahead of it. */
+static int power_waiting(void)
+{
+    long n = REG(IPEND);
+    if (n == IRQ_CON && REG(CON_STAT) <= 0) {
+        REG(IACK) = IRQ_CON;
+        n = REG(IPEND);
+    }
+    return n == IRQ_POWER;
+}
+
 static long getkey(void)
 {
     long c;
@@ -69,7 +82,7 @@ static long getkey(void)
     for (;;) {
         long st = REG(CON_STAT);
         if (st > 0) return REG(CON_IN);
-        if (st < 0) return -1;
+        if (st < 0 || power_waiting()) return -1;
         idle();
     }
 }
@@ -93,7 +106,7 @@ static int wait_esc(long ms)
     while (REG(CLOCK) - t0 < ms) {
         long st = REG(CON_STAT);
         if (st > 0) { esc = REG(CON_IN) == ESC; break; }
-        if (st < 0) break;
+        if (st < 0 || power_waiting()) break;
         idle();
     }
     wait_end();

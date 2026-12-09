@@ -53,7 +53,7 @@ trilm -b -n 2 The capital of France is > /t/bench.out
 echo trilm-tests-done
 EOF
 out/tfs put $D $O/guest.sh /t/run.sh
-timeout 600 out/trivm -q -d $D out/bios.trx > $O/console.log 2>&1 <<'EOS'
+timeout -k 10 600 out/trivm -q -d $D out/bios.trx > $O/console.log 2>&1 <<'EOS'
 sh /t/run.sh
 shutdown 0
 EOS
@@ -79,7 +79,7 @@ trilm -v -n 40 Once upon a time > /t/long4
 echo trilm-smp-done
 EOF
 out/tfs put $D $O/guest4.sh /t/run4.sh
-timeout 600 out/trivm -q -c 4 -d $D out/bios.trx > $O/console4.log 2>&1 <<'EOS'
+timeout -k 10 600 out/trivm -q -c 4 -d $D out/bios.trx > $O/console4.log 2>&1 <<'EOS'
 sh /t/run4.sh
 shutdown 0
 EOS

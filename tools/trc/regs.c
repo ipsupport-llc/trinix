@@ -21,9 +21,10 @@
  */
 #include "trc.h"
 
-#define MAXREGS 32                     /* be_nregs() is at most this */
+#define MAXREGS 256                    /* be_nregs() is at most this (an IR back end has many) */
 #define HSIZE 1021
-#define THRESH 4                       /* minimum weighted uses */
+#define THRESH (be_nregs() > 32 ? 1 : 4)   /* minimum weighted uses; an IR's virtual
+                                         * registers take every eligible variable */
 
 static char *hname[HSIZE];
 static long hscore[HSIZE];
@@ -200,6 +201,9 @@ void regs_assign(struct sym *s)
 }
 
 /* registers are handed out like a stack: a scope gives back its own */
+/* nothing of this function may live in a register (setjmp, vfork, volatile, a full table) */
+int regs_off(void) { return disabled; }
+
 int regs_mark(void) { return nused; }
 void regs_release(int mark) { if (mark < nused) nused = mark; }
 

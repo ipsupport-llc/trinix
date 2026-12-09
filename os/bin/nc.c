@@ -59,7 +59,7 @@ int main(int argc, char **argv)
     int connected = 0;
     if (listen_) {
         if (i != argc - 1) return usage();
-        sa.sin_port = atoi(argv[i]);
+        sa.sin_port = htons((in_port_t)atoi(argv[i]));
         if (bind(s, (struct sockaddr *)&sa, sizeof sa) < 0) { perror("nc: bind"); return 1; }
         if (!udp) {
             if (listen(s, 1) < 0) { perror("nc: listen"); return 1; }
@@ -73,10 +73,10 @@ int main(int argc, char **argv)
         if (i != argc - 2) return usage();
         struct hostent *h = gethostbyname(argv[i]);
         if (!h) { fprintf(stderr, "nc: %s: unknown host\n", argv[i]); return 1; }
-        sa.sin_addr.s_addr = *(long *)h->h_addr;
-        sa.sin_port = atoi(argv[i + 1]);
+        memcpy(&sa.sin_addr, h->h_addr, sizeof sa.sin_addr);
+        sa.sin_port = htons((in_port_t)atoi(argv[i + 1]));
         if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0) {
-            fprintf(stderr, "nc: connect to %s port %d: %s\n", argv[i], sa.sin_port, strerror(errno));
+            fprintf(stderr, "nc: connect to %s port %d: %s\n", argv[i], (int)ntohs(sa.sin_port), strerror(errno));
             return 1;
         }
         connected = 1;

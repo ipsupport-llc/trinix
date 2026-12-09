@@ -23,8 +23,14 @@
  *   cryptotest ecdh BITS PRIV PEERPUB    (ANSI X9.63 public key)
  *   cryptotest ecdsasign BITS PRIV FILE  cryptotest ecdsaverify BITS PUB R S FILE
  *   cryptotest random N            N bytes from genrandom()
- *   cryptotest bench ALG N         N units of work, and the user-mode
- *                                  instructions they took (thousands)
+ *   cryptotest bench ALG N         N units of work, the user-mode
+ *                                  instructions they took (thousands,
+ *                                  trivm only) and their wall time;
+ *                                  ALG bnOP@BITS benches one bignum op
+ *                                  (mul sqr mulmod mont mod expt exptd
+ *                                  fromubin toubin; bnOP@BITS#C sets
+ *                                  the Karatsuba cutoffs to C digits
+ *                                  for tuning)
  *
  * Hex arguments may also be given as @file. Byte files are files of
  * trytes 0..255 (tfs putb/getb).
@@ -590,29 +596,43 @@ static void rsa_pad(struct rsakey *k, const unsigned char *msg, unsigned long le
     mp_from_ubin(em, buf, n);
 }
 
-/* dropbear's buf_put_rsa_sign: base and exponent blinding, no CRT */
+/* dropbear's buf_put_rsa_sign as trinix builds it: base blinding,
+ * then CRT with per-prime exponent blinding and a verify of the
+ * result (ports/dropbear/src/rsa.c) */
 static void rsa_sign(struct rsakey *k, const unsigned char *msg, unsigned long len, unsigned char *sig)
 {
-    mp_int em, r, s, rinv, emb, phi, b, bmax, bd, t;
+    mp_int em, r, s, rinv, emb, pm1, b, bmax, bd, t, m2;
     size_t nsize = mp_ubin_size(&k->n), w;
-    mp_init_multi(&em, &r, &s, &rinv, &emb, &phi, &b, &bmax, &bd, &t, NULL);
+    mp_init_multi(&em, &r, &s, &rinv, &emb, &pm1, &b, &bmax, &bd, &t, &m2, NULL);
     rsa_pad(k, msg, len, &em);
     random_below(&k->n, &r);
     mp_exptmod(&r, &k->e, &k->n, &s);           /* r^e */
     mp_invmod(&r, &k->n, &rinv);
     mp_mulmod(&em, &s, &k->n, &emb);            /* em * r^e */
     mp_set_u64(&bmax, UINT64_MAX);
+    mp_sub_d(&k->p, 1, &pm1);
+    mp_mod(&k->d, &pm1, &bd);                   /* dp */
     random_below(&bmax, &b);                    /* 64-bit b */
-    mp_add_d(&k->n, 1, &phi);
-    mp_sub(&phi, &k->p, &t);
-    mp_sub(&t, &k->q, &phi);                    /* phi = n + 1 - p - q */
-    mp_mul(&b, &phi, &t);
-    mp_add(&k->d, &t, &bd);                     /* d + b*phi */
-    mp_exptmod(&emb, &bd, &k->n, &t);           /* (em r^e)^(d + b phi) */
+    mp_mul(&b, &pm1, &t);
+    mp_add(&bd, &t, &bd);                       /* dp + b*(p-1) */
+    mp_exptmod(&emb, &bd, &k->p, &s);           /* m1 */
+    mp_sub_d(&k->q, 1, &pm1);
+    mp_mod(&k->d, &pm1, &bd);                   /* dq */
+    random_below(&bmax, &b);
+    mp_mul(&b, &pm1, &t);
+    mp_add(&bd, &t, &bd);                       /* dq + b*(q-1) */
+    mp_exptmod(&emb, &bd, &k->q, &m2);          /* m2 */
+    mp_invmod(&k->q, &k->p, &t);                /* q^-1 mod p */
+    mp_sub(&s, &m2, &bd);
+    mp_mulmod(&bd, &t, &k->p, &bd);             /* h */
+    mp_mul(&bd, &k->q, &t);
+    mp_add(&m2, &t, &t);                        /* s' = m2 + h*q */
     mp_mulmod(&t, &rinv, &k->n, &s);            /* * r^-1 */
+    mp_exptmod(&s, &k->e, &k->n, &t);           /* must verify */
+    if (mp_cmp(&t, &em) != MP_EQ) { fprintf(stderr, "cryptotest: rsa CRT sign does not verify\n"); exit(1); }
     memset(sig, 0, nsize);
     mp_to_ubin(&s, sig + nsize - mp_ubin_size(&s), nsize, &w);
-    mp_clear_multi(&em, &r, &s, &rinv, &emb, &phi, &b, &bmax, &bd, &t, NULL);
+    mp_clear_multi(&em, &r, &s, &rinv, &emb, &pm1, &b, &bmax, &bd, &t, &m2, NULL);
 }
 
 /* dropbear's buf_rsa_verify: s^e mod n == em */
@@ -939,12 +959,23 @@ static long uinstret(void)
 /* n units of work; the verify benchmarks also make one signature */
 static void bench1(const char *alg, long n);
 
+/* milliseconds of wall time: the instruction counter is trivm's, the
+ * binary machines report 0 for it, so a bench line carries both */
+static long benchms(void)
+{
+#ifdef __trinix__
+    return uptime();
+#else
+    return 0;
+#endif
+}
+
 static void bench(const char *alg, long n)
 {
-    long u0 = uinstret(), u1;
+    long u0 = uinstret(), u1, t0 = benchms();
     bench1(alg, n);
     u1 = uinstret();
-    printf("bench %s %ld: %ld thousand instructions\n", alg, n, u1 - u0);
+    printf("bench %s %ld: %ld thousand instructions, %ld ms\n", alg, n, u1 - u0, benchms() - t0);
 }
 
 static void bench1(const char *alg, long n)
@@ -997,6 +1028,16 @@ static void bench1(const char *alg, long n)
             if (alg[2] == 's') dropbear_ed25519_sign(buf, 64, h, &sl, sk, pk);
             else dropbear_ed25519_verify(buf, 64, h, 64, pk);
         }
+    } else if (!strncmp(alg, "rsaexp", 6)) {  /* rsaexp@KEYFILE: n raw s^e mod n */
+        struct rsakey k;
+        unsigned char sig[512];
+        mp_int s, m;
+        rsa_load(&k, strchr(alg, '@') + 1);
+        rsa_sign(&k, buf, 64, sig);
+        mp_init_multi(&s, &m, NULL);
+        mp_from_ubin(&s, sig, mp_ubin_size(&k.n));
+        for (i = 0; i < n; i++) mp_exptmod(&s, &k.e, &k.n, &m);
+        mp_clear_multi(&s, &m, NULL);
     } else if (!strncmp(alg, "rsa", 3)) {     /* rsasign@KEYFILE, rsaverify@KEYFILE */
         struct rsakey k;
         unsigned char sig[512];
@@ -1006,6 +1047,51 @@ static void bench1(const char *alg, long n)
             if (alg[3] == 's') rsa_sign(&k, buf, 64, sig);
             else rsa_verify(&k, buf, 64, sig, mp_ubin_size(&k.n));
         }
+    } else if (!strncmp(alg, "bn", 2)) {      /* bnOP@BITS: n bignum ops */
+        /* op: mul sqr mulmod mont (mul+montgomery_reduce) mod expt
+         * (exponent 65537) exptd (full-size exponent); operands are
+         * fixed patterns of BITS bits, the modulus odd */
+        mp_int a, b, m, r, r2;
+        mp_digit rho;
+        const char *at = strchr(alg, '@'), *hash = strchr(alg, '#');
+        long bits = at ? atol(at + 1) : 2048, nb = bits / 8, j;
+        /* bnOP@BITS#CUTOFF: run with both Karatsuba cutoffs at CUTOFF
+         * digits (a huge CUTOFF is comba only), for tuning them */
+        if (hash) { KARATSUBA_MUL_CUTOFF = KARATSUBA_SQR_CUTOFF = (int)atol(hash + 1); }
+        unsigned char ba[1040], bb[1040], bm[1040];
+        if (nb < 4 || nb > (long)sizeof ba) { fprintf(stderr, "cryptotest: bn size\n"); exit(2); }
+        for (j = 0; j < nb; j++) { ba[j] = (unsigned char)(0xa5 ^ j * 37); bb[j] = (unsigned char)(0x3c ^ j * 91); bm[j] = (unsigned char)(0xc7 ^ j * 53); }
+        ba[0] |= 0xc0; bb[0] |= 0xc0; bm[0] |= 0xc0; bm[nb - 1] |= 1;
+        mp_init_multi(&a, &b, &m, &r, &r2, NULL);
+        mp_from_ubin(&a, ba, nb); mp_from_ubin(&b, bb, nb); mp_from_ubin(&m, bm, nb);
+        mp_mod(&a, &m, &a); mp_mod(&b, &m, &b);
+        mp_montgomery_setup(&m, &rho);
+        if (!strncmp(alg, "bnfromubin", 10)) {
+            for (i = 0; i < n; i++) mp_from_ubin(&r, ba, nb);
+        } else if (!strncmp(alg, "bntoubin", 8)) {
+            size_t w2;
+            for (i = 0; i < n; i++) mp_to_ubin(&a, bb, sizeof bb, &w2);
+        } else if (!strncmp(alg, "bnmulmod", 8)) {
+            for (i = 0; i < n; i++) mp_mulmod(&a, &b, &m, &r);
+        } else if (!strncmp(alg, "bnmul", 5)) {
+            for (i = 0; i < n; i++) mp_mul(&a, &b, &r);
+        } else if (!strncmp(alg, "bnsqr", 5)) {
+            for (i = 0; i < n; i++) mp_sqr(&a, &r);
+        } else if (!strncmp(alg, "bnmont", 6)) {
+            for (i = 0; i < n; i++) { mp_mul(&a, &b, &r); mp_montgomery_reduce(&r, &m, rho); }
+        } else if (!strncmp(alg, "bnmod", 5)) {
+            mp_mul(&a, &b, &r2);
+            for (i = 0; i < n; i++) mp_mod(&r2, &m, &r);
+        } else if (!strncmp(alg, "bnexptd", 7)) {
+            for (i = 0; i < n; i++) mp_exptmod(&a, &b, &m, &r);
+        } else if (!strncmp(alg, "bnexpt", 6)) {
+            mp_set(&b, 65537);
+            for (i = 0; i < n; i++) mp_exptmod(&a, &b, &m, &r);
+        } else {
+            fprintf(stderr, "cryptotest: no benchmark %s\n", alg); exit(2);
+        }
+        (void)r;
+        mp_clear_multi(&a, &b, &m, &r, &r2, NULL);
     } else if (!strcmp(alg, "prime1024")) {   /* n 1024-bit primes, as dropbear's genrsa.c */
         mp_int p;
         unsigned char b[128];

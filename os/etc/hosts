@@ -1,4 +1,5 @@
 127.0.0.1	localhost
-10.0.2.2	gateway host
-10.0.2.15	trinix
 10.0.2.2	mirror.trinixos.com	# the mock mirror while it is not online: ./trinix.sh serves out/mirror (docs/PKG.md)
+# The machine's own name (/etc/hostname) is 127.0.0.1, and "gateway"
+# and "host" are the default route's gateway: the resolver answers
+# those itself (behind the emulator's gateway, the host at 10.0.2.2).

@@ -1,0 +1,4 @@
+# error: f() missing 1 required positional argument: 'a'
+def f(a: int, b: int = 2) -> int:
+    return a
+print(f())

@@ -71,6 +71,12 @@ def need_model(path: str) -> None:
             os.remove(part)
         sys.exit(1)
     os.rename(part, path)
+    # its license and what the conversion changed go beside it, as make
+    # trilm puts them (every trivm disk has both in /usr/share/licenses)
+    for src, dst in [("/usr/share/licenses/trilm", "/var/db/nn/trilm.LICENSE"),
+                     ("/usr/share/licenses/trilm.NOTICE", "/var/db/nn/trilm.NOTICE")]:
+        if os.path.exists(src):
+            shutil.copyfile(src, dst)
 
 
 def lehmer(x: int) -> int:

@@ -338,6 +338,9 @@ char **ttyn;
   if (openpty(&f, &s, TtyName, NULL, NULL) != 0)
     return -1;
   close(s);
+#ifdef TIOCSCHARS
+  ioctl(f, TIOCSCHARS, 1);	/* trinix: the window's characters as they are, not UTF-8 (TRINIX.md) */
+#endif
   initmaster(f);
   pty_preopen = 1;
   *ttyn = TtyName;

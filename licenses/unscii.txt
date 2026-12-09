@@ -1,0 +1,8 @@
+unscii-16, by Viznut (Ville-Matias Heikkilä), http://viznut.fi/unscii/
+
+The unscii fonts are in the public domain: their author released them
+with no rights reserved ("Unscii is released into the public domain",
+the README of the unscii release). trinix takes the 8x16 glyphs of
+unscii-16's .hex release as os/share/fonts/unscii-16.hex and generates
+the kernel's built-in glyphs (os/kernel/font8x16.h) and the disks'
+/usr/share/vtfont/unscii-16.vtf.gz from it with tools/mkfont.py.

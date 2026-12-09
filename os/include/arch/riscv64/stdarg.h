@@ -4,7 +4,11 @@
  * slots and va_list is a plain pointer. */
 typedef char *va_list;
 #define __va_size(t) ((sizeof(t) + 7) / 8 * 8)
-#define va_start(ap, last) ((ap) = (char *)&(last) + __va_size(last))
+/* the compiler knows where the first unnamed argument is: after a
+ * struct of more than 16 bytes, passed by address and copied into the
+ * frame, &last + its size is not that place (&last keeps the parameters
+ * in memory, as before) */
+#define va_start(ap, last) ((void)&(last), (ap) = __builtin_va_first())
 #define va_arg(ap, type) (*(type *)(((ap) += __va_size(type)) - __va_size(type)))
 #define va_end(ap) ((ap) = 0)
 #define va_copy(d, s) ((d) = (s))

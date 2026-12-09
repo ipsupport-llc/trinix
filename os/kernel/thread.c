@@ -15,6 +15,7 @@
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
+#define FUTEX_CANCEL 128               /* or'ed into WAIT: a cancellation point (cond_wait, join, sem_wait) */
 #define ETIMEDOUT 110
 
 /* make p leave: it acts on it at its next way through trap() */
@@ -94,12 +95,15 @@ static long thread_create(long pc, long sp, long ctid)
     np->ctid = ctid;
     np->state = P_SLEEPING;
     np->killed = np->tkill = np->fwoken = 0;
+    np->cancel = 0;
     np->exitcode = 0;
     np->chan = -1;
-    np->wake = np->alarm_at = np->cputicks = 0;
+    np->wake = np->alarm_at = np->alarm_itv = np->cputicks = 0;
+    np->sus = 0;                         /* the mask itself is inherited */
     np->restart = np->timedout = 0;
     np->atbase = 0;
-    for (int s = 0; s < NSIG; s++) np->sigpend[s] = 0;
+    np->fifo_ip = 0;
+    for (int s = 0; s < NSIG; s++) np->sigpend[s] = np->sigthr[s] = 0;
     arch_thread_frame(np, pc, sp);
     cur->tg->nthreads++;
     np->state = P_RUNNABLE;
@@ -139,6 +143,7 @@ static long sys_futex(long va, long op, long val, long tmo)
 {
     long pa = futex_key(cur, va);
     if (pa < 0) return pa;
+    op &= ~FUTEX_CANCEL;                 /* trap.c's cancellation check has seen it */
     if (op == FUTEX_WAKE) return futex_wake(pa, val);
     if (op != FUTEX_WAIT) return -EINVAL;
     if (restarted) {                   /* the TRAP again, after a sleep */
@@ -156,6 +161,46 @@ static long sys_futex(long va, long op, long val, long tmo)
     if (tmo > 0) cur->wake = clock_ms() + tmo;
     sleep_on(pa);
     return 0;
+}
+
+/* Cancellation (pthread_cancel, deferred): a request marks the thread
+ * and wakes it if it sleeps; a system call that is a cancellation point
+ * returns ECANCELED at its entry while the mark is there and the thread
+ * has not disabled it (trap.c cancel_point), and on the restart model
+ * that entry comes again after every sleep, so there is no window
+ * between a check and the sleep. A call that is not one (a mutex's
+ * futex wait) sleeps again. libc turns ECANCELED into the exit. */
+static long thread_cancel(int tid)
+{
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &proc[i];
+        if (p->state == P_UNUSED || p->state == P_ZOMBIE || p->tg != cur->tg || p->tid != tid || p->tkill) continue;
+        p->cancel |= 1;
+        if (p->state == P_SLEEPING && !(p->cancel & 2)) {
+            if (p->chan == -2) arch_sysret(p->tf, -ECANCELED);   /* msleep: its call is over */
+            p->state = P_RUNNABLE;
+            p->wake = 0;
+        }
+        return 0;
+    }
+    return -ESRCH;
+}
+
+/* cur->cancel: 1 asked, 2 disabled, 4 asynchronous.
+ * cancel_ctl(0, 1 or 0): disable or enable, the old state back (1
+ * disabled); cancel_ctl(1, 0): ECANCELED if a request waits and is
+ * enabled (pthread_testcancel); cancel_ctl(2, 1 or 0): asynchronous
+ * (cancelled at any next system call) or deferred */
+static long cancel_ctl(long op, long arg)
+{
+    if (op == 0) {
+        long old = (cur->cancel & 2) != 0;
+        cur->cancel = (cur->cancel & ~2) | (arg ? 2 : 0);
+        return old;
+    }
+    if (op == 1) return (cur->cancel & 3) == 1 ? -ECANCELED : 0;
+    if (op == 2) { cur->cancel = (cur->cancel & ~4) | (arg ? 4 : 0); return 0; }
+    return -EINVAL;
 }
 
 /* guard(va, on): on, the page at va is unmapped (an access faults);
@@ -179,6 +224,8 @@ long sys_thread(long num, long a1, long a2, long a3)
     case 73: return sys_futex(a1, a2, a3, arch_sysarg(cur->tf, 4));
     case 74: return cur->tid;
     case 75: return sys_guard(a1, a2);
+    case 106: return thread_cancel((int)a1);
+    case 107: return cancel_ctl(a1, a2);
     }
     return -ENOSYS;
 }

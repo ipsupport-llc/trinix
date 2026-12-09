@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_MP_MONTGOMERY_REDUCE_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -60,8 +63,14 @@ mp_err mp_montgomery_reduce(mp_int *x, const mp_int *n, mp_digit rho)
          /* Multiply and add in place */
          for (iy = 0; iy < n->used; iy++) {
             /* compute product and sum */
+#ifdef MP_TRINIX_X86
+            LTM_STEP(*tmpx, mu, *tmpn, *tmpx, u);
+            tmpx++; tmpn++;
+            continue;
+#else
             r       = ((mp_word)mu * (mp_word)*tmpn++) +
                       (mp_word)u + (mp_word)*tmpx;
+#endif
 
             /* get carry */
             u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);

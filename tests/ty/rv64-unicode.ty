@@ -1,0 +1,28 @@
+"""Unicode scalar values that need more than one tryte."""
+import json
+import os
+
+s = "a🙂\U0001f680\u3000"
+print(s, len(s), s[::-1], s[1:3], list(s), ord(s[1]), len(chr(0x10ffff)))
+print(s.find("🚀"), s.isspace(), repr(s.rstrip()), repr(chr(0x10ffff)))
+print(s.encode().hex(), s == s.encode().decode())
+dumped = json.dumps(s)
+back: str = json.loads(dumped)
+print(dumped, back == s, json.dumps(back, ensure_ascii=False))
+
+p = "🙂.txt"
+with open(p, "wb") as raw:
+    raw.write(b"\xf0\x9f")
+try:
+    with open(p) as f:
+        f.read()
+except UnicodeDecodeError as e:
+    print(type(e).__name__)
+with open(p, "wb") as raw:
+    raw.write(b"\x80\xc0\xaf")
+try:
+    with open(p) as f:
+        f.readline()
+except UnicodeDecodeError as e:
+    print(type(e).__name__)
+os.remove(p)
