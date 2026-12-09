@@ -8,12 +8,14 @@
 #include "arch/null/limits.h"
 #elif defined(__riscv)
 #include "arch/riscv64/limits.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/limits.h"
 #else
 #error "trinix: unknown machine"
 #endif
 /* trinix's own limits */
-#define PATH_MAX 256
-#define NAME_MAX 23
+#define PATH_MAX 1024
+#define NAME_MAX 255
 #define LINE_MAX 2048
 #define ARG_MAX 19683
 #define PIPE_BUF 2187

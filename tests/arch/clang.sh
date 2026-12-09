@@ -37,8 +37,12 @@ fi
 rm -rf $W && mkdir -p $W
 # every trc command of the build, as "-I ... -D ... file.c" (trc's
 # --target is not clang's: it goes)
-${MAKE:-make} --no-print-directory -Bn buildkernel buildworld 2>/dev/null |
-    sed -n 's/^out\/trc //p' | sed 's/--target=[^ ]* //; s/ -o [^ ]*\.tas / /' > $W/cmds
+{
+    ${MAKE:-make} --no-print-directory -Bn buildkernel buildworld 2>/dev/null |
+        sed -n 's/^out\/trc //p'
+    ${MAKE:-make} --no-print-directory -Bn TARGET=riscv64 buildkernel buildworld 2>/dev/null |
+        sed -nE '/ os\/(kernel|boot|modules)\/arch\/riscv64\//s/^out\/trc /-U__trinix_archcheck__ -D__riscv /p'
+} | sed 's/--target=[^ ]* //; s/ -o [^ ]*\.tas / /' > $W/cmds
 n=$(wc -l < $W/cmds | tr -d " ")
 [ "$n" -gt 0 ] || { echo "FAIL archcheck: no trc commands from make -Bn"; exit 1; }
 

@@ -11,10 +11,13 @@
  * frame size and the registers the body used are known.
  */
 #include "../trc.h"
+#include "../peep.h"
 #include "trivm.h"
 
 static int strings_done;
 static long poff;                       /* the next parameter's offset */
+static struct tv_obj objs[2048];        /* the frame's objects (alloc.c) */
+static int nobj;
 
 void tv_file_begin(char *src)
 {
@@ -37,6 +40,8 @@ void tv_file_end(void)
 void tv_func_begin(struct sym *fn)
 {
     poff = fn->ty->base && fn->ty->base->kind == TY_STRUCT ? 9 : 6;
+    nobj = 0;
+    tv_pk_ret_wide(fn->ty->base && is_wide(fn->ty->base));
 }
 
 long tv_param_home(struct type *t)
@@ -49,25 +54,134 @@ long tv_param_home(struct type *t)
 long tv_frame_slot(long size)
 {
     frame_size += (size + 2) / 3 * 3;
+    if (nobj < 2048) { objs[nobj].off = -frame_size; objs[nobj++].size = size; }
     return -frame_size;
 }
 
-/* the body is in out.c's buffer: write prologue, body and epilogue */
+/* A leaf: the body calls nothing (no CALL, no JALR), saves no register
+ * and names fp only in the parameter loads at its very top, before
+ * anything moves sp (a PUSH, a label: the loads alloc.c and the
+ * peephole left in front). It needs no frame: those loads read the
+ * argument at N(fp) as N-6(sp), the two words PUSH lr and PUSH fp would
+ * have put below it never being pushed, and the body ends in RET. The
+ * new body, or 0 when it is not a leaf. A fault in a leaf shows its
+ * caller as the innermost frame of a backtrace (lr still holds the
+ * leaf's return address). The test is on the text: a body that names
+ * lr, or writes sp other than by PUSH and POP, is not a leaf, however
+ * the registers are spelled (fp is r25, sp r24, lr r26). */
+static char *leaf(char *body, long n, long *len)
+{
+    long cap = n + 64, k = 0;
+    char *out = malloc(cap);
+    struct pline p;
+    int top = 1;
+    if (!out) fatal("out of memory", 0);
+    for (long pos = 0; pos < n;) {
+        memset(&p, 0, sizeof p);
+        p.s = body + pos;
+        while (pos < n && body[pos] != '\n') pos++;
+        p.len = (int)(body + pos - p.s);
+        pos++;
+        peep_parse(&p);
+        char line[200];
+        int ln = snprintf(line, sizeof line, "%.*s", p.len, p.s);
+        if (!p.label && p.op[0] != '.') {
+            if (p.op[0] == '?' || !p.op[0] || !strcmp(p.op, "CALL") || !strcmp(p.op, "JALR")) { free(out); return 0; }
+            int fp = 0, sp = 0;
+            for (int q = 0; q < p.narg; q++) {
+                if (!tv_reg_operand(&p, q)) continue;
+                char *o = p.arg[q];
+                int m = (int)strlen(o);
+                if (!strcmp(o, "fp") || (m > 4 && !strcmp(o + m - 4, "(fp)")) ||
+                    !strcmp(o, "r25") || (m > 5 && !strcmp(o + m - 5, "(r25)")))
+                    fp = 1;
+                if (!strcmp(o, "sp") || (m > 4 && !strcmp(o + m - 4, "(sp)")) ||
+                    !strcmp(o, "r24") || (m > 5 && !strcmp(o + m - 5, "(r24)")))
+                    sp = 1;
+                if (!strcmp(o, "lr") || !strcmp(o, "r26") || (m > 4 && !strcmp(o + m - 4, "(lr)")) ||
+                    (m > 5 && !strcmp(o + m - 5, "(r26)"))) {
+                    free(out);
+                    return 0;
+                }
+                if (q == 0 && sp && strcmp(p.op, "PUSH") && strcmp(p.op, "POP") && tv_pk_writes_first(&p) &&
+                    (!strcmp(o, "sp") || !strcmp(o, "r24"))) {
+                    free(out);
+                    return 0;
+                }
+            }
+            if (!strcmp(p.op, "PUSH") || !strcmp(p.op, "POP") || sp) top = 0;
+            if (fp) {
+                char *e;
+                int m = p.narg == 2 ? (int)strlen(p.arg[1]) : 0;
+                long d = m > 4 ? strtol(p.arg[1], &e, 10) : 0;
+                if (!top || !(!strcmp(p.op, "LDW") || !strcmp(p.op, "LDT")) || m <= 4 ||
+                    strcmp(p.arg[1] + m - 4, "(fp)") || e != p.arg[1] + m - 4 || d < 6 ||
+                    !strcmp(p.arg[0], "fp") || !strcmp(p.arg[0], "sp")) {
+                    free(out);
+                    return 0;
+                }
+                ln = snprintf(line, sizeof line, "        %s %s, %ld(sp)", p.op, p.arg[0], d - 6);
+            }
+        } else if (p.label) top = 0;
+        if (ln >= (int)sizeof line - 1) { free(out); return 0; }
+        if (k + ln + 2 > cap) {
+            cap = (k + ln + 2) * 2;
+            out = realloc(out, cap);
+            if (!out) fatal("out of memory", 0);
+        }
+        memcpy(out + k, line, ln);
+        k += ln;
+        out[k++] = '\n';
+    }
+    *len = k;
+    return out;
+}
+
+/* the body is in out.c's buffer: write prologue, body and epilogue.
+ * The parameters' loads into their register homes go in front of the
+ * body, so the peephole and alloc.c see them as code (a home alloc.c
+ * moves is loaded into the register it moved to) */
 void tv_func_end(struct sym *fn, int ret_label, struct sym **pregs, int npregs)
 {
     if (fn->name == intern("main")) emit("MOVI r1, 0");
     label(ret_label);
-    long n;
-    char *body = peephole(out_take(&n), &n);
-    int saved[32], nsaved = regs_saved(saved);
+    long nb;
+    char *raw = out_take(&nb);
+    for (int k = 0; k < npregs; k++)
+        emit("%s r%d, %ld(fp)", pregs[k]->ty->kind == TY_CHAR ? "LDT" : "LDW", pregs[k]->reg, pregs[k]->off);
+    long np;
+    char *pre = out_take(&np);
+    long n = np + nb;
+    char *body = malloc(n + 1);
+    if (!body) fatal("out of memory", 0);
+    memcpy(body, pre, np);
+    memcpy(body + np, raw, nb);
+    body[n] = 0;
+    free(pre);
+    free(raw);
+    body = peephole(body, &n);
+    int saved[32], nsaved;
+    char *before = body;
+    body = tv_alloc(body, &n, objs, nobj, saved, &nsaved);
+    if (body != before) body = peephole(body, &n);
+    long ln;
+    static int noleaf = -1;
+    if (noleaf < 0) noleaf = getenv("TRC_NOLEAF") != 0;
+    char *lb = nsaved || noleaf ? 0 : leaf(body, n, &ln);
+    if (lb) {
+        fprintf(out, "%s:\n", fn->asmname);
+        fwrite(lb, 1, ln, out);
+        fputs("        RET\n", out);
+        free(lb);
+        free(body);
+        emit_strings();
+        return;
+    }
     long frame = frame_size + 3 * nsaved;    /* register saves below the locals */
     fprintf(out, "%s:\n        PUSH lr\n        PUSH fp\n        MOV fp, sp\n", fn->asmname);
     if (frame && frame <= 265720) fprintf(out, "        ADDI sp, sp, %ld\n", -frame);
     else if (frame) fprintf(out, "        LI r15, %ld\n        SUB sp, sp, r15\n", frame);
     for (int k = 0; k < nsaved; k++) fprintf(out, "        STW r%d, %ld(fp)\n", saved[k], -frame_size - 3 * (k + 1));
-    for (int k = 0; k < npregs; k++)          /* as the frame home would be read */
-        fprintf(out, "        %s r%d, %ld(fp)\n", pregs[k]->ty->kind == TY_CHAR ? "LDT" : "LDW",
-                pregs[k]->reg, pregs[k]->off);
     fwrite(body, 1, n, out);
     free(body);
     for (int k = 0; k < nsaved; k++) fprintf(out, "        LDW r%d, %ld(fp)\n", saved[k], -frame_size - 3 * (k + 1));
@@ -116,8 +230,7 @@ void tv_return(struct node *e, struct type *rettype)
  * chain, comes after the body */
 long tv_switch_value(struct node *v)
 {
-    frame_size += 3;
-    long slot = -frame_size;
+    long slot = tv_frame_slot(3);
     gen_expr(v);
     emit("STW r1, %ld(fp)", slot);
     return slot;
@@ -132,6 +245,14 @@ void tv_switch(long slot, long *vals, int *labels, int n, int deflabel)
         emit("B eq, .L%d", labels[i]);
     }
     emit_jump(deflabel);
+}
+
+void tv_switch_lt(long slot, long val, int label)
+{
+    emit("LDW r1, %ld(fp)", slot);
+    if (val <= 265720 && val >= -265720) emit("CMPI r1, %ld", val);
+    else { emit("LI r2, %ld", val); emit("CMP r1, r2"); }
+    emit("B lt, .L%d", label);
 }
 
 void tv_goto(char *name) { emit("J %s", name); }

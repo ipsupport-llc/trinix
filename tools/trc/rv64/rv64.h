@@ -15,7 +15,7 @@
 
 /* registers by number (x0..x31) */
 enum { RZERO = 0, RRA = 1, RSP = 2, RT0 = 5, RT1 = 6, RT2 = 7, RS0 = 8, RS1 = 9,
-       RA0 = 10, RA1 = 11, RT6 = 31 };
+       RA0 = 10, RA1 = 11, RT3 = 28, RT6 = 31 };
 
 /* rv64_types.c: the data model and constants */
 void rv_types(void);
@@ -36,10 +36,28 @@ void rv_func_end(struct sym *fn, int ret_label, struct sym **pregs, int npregs);
 void rv_return(struct node *e, struct type *rettype);
 long rv_switch_value(struct node *v);
 void rv_switch(long slot, long *vals, int *labels, int n, int deflabel);
+void rv_switch_lt(long slot, long val, int label);
 void rv_goto(char *name);
 int rv_jump_line(char *buf, int size, int l);
 long rv_frame_slot(long size);
 int rv_nregs(void);
+struct pline;
+int rv_pk_kind(struct pline *p);
+int rv_pk_acc_use(struct pline *p);
+int rv_pk_writes_first(struct pline *p);
+int rv_pk_is_move(struct pline *p);
+int rv_pk_is_acc(char *a);
+int rv_pk_plain_reg(char *a);
+int rv_pk_reg_use(struct pline *p, char *r);
+int rv_pk_scratch(char *r);
+int rv_pk_live_at_end(char *r);
+int rv_pk_reads_only(struct pline *p);
+int rv_pk_add_kind(struct pline *p);
+void rv_pk_ret_two(int two);
+
+/* alloc.c: registers by liveness over a finished function */
+struct rv_obj { long off, size; };     /* a frame object off s0 */
+char *rv_alloc(char *body, long *n, struct rv_obj *objs, int nobj, int *saved, int *nsaved);
 int rv_regnum(int i);
 int rv_reg_ok(struct type *t);
 void rv_data(char *label, struct type *t, struct ditem *d, int n, int isstatic);
@@ -49,7 +67,13 @@ void rv_strings(void);
 void rv_spill_reset(void);
 long rv_temp(long size);                /* a frame slot for the expression generator */
 long rv_sret_home(void);                /* where the hidden result pointer is kept */
+long rv_va_first(void);                 /* the first unnamed argument's slot */
 void rv_note_out(long bytes);           /* a call's stack arguments */
+long rv_frame_sa(void);
+long rv_frame_out(void);
+int rv_frame_variadic(void);
+int rv_frame_bigp(int k, long *from, long *to, long *size, long *align);
+struct type *rv_frame_ptype(long home);
 
 /* rv64_ops.c: registers, memory, constants, conversions, operators */
 char *rn(int r);
@@ -58,6 +82,9 @@ void rv_addi(int rd, int rs, long v);
 void rv_li(int r, struct cval *c);
 void rv_push(int r);
 void rv_pop(int r);
+void rv_push_mem(int r);
+void rv_call_saves(void);
+void rv_call_restores(void);
 long rv_spill_slot(int depth);
 extern int rv_depth;
 int rv_is_aggr(struct type *t);
@@ -69,6 +96,7 @@ void rv_conv(int r, struct type *dst, struct type *src);
 void rv_copy(long size, long align);
 int rv_const_rep(struct node *n, struct type *ot, long *v);
 void rv_binop(int op, struct type *ot, int uns, struct node *b);
+void rv_binop_ab(int op, struct type *ot, int uns);
 void rv_cmp_operands(struct node *n, struct type **ot);
 
 /* rv64_expr.c */

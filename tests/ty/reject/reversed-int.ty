@@ -1,0 +1,2 @@
+# error: 'int' object is not reversible
+print(list(reversed(3)))

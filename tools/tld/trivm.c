@@ -116,8 +116,9 @@ void tv_patch(struct obj *o, struct rel *r, long s)
 /* TRX: the header, text and data (the whole image with -r), then the
  * symbol table unless -s */
 void tv_write(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
-              int raw, int strip)
+              int raw, int strip, long pbase)
 {
+    (void)pbase;   /* only the ELF writer's -p (x86-64's kernel) */
     struct obj *o;
     FILE *f = fopen(out, "wb");
     if (!f) die("cannot write", out);

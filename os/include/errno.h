@@ -68,4 +68,5 @@ int *__errno(void);
 #define EHOSTUNREACH 113
 #define EALREADY 114
 #define EINPROGRESS 115
+#define ECANCELED 125                   /* a thread's cancellation (pthread_cancel) */
 #endif

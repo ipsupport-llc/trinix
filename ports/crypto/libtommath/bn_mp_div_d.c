@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_MP_DIV_D_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -57,6 +60,14 @@ mp_err mp_div_d(const mp_int *a, mp_digit b, mp_int *c, mp_digit *d)
    q.sign = a->sign;
    w = 0;
    for (ix = a->used - 1; ix >= 0; ix--) {
+#ifdef MP_TRINIX_X86
+      /* w is the remainder (< b); w * B + the digit is the 120-bit
+       * dividend w << 60 | a->dp[ix] below, as a DIV pair */
+      {  unsigned long rem_;
+         t = (mp_digit)ltm_divmod128((unsigned long)w >> 4,
+               ((unsigned long)w << MP_DIGIT_BIT) | a->dp[ix], b, &rem_);
+         w = rem_; }
+#else
       w = (w << (mp_word)MP_DIGIT_BIT) | (mp_word)a->dp[ix];
 
       if (w >= b) {
@@ -65,6 +76,7 @@ mp_err mp_div_d(const mp_int *a, mp_digit b, mp_int *c, mp_digit *d)
       } else {
          t = 0;
       }
+#endif
       q.dp[ix] = t;
    }
 

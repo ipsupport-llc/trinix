@@ -110,3 +110,12 @@ sys.stderr.write("also stderr\n")
 sys.stdout.flush()
 shutil.rmtree(W)
 print(os.path.exists(W))
+
+# A multibyte character split across the native read buffer.
+p = "é-€-file.txt"
+with open(p, "w") as f:
+    print(f.write("a" * 8191 + "€é\r\nж"))
+with open(p) as f:
+    print(len(f.read(8191)), f.read(0), f.read(1), repr(f.readline()), f.read(2), repr(f.read()))
+print(os.path.basename(p), p in os.listdir("."))
+os.remove(p)

@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_MP_DIV_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -162,6 +165,17 @@ mp_err mp_div(const mp_int *a, const mp_int *b, mp_int *c, mp_int *d)
       if (x.dp[i] == y.dp[t]) {
          q.dp[(i - t) - 1] = ((mp_digit)1 << (mp_digit)MP_DIGIT_BIT) - (mp_digit)1;
       } else {
+#ifdef MP_TRINIX_X86
+         /* (x.dp[i] * B + x.dp[i-1]) / y.dp[t] as a 120-bit dividend:
+          * its high word for DIV is x.dp[i] >> 4, its low the pair
+          * shifted into one word; x.dp[i] < y.dp[t] in this branch */
+         {  unsigned long tmp = ltm_div128(x.dp[i] >> 4,
+               (x.dp[i] << MP_DIGIT_BIT) | x.dp[i - 1], y.dp[t]);
+            if (tmp > (unsigned long)MP_MASK) {
+               tmp = MP_MASK;
+            }
+            q.dp[(i - t) - 1] = (mp_digit)tmp; }
+#else
          mp_word tmp;
          tmp = (mp_word)x.dp[i] << (mp_word)MP_DIGIT_BIT;
          tmp |= (mp_word)x.dp[i - 1];
@@ -170,6 +184,7 @@ mp_err mp_div(const mp_int *a, const mp_int *b, mp_int *c, mp_int *d)
             tmp = MP_MASK;
          }
          q.dp[(i - t) - 1] = (mp_digit)(tmp & (mp_word)MP_MASK);
+#endif
       }
 
       /* while (q{i-t-1} * (yt * b + y{t-1})) >

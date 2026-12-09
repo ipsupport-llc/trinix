@@ -1,7 +1,7 @@
 #!/bin/sh
 # tests/arch/tern.sh - the ternary libc code on a binary machine, here
 # the host (docs/ARCH.md step C3). The host's cc builds <tern.h>'s plain
-# C (no __trivm__) with os/lib/tnn.c, tlm.c and crypt.c, our headers
+# C (no __trivm__) with os/lib/tnn.c, tlm.c, tlmtok.c and crypt.c, our headers
 # after the host's (-idirafter), and checks:
 #   - every t_* against a digit-by-digit model of the word;
 #   - libtnn on the digits test set: every logit equal to the
@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 O=out/tern
 mkdir -p $O
 if ! ${CC:-cc} -O2 -std=gnu11 -idirafter os/include -o $O/terntest tests/arch/terntest.c \
-        tests/arch/terncrypt.c os/lib/tnn.c os/lib/tlm.c > $O/cc.log 2>&1; then
+        tests/arch/terncrypt.c os/lib/tnn.c os/lib/tlm.c os/lib/tlmtok.c > $O/cc.log 2>&1; then
     cat $O/cc.log
     echo "FAIL tern: the host's cc failed"
     exit 1

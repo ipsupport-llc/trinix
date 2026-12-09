@@ -154,7 +154,7 @@ static int tcp_listen(int port, int backlog)
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
+    sa.sin_port = htons((in_port_t)port);
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (s < 0 || bind(s, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(s, backlog) < 0) return -1;
     return s;
@@ -166,8 +166,8 @@ static int tcp_connect(int port, int nonblock)
     int s = socket(AF_INET, SOCK_STREAM | (nonblock ? SOCK_NONBLOCK : 0), 0);
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
-    sa.sin_addr.s_addr = INADDR_LOOPBACK;
+    sa.sin_port = htons((in_port_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (s < 0) return -1;
     if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0 && !(nonblock && errno == EINPROGRESS)) { close(s); return -1; }
     return s;
@@ -245,9 +245,10 @@ int main(int argc, char **argv)
     check(dup2(nul, 15) < 0 && errno == EBADF, "dup2 to a fd at or above the soft limit: EBADF");
     close(20);
     close(nul);
-    check(setnofile(256, 5000) < 0 && errno == EPERM, "the hard limit stops at fs.nr_open");
+    check(sysset("/proc/sys/fs/nr_open", 4096) == 0 && setnofile(256, 5000) < 0 && errno == EPERM,
+          "the hard limit stops at fs.nr_open");
     check(sysset("/proc/sys/fs/nr_open", 8000) == 0 && setnofile(256, 5000) == 0, "fs.nr_open raised");
-    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 4096) == 0, "restored");
+    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 65536) == 0, "restored (65536 by default)");
     setnofile(100, 4096);
     check(in_child(c_fork) == 0, "fork inherits the limits");
     fflush(stdout);

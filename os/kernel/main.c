@@ -1,5 +1,6 @@
 /* main.c - trinix kernel start-up, console output, small helpers. */
 #include "kernel.h"
+#include <limits.h>
 #include "version.h"            /* TRINIX_RELEASE: os/release */
 
 extern char _end[];
@@ -60,7 +61,10 @@ void klog_user(char *s, long n)
 static void kout(int c)
 {
     if (in_kprintf) klog_putc(c);
-    if (!in_kprintf || printk_console) kputc(c);
+    if (!in_kprintf || printk_console) {
+        kputc(c);
+        if (in_kprintf) vt_klog(c);   /* the kernel's messages on the screen's first terminal */
+    }
 }
 
 static void kputs(char *s) { while (*s) kout(*s++); }
@@ -108,13 +112,33 @@ void kprintf(char *fmt, ...)
     in_kprintf = 0;
 }
 
+/* kernel.panic, as Linux's: N > 0 reboots N seconds after a panic, 0
+ * stops. An unattended board reboots by default (and so falls back to its
+ * previous kernel when a new one cannot start: bootfat(8)); the emulator
+ * stops, to print registers and a backtrace. */
+long panic_reboot = -1;
+
 void panic(char *msg)
 {
     printk_console = 1;
     kprintf("\ntrinix panic: %s\n", msg);
     if (cur && cur->pid)
         kprintf("  in process %d (%s), uptime %ld ms\n", cur->pid, cur->name, clock_ms());
-    arch_halt(99);                  /* the emulator prints registers and a backtrace */
+    panic_halt(99);                 /* the emulator prints registers and a backtrace */
+}
+
+/* the end of a panic or a kernel trap: a reboot after kernel.panic
+ * seconds, or the stop code */
+void panic_halt(long code)
+{
+    long secs = panic_reboot >= 0 ? panic_reboot : arch_panic_reboot();
+    if (secs > 0) {
+        kprintf("trinix: rebooting in %ld s\n", secs);
+        long until = arch_clock_ms() + secs * 1000;
+        while (arch_clock_ms() < until) ;
+        arch_halt(254);
+    }
+    arch_halt(code);
 }
 
 long kstrlen(char *s) { long n = 0; while (s[n]) n++; return n; }
@@ -127,7 +151,36 @@ int kstrcmp(char *a, char *b)
 
 void kmemcpy(void *to, void *from, long n)
 {
+#ifdef __x86_64__
+    if (n > 0) x_movsb(to, from, n);    /* REP MOVSB: cache lines a step */
+    return;
+#endif
     char *dst = to, *src = from;
+#if defined(__riscv) || defined(__x86_64__)
+    /* a byte machine (little endian), source and destination aligned
+     * differently (a packet's payload into a socket's ring): the
+     * destination is aligned and each word is put together from the two
+     * aligned source words it spans, so no load is unaligned and none
+     * leaves the source's last word. Byte by byte, a segment's copy was
+     * a large part of TCP's receive path on the VisionFive 2. */
+    long off = (long)src % 8;
+    if (n >= 32 && off != (long)dst % 8) {
+        while ((long)dst % 8) { *dst++ = *src++; n--; }
+        off = (long)src % 8;
+        const unsigned long *s = (const unsigned long *)(src - off);
+        unsigned long *d = (unsigned long *)dst, lo = *s++;
+        int sh = (int)off * 8;
+        long words = (n - (8 - off)) / 8;        /* the last needs a word beyond src's end: bytes after */
+        for (long k = 0; k < words; k++) {
+            unsigned long hi = *s++;
+            *d++ = (lo >> sh) | (hi << (64 - sh));
+            lo = hi;
+        }
+        dst = (char *)d;
+        src += words * 8;
+        n -= words * 8;
+    }
+#endif
     /* words when both sides are aligned: WORD times fewer loads */
     if ((long)dst % WORD == 0 && (long)src % WORD == 0) {
         long *d = (long *)dst, *s = (long *)src;
@@ -140,6 +193,10 @@ void kmemcpy(void *to, void *from, long n)
 
 void kmemset(void *to, int v, long n)
 {
+#ifdef __x86_64__
+    if (n > 0) x_stosb(to, v, n);       /* REP STOSB */
+    return;
+#endif
     char *dst = to;
     if (v == 0 && (long)dst % WORD == 0) {
         long *d = (long *)dst;
@@ -156,7 +213,54 @@ void safestrcpy(char *dst, char *src, long n)
 }
 
 long clock_ms(void) { return arch_clock_ms(); }
-long epoch(void) { return arch_epoch(); }
+/* Realtime is an epoch timestamp anchored to the monotonic clock.
+ * The big kernel lock covers reads and changes of all three words. */
+static long wall_sec, wall_nsec, wall_ms;
+long wallclock;                       /* the machine supplied wall time at boot */
+
+static void realtime(long *ts)
+{
+    long elapsed = clock_ms() - wall_ms;
+    ts[1] = wall_nsec + elapsed % 1000 * 1000000;
+    long advance = elapsed / 1000 + ts[1] / 1000000000;
+    ts[1] %= 1000000000;
+    if (wall_sec > LONG_MAX - advance) {
+        ts[0] = LONG_MAX;
+        ts[1] = 999999999;
+    } else ts[0] = wall_sec + advance;
+}
+
+void realtime_usec(long *sec, long *usec)
+{
+    long ts[2];
+    realtime(ts);
+    *sec = ts[0];
+    *usec = ts[1] / 1000;
+}
+
+long epoch(void)
+{
+    long ts[2];
+    realtime(ts);
+    return ts[0];
+}
+
+long sys_realtime(long set, long addr, long usec)
+{
+    long ts[2];
+    if (set && (cur->uid || jailed())) return -EPERM;
+    if (!addr) return -EFAULT;
+    if (!set) {
+        realtime(ts);
+        return copyout(cur, addr, (char *)ts, sizeof ts) < 0 ? -EFAULT : 0;
+    }
+    if (copyin(cur, (char *)ts, addr, sizeof ts) < 0) return -EFAULT;
+    if (ts[1] < 0 || ts[1] >= (usec ? 1000000 : 1000000000)) return -EINVAL;
+    wall_ms = clock_ms();
+    wall_sec = ts[0];
+    wall_nsec = usec ? ts[1] * 1000 : ts[1];
+    return 0;
+}
 
 /* the classic delay-loop calibration: count empty loops for 100 ms */
 static void calibrate(void)
@@ -205,6 +309,9 @@ void kmain(void)
 {
     bkl_lock();                       /* dropped by smp_exit on the way to user mode */
     bootinfo_init();                  /* out of page 0 before memory is handed out */
+    wall_sec = arch_epoch();            /* zero on boards without a wall clock */
+    wall_ms = clock_ms();
+    wallclock = wall_sec != 0;
     smp_init();                       /* the harts bootinfo counted */
     logo();
     kprintf("trinix " TRINIX_RELEASE " - " OS_BANNER "\n");
@@ -219,9 +326,21 @@ void kmain(void)
     tty_init();
     random_init();
     net_init();                       /* lo; the rest of the network is modules */
+    if (panic_reboot < 0) panic_reboot = arch_panic_reboot();   /* the board is known by now */
     user_init();
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+    rv_sd_start();
+    char bootargs[128];
+    bootinfo_args(bootargs, sizeof bootargs);
+    rv_usb_start(bootargs);
+    rv_fb_start(bootargs);
+    rv_cpu_clock_start(bootargs);   /* before the modules: PLL0 also feeds the gmac clock */
+    rv_thermal_start();
+#endif
+#if defined(__x86_64__) && !defined(__trinix_archcheck__)
+    x_screen_start();                 /* the VGA text screen, its PS/2 keyboard */
+#endif
     smp_start();
     arch_timer_start(TICK_MS);
-    schedule();
-    trap_return();
+    scheduler();
 }

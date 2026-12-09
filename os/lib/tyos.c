@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <tryton.h>
+#include <tytext.h>
 
 static void oserr(char *path) { ty_raise(ty_oserror(errno, path)); }
 
@@ -36,6 +37,9 @@ TyList *ty_listdir(char *path)
         if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
             ty_lappend(l, (long)copy(e->d_name, strlen(e->d_name)));
     closedir(d);
+#ifndef __trivm__
+    for (long i = 0; i < l->len; i++) ty_textcheck((char *)l->v[i]);
+#endif
     return l;
 }
 

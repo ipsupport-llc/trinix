@@ -68,5 +68,6 @@ $T fsck $B > $O/grow.1 && grep -q '/9724 data blocks in use; clean' $O/grow.1 ||
     { echo "FAIL fsck8: not clean after grow"; cat $O/grow.1; g=1; }
 for i in 1 5 9; do $T cat $B /home/f$i | cmp -s - $O/f$i || { echo "FAIL fsck8: /home/f$i changed in grow"; g=1; }; done
 [ $g -eq 0 ] && echo "ok   fsck8: grow 4096 -> 10000 blocks, clean, the files kept"
+cp "$B" "$O/dirs.img" && sh tests/fsck/dirs.sh "$O/dirs.img" riscv64 host || fail=1
 [ $fail -eq 0 ] && [ $g -eq 0 ] && rm -rf $O
 [ $fail -eq 0 ] && [ $g -eq 0 ]

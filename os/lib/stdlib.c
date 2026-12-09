@@ -1,5 +1,6 @@
 /* stdlib.c - memory allocator, number parsing, exit, qsort, rand. */
 #include <stdlib.h>
+#include <inttypes.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <math.h>
+#include <limits.h>
 #include "fpconv.h"
 
 /* ---- threads: the calling thread's block, errno, lock words ---- */
@@ -23,6 +25,14 @@ struct __pthread *__self(void)
 }
 
 int *__errno(void) { return &__self()->err; }
+
+/* a system call's error (sys.tas's sysret): errno, except that
+ * ECANCELED from a cancellation point ends a cancelled thread */
+void __sysfail(long e)
+{
+    if (e == ECANCELED) __pthread_cancelled();
+    __self()->err = (int)e;
+}
 
 /* a lock word, as in Drepper's "Futexes are tricky": 0 free, 1 taken,
  * 2 taken and someone may sleep on it. Every access is a CAS (a plain
@@ -283,26 +293,88 @@ void *realloc(void *ptr, size_t n)
     return q;
 }
 
+/* ---- strtol and its kin ---- */
+
+static int digit(long c)               /* its value in bases up to 36, else 99 */
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A' + 10);
+    return 99;
+}
+
+/* past the blanks, the sign and the base's prefix ("0x" only when a
+ * hex digit follows); *base becomes 8, 10 or 16 when it was 0 */
+static char *num_start(char *s, int *neg, int *base)
+{
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    *neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    if ((*base == 0 || *base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digit(s[2]) < 16) {
+        *base = 16;
+        s += 2;
+    } else if (*base == 0) *base = s[0] == '0' ? 8 : 10;
+    return s;
+}
+
+/* strtol and strtoll as C says: out of range is ERANGE and the nearest
+ * limit; no digits leave *end at s. The digits are summed as a negative
+ * number, which reaches LONG_MIN on a two's complement machine too, and
+ * the limit is checked before each step, so nothing overflows */
 long strtol(char *s, char **end, int base)
 {
+    int neg, d, any = 0, over = 0;
+    char *p;
+    long v = 0, lim, cut, cutd;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    lim = neg ? LONG_MIN : -LONG_MAX;
+    cut = lim / base;
+    cutd = -(lim % base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
+        if (over || v < cut || (v == cut && d > cutd)) { over = 1; continue; }
+        v = v * base - d;
+    }
+    if (end) *end = any ? p : s;
+    if (over) { errno = ERANGE; return neg ? LONG_MIN : LONG_MAX; }
+    return neg ? v : -v;
+}
+
+long long strtoll(char *s, char **end, int base)
+{
+    int neg, d, any = 0, over = 0;
+    char *p;
+    long long v = 0, lim, cut, cutd;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    lim = neg ? LLONG_MIN : -LLONG_MAX;
+    cut = lim / base;
+    cutd = -(lim % base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
+        if (over || v < cut || (v == cut && d > cutd)) { over = 1; continue; }
+        v = v * base - d;
+    }
+    if (end) *end = any ? p : s;
+    if (over) { errno = ERANGE; return neg ? LLONG_MIN : LLONG_MAX; }
+    return neg ? v : -v;
+}
+
+/* strtoul: the digits modulo the word, as before (no ERANGE) */
+unsigned long strtoul(char *s, char **end, int base)
+{
+    int neg, d, any = 0;
+    char *p;
     long v = 0;
-    int neg = 0;
-    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
-    if (*s == '-') { neg = 1; s++; } else if (*s == '+') s++;
-    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-    else if (base == 0 && s[0] == '0') base = 8;
-    else if (base == 0) base = 10;
-    for (;; s++) {
-        int d;
-        if (*s >= '0' && *s <= '9') d = *s - '0';
-        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
-        else break;
-        if (d >= base) break;
+    if (base < 0 || base == 1 || base > 36) { errno = EINVAL; if (end) *end = s; return 0; }
+    p = num_start(s, &neg, &base);
+    for (; (d = digit(*p)) < base; p++) {
+        any = 1;
         v = v * base + d;
     }
-    if (end) *end = s;
-    return neg ? -v : v;
+    if (end) *end = any ? p : s;
+    return (unsigned long)(neg ? -v : v);
 }
 
 int atoi(char *s) { return (int)strtol(s, 0, 10); }
@@ -320,18 +392,25 @@ int atexit(void (*f)(void))
     return 0;
 }
 
+void __stdio_exit(void);               /* stdio.c */
+
 void exit(int code)
 {
     while (nexit > 0) exit_fns[--nexit]();
-    fflush(stdout);
-    fflush(stderr);
+    __stdio_exit();                     /* every open stream, as C says, without waiting for locks */
     _exit(code);
 }
 
 void abort(void)
 {
-    fflush(stdout);
-    kill(getpid(), 6);                  /* SIGABRT: default action dumps core */
+    __stdio_exit();
+    raise(SIGABRT);                     /* this thread's: a handler runs here, the default dumps core */
+    signal(SIGABRT, SIG_DFL);           /* a handler that returned: abort anyway, as C says */
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGABRT);
+    sigprocmask(SIG_UNBLOCK, &s, 0);
+    raise(SIGABRT);
     _exit(-6);
 }
 
@@ -367,13 +446,6 @@ void srand(int s) { seed = s; }
 /* 64-bit conversions (rt64.c does the arithmetic) */
 void __parse64(long long *d, char *s, char **end, long base);
 
-long long strtoll(char *s, char **end, int base)
-{
-    long long v;
-    __parse64(&v, s, end, base);
-    return v;
-}
-
 unsigned long long strtoull(char *s, char **end, int base)
 {
     long long v;
@@ -383,9 +455,8 @@ unsigned long long strtoull(char *s, char **end, int base)
 
 long long atoll(char *s) { return strtoll(s, 0, 10); }
 long long llabs(long long v) { return v < 0 ? -v : v; }
-unsigned long strtoul(char *s, char **end, int base) { return (unsigned long)strtol(s, end, base); }
-long long strtoimax(char *s, char **end, int base) { return strtoll(s, end, base); }
-unsigned long long strtoumax(char *s, char **end, int base) { return strtoull(s, end, base); }
+intmax_t strtoimax(char *s, char **end, int base) { return strtoll(s, end, base); }
+uintmax_t strtoumax(char *s, char **end, int base) { return strtoull(s, end, base); }
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
 
@@ -527,3 +598,5 @@ double atof(char *s) { return strtod(s, 0); }
 
 div_t div(int a, int b) { div_t r; r.quot = a / b; r.rem = a % b; return r; }
 ldiv_t ldiv(long a, long b) { ldiv_t r; r.quot = a / b; r.rem = a % b; return r; }
+intmax_t imaxabs(intmax_t j) { return j < 0 ? -j : j; }
+imaxdiv_t imaxdiv(intmax_t a, intmax_t b) { imaxdiv_t r; r.quot = a / b; r.rem = a % b; return r; }

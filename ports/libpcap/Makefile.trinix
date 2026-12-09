@@ -1,0 +1,9 @@
+# trinix build of libpcap (TRINIX.md): the library only, statically
+# linked into the tcpdump package. The BPF backend is pcap-bpf.c; the
+# generated parser and scanner are vendored, so no bison or flex runs.
+$(OSO)/ports/libpcap/%.tas: TRC += -D__trinix__ -I ports/libpcap
+libpcap_PROGS =
+libpcap_LIBSRC = pcap.c gencode.c optimize.c nametoaddr.c etherent.c fmtutils.c \
+	pcap-util.c pcap-new.c savefile.c sf-io.c sf-pcap.c sf-pcapng.c pcap-common.c \
+	bpf_image.c bpf_filter.c bpf_dump.c scanner.c grammar.c pcap-bpf.c fad-getad.c \
+	charconv.c missing/strlcpy.c missing/strlcat.c missing/strtok_r.c

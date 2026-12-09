@@ -144,7 +144,9 @@ static struct node *primary(void)
         return n;
     }
     if (tok->kind == T_STR) {
-        long buf[8192];
+        /* static: 64 KB on the stack in every primary() made each level
+         * of parentheses cost that much (nothing here recurses) */
+        static long buf[8192];
         int len = 0;
         while (tok->kind == T_STR) {
             if (len + tok->slen >= 8192) fatal("string literal too long", 0);
@@ -158,8 +160,13 @@ static struct node *primary(void)
         return n;
     }
     if (accept("(")) {
+        /* each level is a dozen nested calls of this parser: far past
+         * C's 63, a clear error before the stack runs out */
+        static int depth;
+        if (++depth > 256) fatal("expression nested too deep (more than 256 parentheses)", 0);
         n = expr();
         expect(")");
+        depth--;
         return n;
     }
     if (tok->kind == T_ID) {
@@ -192,6 +199,18 @@ static struct node *primary(void)
             next();
             n = mk_node(N_STR, array_of(ty_char, len + 1));
             n->strid = new_string(buf, len);
+            return n;
+        }
+        if (!strcmp(name, "__builtin_va_first")) {  /* a variadic function's first unnamed argument */
+            next();
+            expect("(");
+            expect(")");
+            struct sym *s = add_sym(intern(".va_first"), S_LOCAL, ty_char);
+            s->off = tgt_va_first();
+            struct node *v = mk_node(N_VAR, ty_char);
+            v->sym = s;
+            n = mk_node(N_ADDR, ptr_to(ty_char));
+            n->a = v;
             return n;
         }
         if (!strcmp(name, "__text")) { next(); return builtin_field(104); }

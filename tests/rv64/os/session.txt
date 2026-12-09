@@ -24,6 +24,8 @@ chmod 755 /tmp/s.sh
 /tmp/s.sh one two
 ls /boot
 df -h /
+# top: one frame (q from a pipe); sizes in bytes on a binary machine
+echo q | top | grep -q 'Dsk.*MB/.*MB' && echo top in bytes
 seq 0.5 0.25 2
 printf '%.3f %g %e\n' 2.5 0.1 1234.5
 echo 3.5 1.25 10 2e1 | tr ' ' '\n' | sort -n | tr '\n' ' '; echo
@@ -39,5 +41,11 @@ insmod hello
 lsmod
 rmmod hello
 # screen: a detached session on a pty, its socket, -X commands
-screen -dmS t sh; while ! screen -ls | grep -q '[.]t'; do sleep 1; done; screen -S t -X stuff 'echo stuffed > /tmp/stuffed\n'; while [ ! -s /tmp/stuffed ]; do sleep 1; done; screen -S t -X quit; while screen -ls | grep -q '[.]t'; do sleep 1; done; echo screen ok $(cat /tmp/stuffed)
+screen -dmS t sh
+i=0; while [ "$i" -lt 60 ] && ! screen -ls | grep -q '[.]t'; do sleep 1; i=$((i+1)); done
+screen -S t -X stuff 'echo stuffed > /tmp/stuffed\n'
+i=0; while [ "$i" -lt 60 ] && [ ! -s /tmp/stuffed ]; do sleep 1; i=$((i+1)); done
+screen -S t -X quit
+i=0; while [ "$i" -lt 60 ] && screen -ls | grep -q '[.]t'; do sleep 1; i=$((i+1)); done
+echo screen ok $(cat /tmp/stuffed)
 shutdown 0

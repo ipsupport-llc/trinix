@@ -1,0 +1,50 @@
+# ru - Russian, ЙЦУКЕН, as on a standard PC keyboard (kbdmap(8)).
+# KEY (its US character)  CHAR  SHIFTED  [caps: Caps Lock acts as Shift]
+` ё Ё caps
+1 1 !
+2 2 "
+3 3 №
+4 4 ;
+5 5 %
+6 6 :
+7 7 ?
+8 8 *
+9 9 (
+0 0 )
+- - _
+= = +
+q й Й caps
+w ц Ц caps
+e у У caps
+r к К caps
+t е Е caps
+y н Н caps
+u г Г caps
+i ш Ш caps
+o щ Щ caps
+p з З caps
+[ х Х caps
+] ъ Ъ caps
+\ \ /
+a ф Ф caps
+s ы Ы caps
+d в В caps
+f а А caps
+g п П caps
+h р Р caps
+j о О caps
+k л Л caps
+l д Д caps
+; ж Ж caps
+' э Э caps
+z я Я caps
+x ч Ч caps
+c с С caps
+v м М caps
+b и И caps
+n т Т caps
+m ь Ь caps
+, б Б caps
+. ю Ю caps
+/ . ,
+iso \ /

@@ -1,0 +1,213 @@
+License: BSD
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in
+     the documentation and/or other materials provided with the
+     distribution.
+  3. The names of the authors may not be used to endorse or promote
+     products derived from this software without specific prior
+     written permission.
+
+THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+
+Copyright notices in the sources:
+
+Copyright (c) 1992, 1993, 1994, 1995, 1996
+The Regents of the University of California.  All rights reserved.
+Copyright (c) 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 1990, 1991, 1992, 1994, 1995, 1996
+Copyright (c) 1993, 1994, 1995, 1996, 1997
+Copyright (c) 1990, 1993, 1994, 1995, 1996
+Copyright (c) 1993, 1994, 1996
+Copyright (c) 1994, 1995, 1996, 1997, 1998
+Copyright (c) 1993, 1994, 1995, 1996, 1997, 1998
+Copyright (c) 1994, 1995, 1996
+Copyright (c) 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997, 1998
+Copyright (c) 1990, 1991, 1992, 1993, 1994, 1995, 1996
+Copyright (c) 1997 Yen Yen Lim and North Dakota State University
+All rights reserved.
+Copyright (C) 1984, 1989, 1990, 2000, 2001, 2002, 2003, 2004, 2005, 2006
+Free Software Foundation, Inc.
+Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1995, 1996
+Copyright (c) 2001 Atsushi Onoe
+Copyright (c) 2002-2005 Sam Leffler, Errno Consulting
+Copyright (c) 2022, 2023
+The Tcpdump Group and contributors.  All rights reserved.
+Copyright (c) 1993, 1994, 1997
+Copyright (c) 1994, 1996
+Copyright (c) 2026
+Copyright (c) 1988, 1989, 1990, 1991, 1993, 1994, 1995, 1996
+Copyright (c) 1993, 1994, 1995, 1996, 1998
+Copyright (c) 2006 Paolo Abeni (Italy)
+Copyright (c) 2014 Michal Labedzki for Tieto Corporation
+Copyright (c) 2012 Jakub Zawadzki
+Copyright 2006-2010, Haiku, Inc. All Rights Reserved.
+Distributed under the terms of the MIT License.
+Copyright (c) 2000 Torsten Landschoff <torsten@debian.org>
+Sebastian Krahmer  <krahmer@cs.uni-potsdam.de>
+Copyright (c) 2007, 2008	Johannes Berg
+Copyright (c) 2007		Andy Lutomirski
+Copyright (c) 2007		Mike Kershaw
+Copyright (c) 2008		Gábor Stefanik
+Copyright (c) 2011 Jakub Zawadzki
+Copyright (C) 2014 Luigi Rizzo. All rights reserved.
+Copyright (c) 2002 - 2005 NetGroup, Politecnico di Torino (Italy)
+Copyright (c) 2005 - 2008 CACE Technologies, Davis (California)
+Copyright (c) 1999 - 2005 NetGroup, Politecnico di Torino (Italy)
+Copyright (c) 2005 - 2010 CACE Technologies, Davis (California)
+Copyright (c) 2017 Pure Storage, Inc.
+Copyright (c) 2005 - 2009 CACE Technologies, Inc. Davis (California)
+Copyright (c) 1982, 1986, 1993
+Copyright 1989 by Carnegie Mellon.
+Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 2002 - 2003
+NetGroup, Politecnico di Torino (Italy)
+Copyright (c) 2013, Petar Alilovic,
+Faculty of Electrical Engineering and Computing, University of Zagreb
+Copyright (c) 1998, 2015 Todd C. Miller <Todd.Miller@courtesan.com>
+Copyright (c) 1998 Softweyr LLC.  All rights reserved.
+Copyright (c) 1988, 1993
+Copyright (c) 1990, 1992, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 1999 Kungliga Tekniska Högskolan
+(Royal Institute of Technology, Stockholm, Sweden).
+Copyright (c) 1998-2006 The TCPDUMP project
+Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
+Copyright (c) 1988, 1989, 1990, 1993, 1994, 1995, 1996
+Copyright (c) 1987 Regents of the University of California.
+Copyright (c) 1988-1997
+Copyright (c) 1998-2012  Michael Richardson <mcr@tcpdump.org>
+The TCPDUMP project
+Copyright (c) 2002 Guy Harris.
+Copyright (c) 1990, 1991, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 2003, 2004 David Young.  All rights reserved.
+Copyright (c) 1983, 1993	The Regents of the University of California.
+Copyright (c) 1993 Digital Equipment Corporation.
+Copyright (c) 2012 G. Vanem <gvanem@yahoo.no>.
+Copyright (c) 2017 Ali Abdulkadir <autostart.ini@gmail.com>.
+Copyright (c) 1988, 1992, 1993
+Copyright (c) 2022, 2023, 2025
+Copyright (c) 1988-2002
+Copyright (c) 1982, 1986, 1990, 1993
+Copyright (c) 1996, 1997
+Copyright (c) 1996
+Copyright (C) 2001 WIDE Project.  All rights reserved.
+Copyright (c) 1983, 1989, 1993
+Portions Copyright (c) 1993 by Digital Equipment Corporation.
+Copyright (c) 2018 The TCPDUMP project
+Copyright (c) 1989, 1993
+Copyright (c) 1993, 1994 Jeffrey C. Mogul, Digital Equipment Corporation,
+Western Research Laboratory. All rights reserved.
+Copyright (c) 2001 Compaq Computer Corporation. All rights reserved.
+Copyright (c) 2013 The TCPDUMP project
+Copyright (c) 1991, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 2001
+Fortress Technologies, Inc.  All rights reserved.
+Copyright (c) 2009
+Siemens AG, All rights reserved.
+Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994
+Copyright (c) 2003 Bruce M. Simpson <bms@spc.org>
+Copyright (c) 2014 The TCPDUMP project
+Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997, 2000
+Copyright (c) 2018 Arista Networks, Inc.  All rights reserved.
+Copyright (c) 1997, 1998 The NetBSD Foundation, Inc.
+Copyright (c) 1994, 1995, 1996, 1997
+Copyright (c) 2007-2011 Grégoire Henry, Juliusz Chroboczek
+Copyright (C) 2000, Richard Sharpe
+Copyright (C) 1999 WIDE Project.
+Copyright 1988 by Carnegie Mellon.
+Copyright (c) 2007
+paolo.abeni@email.it  All rights reserved.
+Copyright (c) 2000 William C. Fenner.
+Copyright (c) 2011 Advanced Computing Technologies
+George V. Neille-Neil
+Copyright (c) 1992, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 1998 Michael Shalayeff
+Copyright (C) Arnaldo Carvalho de Melo 2004
+Copyright (C) Ian McDonald 2005
+Copyright (C) Yoshifumi Nishida 2005
+Copyright (C) 1998 and 1999 WIDE Project.
+Copyright (c) 1998-2007 The TCPDUMP project
+Copyright (c) 1995, 1996
+Copyright (c) 2004 - Michael Richardson <mcr@xelerance.com>
+Copyright (c) 1991, 1992, 1993, 1994, 1995, 1996
+Copyright (c) 1998-2004  Hannes Gredler <hannes@gredler.at>
+Copyright (c) 1990, 1991, 1993, 1994, 1995, 1996
+Copyright (C) 1995, 1996, 1997, 1998 by John Ioannidis, Angelos D. Keromytis
+and Niels Provos.
+Copyright (c) 2001, Angelos D. Keromytis.
+Copyright (c) 1991, 1992, 1993, 1994, 1995, 1996, 1997
+Copyright (c) 2009 Mojatatu Networks, Inc
+Copyright (c) 1988, 1989, 1990, 1991, 1993, 1994
+Copyright (c) 2014 VMware, Inc. All Rights Reserved.
+Copyright (c) 2002 Jason L. Wright (jason@thought.net)
+Copyright (c) 2016 Antonin Décimo, Jean-Raphaël Gaglione
+Copyright (C) 2001 Julian Cowley
+Copyright (C) 1998 WIDE Project.
+Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1995, 1996,
+1997, 2000, 2011, 2012
+Copyright (c) 2011, 2016, Oracle and/or its affiliates. All rights reserved.
+Copyright (c) 1995, 1996, 1997
+Copyright (c) 2015 Ritesh Ranjan (r.ranjan789@gmail.com)
+Copyright (C) 2001 WIDE Project.
+Copyright (c) 2013, The TCPDUMP project
+Copyright (c) 2017, Sabrina Dubroca <sd@queasysnail.net>
+Copyright (C) 2002 WIDE Project.
+Copyright (c) 2012
+Copyright (c) 2001 William C. Fenner.
+Copyright (c) 2013 Romain Francoise <romain@orebokech.com>
+Copyright (c) 2015, bugyo
+Copyright (c) 2009  Florian Forster
+Copyright (c) 2020 The TCPDUMP project
+Copyright (C) 2000 Alfredo Andres Omella.  All rights reserved.
+Copyright (c) 2007 - Andrey "nording" Chernyak <andrew@nording.ru>
+Copyright (c) 2015 The TCPDUMP project
+Copyright (c) 1989, 1990, 1991, 1993, 1994, 1996
+Copyright (c) 1989, 1990, 1991, 1993, 1994
+Copyright (C) 1995, 1996, 1997 and 1998 WIDE Project.
+Copyright (c) 1998-2011 The TCPDUMP project
+Copyright (c) 2001 NETLAB, Temple University
+Copyright (c) 2001 Protocol Engineering Lab, University of Delaware
+SCTP reference Implementation Copyright (C) 1999 Cisco And Motorola
+Copyright (c) 1989, 1990, 1991, 1993, 1994, 1995, 1996, 1997
+Copyright (C) Andrew Tridgell 1995-1999
+John Robert LoVerso. All rights reserved.
+the libsmi was added by J. Schoenwaelder, Copyright (c) 1999.
+#	Copyright (c) 1990, 1991, 1993, 1994, 1995, 1996, 1997
+#	This software was produced under a U.S. Government contract
+Copyright (c) 2000 Lennert Buytenhek
+Copyright (C) 1984, Sun Microsystems, Inc.
+Copyright (c) 1999-2004 The tcpdump.org project
+@(#)Copyright (c) 1994, Simon J. Gerraty.
+Copyright (c) 2000 Ben Smithurst <ben@scientia.demon.co.uk>
+Copyright (c) 1998, Larry Lile
+Copyright 2009 Bert Vermeulen <bert@biot.com>
+Copyright (c) 2016 Gerard Garcia <nouboh@gmail.com>
+Copyright (c) 2017 Red Hat, Inc.
+Copyright (c) 1993, 1994, 1995, 1996
+Copyright (c) 2001 Nickolai Zeldovich <kolya@MIT.EDU>
+Seth Webster <swebster@sst.ll.mit.edu>
+Copyright (c) 1989, 1990, 1992, 1993 Regents of the University of
+California. All rights reserved.
+Copyright (c) 2004 by Internet Systems Consortium, Inc. ("ISC")
+Copyright (c) 1996,1999 by Internet Software Consortium.
+.\" Copyright (c) 1987, 1988, 1989, 1990, 1991, 1992, 1994, 1995, 1996, 1997
+.\"	The Regents of the University of California.  All rights reserved.
+"@(#) Copyright (c) 1988, 1989, 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997, 2000\n\
+The Regents of the University of California.  All rights reserved.\n";
+Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com>
+Copyright (c) 2000 The NetBSD Foundation, Inc.
+Copyright (c) 1998 Todd C. Miller <Todd.Miller@courtesan.com>
+Copyright (c) 1990, 1993
+
+Copyright (c) 1999 Seth Webster <swebster@sst.ll.mit.edu>
+Copyright (c) 2001
+Seth Webster <swebster@sst.ll.mit.edu>
+Seth Webster swebster sst ll mit edu
