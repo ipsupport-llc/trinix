@@ -1,0 +1,26 @@
+; fpu.tas - x86-64: the libm functions that are one SSE instruction
+; (the rest of libm is C: math.c, mathexp.c, mathtrig.c). Arguments
+; and results are bit patterns in integer registers (trc's stage-1
+; convention, docs/PORT-X86-64.md §2).
+        .text
+        .global sqrt, sqrtf, fma
+
+sqrt:   MOVQ  xmm0, rdi
+        SQRTSD xmm0, xmm0
+        MOVQ  rax, xmm0
+        RET
+
+sqrtf:  MOVD  xmm0, rdi
+        SQRTSS xmm0, xmm0
+        MOVD  rax, xmm0
+        RET
+
+; fma(a, b, c) = a * b + c. Stage 1 has no VEX encoding in tas for
+; the fused instruction, so this rounds twice; math.c says so.
+fma:    MOVQ  xmm0, rdi
+        MOVQ  xmm1, rsi
+        MULSD xmm0, xmm1
+        MOVQ  xmm1, rdx
+        ADDSD xmm0, xmm1
+        MOVQ  rax, xmm0
+        RET

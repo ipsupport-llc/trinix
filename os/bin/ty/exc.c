@@ -85,6 +85,7 @@ static char *modtab[] = {
     "InternalError", "DatabaseError",
     "ProgrammingError", "DatabaseError",
     "NotSupportedError", "DatabaseError",
+    "error", "Exception",                   /* zlib's */
     0
 };
 
@@ -113,10 +114,11 @@ static char *mfind(char *s)
 
 char *exc_class(char *s)
 {
-    Cls *c = ufind(s);
-    if (c) {
-        if (exc_strict && !curfn && !c->defined) err(curline, "class '%s' is used before its class statement", s);
-        return c->name;
+    UMSym *sym = curmod ? umod_sym(curmod, s) : 0;
+    if (sym && sym->kind == UM_EXC) {
+        Cls *c = ufind(sym->exc);
+        if (c && exc_strict && !curfn && !c->defined) err(curline, "class '%s' is used before its class statement", s);
+        return sym->exc;
     }
     return bfind(s);
 }
@@ -141,11 +143,17 @@ void exc_classes(Node *prog, Buf *init)
         if (s->k != N_CLASS) continue;
         curline = s->line;
         if (!s->a) err(s->line, "class '%s': Tryton v1 has only exception classes, class E(Exception): pass", s->s);
-        char *base = s->a->k == N_NAME ? s->a->s : 0;
+        char *base = 0;
+        if (s->a->k == N_NAME) {
+            UMSym *bs = umod_sym(curmod, s->a->s);
+            base = bs && bs->kind == UM_EXC ? bs->exc : s->a->s;
+        }
         if (s->a->k == N_ATTR) base = mod_class(s->a);
         if (!base || (!bfind(base) && !ufind(base) && !mfind(base)))
             err(s->line, "class '%s': Tryton v1 has only exception classes, class E(Exception): pass", s->s);
         if (bfind(s->s) || ufind(s->s)) err(s->line, "class '%s' is defined twice or shadows a builtin class", s->s);
+        if (uses_zlib && !strcmp(s->s, "error"))
+            err(s->line, "class '%s' would be zlib's class of that name in Tryton v1 (class names are global)", s->s);
         if (uses_sqlite && mfind(s->s))
             for (int i = 3; sqlite3_names[i]; i++)
                 if (!strcmp(sqlite3_names[i], s->s)) err(s->line, "class '%s' would be sqlite3's class of that name in Tryton v1 (class names are global)", s->s);
@@ -157,6 +165,8 @@ void exc_classes(Node *prog, Buf *init)
         c->base = ufind(base) ? ufind(base)->name : bfind(base) ? bfind(base) : mfind(base);
         c->next = uclasses;
         uclasses = c;
+        UMSym *sym = umod_add(curmod, s->s, UM_EXC, 0);
+        sym->exc = c->name;
         bput(init, "    ty_defclass(\"");
         bput(init, c->name);
         bput(init, "\", \"");

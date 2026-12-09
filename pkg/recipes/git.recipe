@@ -1,0 +1,14 @@
+# git: a small git in Tryton (pkg/src/git/git.ty, man/man1/git.md)
+name = git
+version = 1.0
+revision = 2
+summary = a small git: objects, the index and the smart HTTP protocol, in Tryton
+license = Apache-2.0
+machines = trivm riscv64 x86_64
+depends =
+file = bin/git {build}/pkg/git/git.{x}
+link = bin/git
+file = share/man/man1/git.md man/man1/git.md
+link = share/man/man1/git.md
+file = share/licenses/git LICENSE
+link = share/licenses/git

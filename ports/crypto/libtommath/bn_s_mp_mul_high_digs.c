@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_MUL_HIGH_DIGS_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -47,6 +50,10 @@ mp_err s_mp_mul_high_digs(const mp_int *a, const mp_int *b, mp_int *c, int digs)
       tmpy = b->dp + (digs - ix);
 
       for (iy = digs - ix; iy < pb; iy++) {
+#ifdef MP_TRINIX_X86
+         LTM_STEP(*tmpt, tmpx, *tmpy, *tmpt, u);
+         tmpt++; tmpy++;
+#else
          /* calculate the double precision result */
          r       = (mp_word)*tmpt +
                    ((mp_word)tmpx * (mp_word)*tmpy++) +
@@ -57,6 +64,7 @@ mp_err s_mp_mul_high_digs(const mp_int *a, const mp_int *b, mp_int *c, int digs)
 
          /* carry the carry */
          u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
       }
       *tmpt = u;
    }

@@ -1,0 +1,108 @@
+; ltmx86.tas - x86-64: the 128-bit multiply steps of libtommath's
+; 60-bit digits (ports/crypto/libtommath, tommath_x86.h there).
+; trc has no 128-bit type, so a digit product and the carries
+; around it live here, on MUL's rdx:rax and ADC - both baseline
+; instructions, so these run on every x86-64 and need no CPUID
+; probe. A 128-bit accumulator travels as a (hi, lo) pair of
+; unsigned words in memory.
+        .text
+        .global ltm_madd, ltm_col, ltm_sqcol, ltm_div128, ltm_divmod128
+
+; unsigned long ltm_madd(unsigned long a, unsigned long b,
+;                        unsigned long u, unsigned long *carry):
+; the low 60 bits of a * b + u + *carry, with what is above them
+; (shifted down 60) back in *carry - one step of a multiply's
+; inner loop. a, b, u are digits, *carry under 2^61, so the sum
+; stays under 2^121.
+ltm_madd:
+        MOVQ   r8, rdx                  ; u, out of MUL's way
+        MOVQ   rax, rdi
+        MULQ   rsi                      ; rdx:rax = a * b
+        ADDQ   rax, r8
+        ADCQ   rdx, 0
+        ADDQ   rax, 0(rcx)
+        ADCQ   rdx, 0
+        MOVQ   r10, rax
+        LI     r11, 1152921504606846975 ; 2^60 - 1
+        ANDQ   r10, r11                 ; the digit
+        SHRQ   rax, 60
+        SHLQ   rdx, 4
+        ORQ    rax, rdx                 ; the new carry
+        MOVQ   0(rcx), rax
+        MOVQ   rax, r10
+        RET
+
+; void ltm_col(const unsigned long *a, const unsigned long *b,
+;              long k, unsigned long *hi, unsigned long *lo):
+; (*hi:*lo) += a[0] * b[0] + a[1] * b[-1] + ... (k products, b
+; walked down) - one column of a comba multiply. k is at most
+; MP_MAXFAST (256), so the pair cannot overflow.
+ltm_col:
+        PUSH   rbx
+        MOVQ   rbx, rdx                 ; the count, out of MUL's way
+        MOVQ   r10, 0(r8)               ; lo
+        MOVQ   r11, 0(rcx)              ; hi
+        CMPQ   rbx, 0
+        JE     .Lcdone
+.Lc:    MOVQ   rax, 0(rdi)
+        MULQ   0(rsi)
+        ADDQ   r10, rax
+        ADCQ   r11, rdx
+        ADDQ   rdi, 8
+        SUBQ   rsi, 8
+        SUBQ   rbx, 1
+        JNE    .Lc
+.Lcdone:
+        MOVQ   0(r8), r10
+        MOVQ   0(rcx), r11
+        POP    rbx
+        RET
+
+; void ltm_sqcol(const unsigned long *a, const unsigned long *b,
+;                long k, unsigned long *hi, unsigned long *lo):
+; ltm_col with every product counted twice - a column of a comba
+; square, whose off-diagonal products come in pairs
+ltm_sqcol:
+        PUSH   rbx
+        MOVQ   rbx, rdx
+        MOVQ   r10, 0(r8)
+        MOVQ   r11, 0(rcx)
+        CMPQ   rbx, 0
+        JE     .Lsdone
+.Ls:    MOVQ   rax, 0(rdi)
+        MULQ   0(rsi)
+        ADDQ   r10, rax
+        ADCQ   r11, rdx
+        ADDQ   r10, rax
+        ADCQ   r11, rdx
+        ADDQ   rdi, 8
+        SUBQ   rsi, 8
+        SUBQ   rbx, 1
+        JNE    .Ls
+.Lsdone:
+        MOVQ   0(r8), r10
+        MOVQ   0(rcx), r11
+        POP    rbx
+        RET
+
+; unsigned long ltm_div128(unsigned long hi, unsigned long lo,
+;                          unsigned long d): (hi:lo) / d, for the
+; quotient digit of a division; the caller has hi < d, so the
+; quotient fits a word and DIV cannot overflow
+ltm_div128:
+        MOVQ   rax, rsi
+        MOVQ   r8, rdx
+        MOVQ   rdx, rdi
+        DIVQ   r8
+        RET
+
+; unsigned long ltm_divmod128(unsigned long hi, unsigned long lo,
+;                             unsigned long d, unsigned long *rem):
+; ltm_div128 with the remainder DIV leaves in rdx
+ltm_divmod128:
+        MOVQ   rax, rsi
+        MOVQ   r8, rdx
+        MOVQ   rdx, rdi
+        DIVQ   r8
+        MOVQ   0(rcx), rdx
+        RET

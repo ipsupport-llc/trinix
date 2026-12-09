@@ -2,8 +2,13 @@
 #define _STDIO_H
 #include <stddef.h>
 #include <stdarg.h>
+#include <limits.h>
 #define EOF (-1)
+#ifdef __trivm__
 #define BUFSIZ 2187          /* one disk block */
+#else
+#define BUFSIZ 8192          /* two disk blocks: a read or write call costs more than the copy */
+#endif
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -12,6 +17,7 @@ typedef struct _file {
     long n, pos;            /* buffered characters / read position */
     char buf[BUFSIZ];
     long rcnt, wcnt;        /* fast getc/putc: characters ready, room left */
+    int lk, lkowner, lkdepth;   /* the stream's own recursive lock (flockfile) */
 } FILE;
 extern FILE *stdin, *stdout, *stderr;
 FILE *fopen(char *path, char *mode);
@@ -28,9 +34,18 @@ void setlinebuf(FILE *f);
 int fgetc(FILE *f);
 int getc(FILE *f);
 int getchar(void);
+/* a buffer unit as getc returns it: the unsigned char's value on a
+ * byte machine, where a signed char would sign-extend a byte above
+ * 127 (and a 255 byte would read as EOF); the code point as it is on
+ * trivm, whose char holds one */
+#if UCHAR_MAX == 255
+#define __stdio_unit(c) ((int)(unsigned char)(c))
+#else
+#define __stdio_unit(c) (c)
+#endif
 /* getc and putc take the buffer directly while it has data or room
  * (the functions above and below do the rest) */
-#define getc(f) ((f)->rcnt > 0 ? ((f)->rcnt--, (f)->buf[(f)->pos++]) : fgetc(f))
+#define getc(f) ((f)->rcnt > 0 ? ((f)->rcnt--, __stdio_unit((f)->buf[(f)->pos++])) : fgetc(f))
 #define getchar() getc(stdin)
 int ungetc(int c, FILE *f);
 char *fgets(char *s, int n, FILE *f);
@@ -47,13 +62,16 @@ int fseek(FILE *f, long off, int whence);
 long ftell(FILE *f);
 #define fseeko(f, off, whence) fseek(f, (long)(off), whence)   /* off_t is a long */
 #define ftello(f) ((long)ftell(f))
-/* one lock for all streams (stdio.c), recursive: what flockfile holds */
-void __stdio_lock(void);
-void __stdio_unlock(void);
-#define flockfile(f) ((void)(f), __stdio_lock())
-#define funlockfile(f) ((void)(f), __stdio_unlock())
-#define getc_unlocked(f) getc(f)
-#define putc_unlocked(c, f) putc(c, f)
+/* each stream has a recursive lock of its own, which every call holds
+ * (POSIX flockfile): a thread waiting for input on one stream does not
+ * stop output on another; the _unlocked calls leave it to the caller */
+void flockfile(FILE *f);
+int ftrylockfile(FILE *f);
+void funlockfile(FILE *f);
+int getc_unlocked(FILE *f);
+int getchar_unlocked(void);
+int putc_unlocked(int c, FILE *f);
+int putchar_unlocked(int c);
 void rewind(FILE *f);
 int feof(FILE *f);
 int ferror(FILE *f);

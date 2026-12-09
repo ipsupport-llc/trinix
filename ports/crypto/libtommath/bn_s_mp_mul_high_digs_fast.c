@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_MUL_HIGH_DIGS_FAST_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -17,6 +20,9 @@ mp_err s_mp_mul_high_digs_fast(const mp_int *a, const mp_int *b, mp_int *c, int 
    int     olduse, pa, ix, iz;
    mp_err   err;
    mp_digit W[MP_WARRAY];
+#ifdef MP_TRINIX_X86
+   unsigned long hi = 0, lo = 0;
+#endif
    mp_word  _W;
 
    if (digs < 0) {
@@ -51,6 +57,11 @@ mp_err s_mp_mul_high_digs_fast(const mp_int *a, const mp_int *b, mp_int *c, int 
        */
       iy = MP_MIN(a->used-tx, ty+1);
 
+#ifdef MP_TRINIX_X86
+      ltm_col(tmpx, tmpy, iy, &hi, &lo);
+      W[ix] = LTM_LO60(hi, lo);
+      LTM_SHR60(hi, lo);
+#else
       /* execute loop */
       for (iz = 0; iz < iy; iz++) {
          _W += (mp_word)*tmpx++ * (mp_word)*tmpy--;
@@ -61,6 +72,7 @@ mp_err s_mp_mul_high_digs_fast(const mp_int *a, const mp_int *b, mp_int *c, int 
 
       /* make next carry */
       _W = _W >> (mp_word)MP_DIGIT_BIT;
+#endif
    }
 
    /* setup dest */

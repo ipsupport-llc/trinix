@@ -116,7 +116,10 @@ static void pcb_free(struct upcb *u)
 static int sun_path(char *a, long alen, char *p)
 {
     long off = sizeof(int), n = alen - off;     /* sa_family_t is an int */
-    if (alen < off || *(int *)a != AF_UNIX) return -EAFNOSUPPORT;
+    if (alen < off) return -EAFNOSUPPORT;
+    int family;
+    kmemcpy(&family, a, sizeof family);
+    if (family != AF_UNIX) return -EAFNOSUPPORT;
     if (n > SUN_PATH) n = SUN_PATH;
     long k = 0;
     while (k < n && a[off + k]) { p[k] = a[off + k]; k++; }
@@ -126,7 +129,8 @@ static int sun_path(char *a, long alen, char *p)
 
 static void sun_put(char *a, long *alen, char *path, long plen)
 {
-    *(int *)a = AF_UNIX;
+    int family = AF_UNIX;
+    kmemcpy(a, &family, sizeof family);
     long off = sizeof(int);
     for (long i = 0; i < plen; i++) a[off + i] = path[i];
     a[off + plen] = 0;

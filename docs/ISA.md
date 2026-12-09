@@ -245,14 +245,15 @@ registers, one word each. In U mode any negative address raises PRIV.
 | −4   | CON_ROWS | r      | terminal rows available to the guest        |
 | −5   | CON_COLS | r      | terminal columns                            |
 | −6   | CON_TTY  | r      | +1 when the console is an interactive terminal, 0 when its input is a pipe or a file |
-| −10  | BLK_CMD  | w      | +1 read sector to RAM, −1 write RAM to sector |
+| −7   | CON_MODE | w      | 1 (at power-on): a newline (10) reaches a terminal as CR LF; 0: as a bare line feed, which moves down without going to the line's start. Output to a pipe or a file is the newline alone either way |
+| −10  | BLK_CMD  | w      | +1 read sector to RAM, −1 write RAM to sector, 0 flush |
 | −11  | BLK_SECT | rw     | sector number                               |
 | −12  | BLK_BUF  | rw     | physical address (word aligned)             |
 | −13  | BLK_STAT | r      | 0 ok, −1 error                              |
 | −14  | BLK_SIZE | r      | sectors on the disk (0 = no disk)           |
 | −20  | IE       | rw     | +1 IRQs enabled                             |
 | −21  | IPEND    | r      | lowest pending IRQ number, 0 none           |
-| −22  | IACK     | w      | clear pending IRQ n                         |
+| −22  | IACK     | w      | clear pending IRQ n; the console's (2) stays when the guest read CON_STAT or CON_IN since its last IACK and input or its end came after that read |
 | −30  | MEMSZ    | r      | RAM size in trytes                          |
 | −40  | TVEC     | rw     | exception handler address                   |
 | −41  | EPC      | rw     |                                             |
@@ -285,11 +286,13 @@ registers, one word each. In U mode any negative address raises PRIV.
 | −85  | NET_RXLEN| r      | bytes of the frame received there, 0 = none |
 | −86  | NET_RXCTL| w      | 1 arms the receive buffer for one frame, 0 disarms it |
 | −87  | NET_STAT | r      | +1 link up, 0 no NIC                        |
+| −112 .. −119, −144 .. −151, −176 .. −183 | | | cards 1, 2 and 3: the same eight registers, 32·k below card 0's |
 | −70  | MON_FREE | rw     | hint for the status line: free page frames  |
 | −71  | MON_NPROC| rw     | hint for the status line: process count     |
 
-IRQ numbers: 1 timer, 2 console input, 3 IPI, 4 network receive. The
-console IRQ is
+IRQ numbers: 1 timer, 2 console input, 3 IPI, 4 network receive,
+5 host power button. Hart 0 sees IRQ 5 when the host requests an
+orderly power-off. It stays pending until IACK. The console IRQ is
 raised when new input arrives (edge style); the handler need not drain
 it all.
 
@@ -303,7 +306,7 @@ memory and devices.
   TLB, its timer (TMR) and its pending IRQs.
 - Hart 0 starts at reset. The others wait until a HART_START names
   them, and then begin at HART_PC in S mode with IRQs off.
-- Device IRQs (console) go to hart 0. IPI raises IRQ 3 on the hart it
+- Device IRQs (console, network and power) go to hart 0. IPI raises IRQ 3 on the hart it
   names. A pending IPI stays pending until IACK, so WFI after it returns
   at once.
 - Memory is sequentially consistent for each hart's own accesses.
@@ -315,7 +318,16 @@ memory and devices.
 
 ## Network interface
 
-An Ethernet NIC (trivm -n; docs/NET.md has the gateway behind it).
+Up to four Ethernet cards, 0 to 3. Card k's registers are card 0's
+(NET_MACLO .. NET_STAT, −80 .. −87) minus 32·k, and every card works
+as described here. Which cards exist comes from the command line
+(docs/NET.md "Several cards"): `-n`, `-N` or `--tap` make card 0 the
+gateway's (docs/NET.md has the gateway behind it) and each `--link DIR`
+adds the next card, on a hub shared with other emulators. A card that
+is not there reads 0 in every register, NET_STAT too; the cards that
+exist are numbered from 0 without gaps. All cards raise IRQ 4: on it,
+a driver looks at every card's RXLEN.
+
 Frames are bytes, one byte (0..255) per tryte, without preamble or
 CRC: 14-byte header, payload, at most 1514 bytes in all. Frames to the
 guest are padded with zeros to at least 60 bytes, so the length of a
@@ -341,13 +353,33 @@ NIC takes shorter frames from the guest too (an ARP request is 42 bytes).
   - Hart 0 copies the frame in between instructions, within about a
     thousand instructions of the frame arriving or of the arming; a
     hart in WFI is woken for it.
-- The NIC's MAC is 52:54:00:12:34:56 (MACHI 0x5254, MACLO 0x00123456).
-- Without -n there is no NIC: every NET register reads 0 (NET_STAT
-  too) and writes are ignored.
+- The gateway's or TAP card's MAC is 52:54:00:12:34:56 (MACHI 0x5254,
+  MACLO 0x00123456). A link card's is 52:55 followed by the emulator's
+  process ID in three bytes and the card's number: unique among the
+  emulators of one host, the same across a guest reboot.
+- Without -n, -N, --tap or --link there is no NIC: every NET register
+  reads 0 (NET_STAT too) and writes are ignored.
 
 The disk transfers one sector (729 words) per command and is done by the
 time the command store retires. Sector contents are words. The host
 backing file holds 729 little-endian u64 BCT words per sector.
+
+Each write reaches the backing file when the command retires; the host
+may still hold it in its own cache. Command 0, **flush**, puts every
+write so far on the host's disk (fsync(2) of the file, F_FULLFSYNC on
+macOS, so the drive's own cache too; FlushFileBuffers on Windows)
+before it retires; BLK_SECT and BLK_BUF are not used, and BLK_STAT is
+0, −1 when there is no disk, or −2 when the host's flush failed. An
+emulator older than the command refuses it with −1, so a guest can
+tell. A flush with no write since the last one that worked asks
+nothing of the host and is 0 at once. The emulator also flushes the
+file when the guest powers off or reboots, and when it exits with a
+disk attached (Ctrl-], a fatal error); one of those that fails is
+reported on stderr. With `$TRIVM_FLUSH_LOG` naming a file (opened
+once, with the disk), each flush that worked appends a line to it:
+`guest` (command 0), `halt` (power-off or reboot) or `exit`, followed
+by ` clean` when there was nothing to write; the isa and posix suites
+read it.
 
 ## Boot
 

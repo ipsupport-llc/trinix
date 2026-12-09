@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_MUL_DIGS_FAST_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -48,6 +51,44 @@ mp_err s_mp_mul_digs_fast(const mp_int *a, const mp_int *b, mp_int *c, int digs)
       x = w / 65536;
       W[ix] = w - x * 65536;
       w = x;
+   }
+   olduse = c->used;
+   c->used = pa;
+   pc = c->dp;
+   for (ix = 0; ix < pa; ix++) {
+      pc[ix] = W[ix];
+   }
+   MP_ZERO_DIGITS(pc + pa, olduse - pa);
+   mp_clamp(c);
+   return MP_OKAY;
+}
+#elif defined(MP_TRINIX_X86)
+/* trinix on x86-64: the comba column in a (hi, lo) pair, its products
+ * summed by ltm_col (MUL and ADC, tommath_x86.h); a column of at most
+ * MP_MAXFAST products of 60-bit digits stays under 2^128 */
+mp_err s_mp_mul_digs_fast(const mp_int *a, const mp_int *b, mp_int *c, int digs)
+{
+   unsigned long hi = 0, lo = 0;
+   int      ix, k, tx, ty, pa, olduse, au = a->used, bu = b->used;
+   mp_err   err;
+   mp_digit W[MP_WARRAY], *pc;
+
+   if (digs < 0) {
+      return MP_VAL;
+   }
+   if (c->alloc < digs) {
+      if ((err = mp_grow(c, digs)) != MP_OKAY) {
+         return err;
+      }
+   }
+   pa = MP_MIN(digs, au + bu);
+   for (ix = 0; ix < pa; ix++) {
+      ty = MP_MIN(bu - 1, ix);
+      tx = ix - ty;
+      k = MP_MIN(au - tx, ty + 1);
+      ltm_col(a->dp + tx, b->dp + ty, k, &hi, &lo);
+      W[ix] = LTM_LO60(hi, lo);
+      LTM_SHR60(hi, lo);
    }
    olduse = c->used;
    c->used = pa;

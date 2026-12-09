@@ -5,6 +5,7 @@
  * firmware parks all but hart 0. One host thread per hart.
  * docs/ISA-RV64.md is the contract. */
 #include "rv64.h"
+#include "../disk.h"
 #include "../slirp/nic.h"
 #include <stdlib.h>
 #include <time.h>
@@ -83,6 +84,7 @@ static Machine *cur_m;
 
 static void dump_harts(void)
 {
+    nic_dump_request();                 /* the gateway writes its state too (nic.c) */
     Machine *m = cur_m;
     if (!m) return;
     for (int h = 0; h < m->nharts; h++) {
@@ -116,6 +118,8 @@ static void usage(void)
         "  -d F             attach disk image F (4096-byte sectors)\n"
         "  -n               attach the user-mode Ethernet card\n"
         "  -N H:G           enable networking and forward host port H (0: a free one, written to $TRIVM_FORWARDS) to guest port G\n"
+        "  --tap IF         card 0 on the Linux TAP device IF instead of the user-mode gateway\n"
+        "  --link DIR       one more Ethernet card, on the hub DIR shared with other emulators (up to 3)\n"
         "  -B a             boot arguments (struct bootinfo, BOOTARGS)\n"
         "  -t               trace every instruction to stderr\n"
         "  -v               print the exit code and instruction count on exit\n");
@@ -133,7 +137,21 @@ int rv64_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-host-calls")) hostcalls = 0;
         else if (!strcmp(argv[i], "-d") && i + 1 < argc) disk = argv[++i];
         else if (!strcmp(argv[i], "-B") && i + 1 < argc) boot_args = argv[++i];
-        else if (!strcmp(argv[i], "-n")) net = 1;
+        else if (!strcmp(argv[i], "-n")) { nic_gateway_arg(); net = 1; }
+        else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
+            if (!nic_link_arg(argv[++i])) {
+                fprintf(stderr, "trivm: --link: at most %d links, on a POSIX host, with a short path\n", NIC_MAX - 1);
+                return 64;
+            }
+            net = 1;
+        }
+        else if (!strcmp(argv[i], "--tap") && i + 1 < argc) {
+            if (!nic_tap_arg(argv[++i])) {
+                fprintf(stderr, "trivm: --tap is for Linux hosts\n");
+                return 64;
+            }
+            net = 1;
+        }
         else if (!strcmp(argv[i], "-N") && i + 1 < argc) {
             if (!nic_forward_arg(argv[++i])) {
                 fprintf(stderr, "trivm: bad -N %s (hostport:guestport)\n", argv[i]);
@@ -179,7 +197,7 @@ int rv64_main(int argc, char **argv)
         }
         RV *rv = m->hart[0];
         if (disk) {
-            m->disk = fopen(disk, "r+b");
+            m->disk = disk_open(disk);
             if (!m->disk) { fprintf(stderr, "trivm: cannot open disk %s\n", disk); return 66; }
             fseeko(m->disk, 0, SEEK_END);
             m->disk_sects = (uint64_t)ftello(m->disk) / DISK_SECT;
@@ -198,6 +216,7 @@ int rv64_main(int argc, char **argv)
             return 70;
         }
         bootinfo(rv, bi);
+        rv_clock_boot();
         for (int h = 0; h < nharts; h++) {             /* every hart at the entry: a0 = hart, a1 = boot info */
             RV *r = m->hart[h];
             rv_reset(r);
@@ -230,7 +249,7 @@ int rv64_main(int argc, char **argv)
         rc = m->exitcode;
         int reboot = m->reboot;
         nic_close(m->net);
-        if (m->disk) fclose(m->disk);
+        disk_close(m->disk);                           /* flushed: the guest halted or reboots */
         for (int h = 0; h < nharts; h++) {
             host_pair_close(m->hart[h]->wake);
             free(m->hart[h]);
@@ -239,6 +258,7 @@ int rv64_main(int argc, char **argv)
         free(m->ram);
         free(m);
         if (!reboot) return rc;
+        host_rearm_power();
         printf("\n[trivm: reboot]\n");
     }
 }

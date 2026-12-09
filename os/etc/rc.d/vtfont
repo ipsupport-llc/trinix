@@ -1,0 +1,27 @@
+# The screen's font (vtfont(8)): the kernel has only ASCII and line
+# drawing of its own; this loads $vtfont_font, a name in
+# /usr/share/vtfont or a file, before the logins start.
+. /etc/rc.subr
+
+name=vtfont
+start_cmd=vtfont_start
+stop_cmd=vtfont_stop
+
+vtfont_start()
+{
+    /sbin/vtfont "$vtfont_font"
+}
+
+vtfont_stop()
+{
+    /sbin/vtfont -d
+}
+
+load_rc_config
+if [ "$vtfont_enable" = AUTO ]; then
+    vtfont_enable=NO
+    if [ "$(head -c 3 /proc/vt 2>/dev/null)" = "vt " ]; then   # a screen is attached
+        vtfont_enable=YES
+    fi
+fi
+run_rc_command "$1"

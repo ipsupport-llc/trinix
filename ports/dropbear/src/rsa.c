@@ -302,6 +302,85 @@ void buf_put_rsa_sign(buffer* buf, const dropbear_rsa_key *key,
 		dropbear_exit("RSA error");
 	}
 
+#ifdef __trinix__
+	/* trinix: the private exponentiation by CRT (two half-size
+	 * exponentiations are about four times faster than one at full
+	 * size), with the same base blinding as above and an exponent
+	 * blinding of its own per prime. rsa_tmp1 stays em, rsa_tmp2
+	 * is em', rsa_tmp3 is r^(-1) mod n, as upstream.
+	 * dp = d mod (p-1) (nonzero: e*d == 1 mod (p-1)), blinded as
+	 * dp + b*(p-1) with a fresh 64-bit b; m1 = em'^dp mod p;
+	 * the same for q; Garner: s' = m2 + ((m1-m2)*q^(-1) mod p)*q. */
+	/* p-1 into rsa_phi_n, dp into rsa_b_d, m1 into rsa_s */
+	if (mp_sub_d(key->p, 1, &rsa_phi_n) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_mod(key->d, &rsa_phi_n, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	mp_set_u64(&rsa_b_tmp, UINT64_MAX);
+	gen_random_mpint(&rsa_b_tmp, &rsa_b_rand);
+	if (mp_mul(&rsa_b_rand, &rsa_phi_n, &rsa_b_tmp) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_add(&rsa_b_d, &rsa_b_tmp, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_exptmod(&rsa_tmp2, &rsa_b_d, key->p, &rsa_s) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	/* q-1 into rsa_phi_n, dq into rsa_b_d, m2 into rsa_b_phi */
+	if (mp_sub_d(key->q, 1, &rsa_phi_n) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_mod(key->d, &rsa_phi_n, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	mp_set_u64(&rsa_b_tmp, UINT64_MAX);
+	gen_random_mpint(&rsa_b_tmp, &rsa_b_rand);
+	if (mp_mul(&rsa_b_rand, &rsa_phi_n, &rsa_b_tmp) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_add(&rsa_b_d, &rsa_b_tmp, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_exptmod(&rsa_tmp2, &rsa_b_d, key->q, &rsa_b_phi) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	/* h = (m1 - m2) * q^(-1) mod p, into rsa_b_d (q^(-1) via rsa_b_tmp);
+	 * then s' = m2 + h*q into rsa_b_phi */
+	if (mp_invmod(key->q, key->p, &rsa_b_tmp) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_sub(&rsa_s, &rsa_b_phi, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_mulmod(&rsa_b_d, &rsa_b_tmp, key->p, &rsa_b_d) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_mul(&rsa_b_d, key->q, &rsa_b_tmp) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	if (mp_add(&rsa_b_phi, &rsa_b_tmp, &rsa_b_phi) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	m_mp_burn(&rsa_phi_n);
+	m_mp_burn(&rsa_b_tmp);
+	m_mp_burn(&rsa_b_rand);
+	m_mp_burn(&rsa_b_d);
+	/* s = s' * r^(-1) mod n */
+	if (mp_mulmod(&rsa_b_phi, &rsa_tmp3, key->n, &rsa_s) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	m_mp_burn(&rsa_b_phi);
+	/* a fault in one half of a CRT signature factors n (Bellcore):
+	 * never emit a signature that does not verify */
+	if (mp_exptmod(&rsa_s, key->e, key->n, &rsa_b_tmp) != MP_OKAY ||
+	    mp_cmp(&rsa_b_tmp, &rsa_tmp1) != MP_EQ) {
+		dropbear_exit("RSA error");
+	}
+	m_mp_burn(&rsa_b_tmp);
+#else
 	/* exponent blinding, m = c^(d + b*phi(n)) mod n.
 	 * b is a 64-bit random value. */
 	mp_set_u64(&rsa_b_tmp, UINT64_MAX);
@@ -346,6 +425,7 @@ void buf_put_rsa_sign(buffer* buf, const dropbear_rsa_key *key,
 	if (mp_mulmod(&rsa_tmp1, &rsa_tmp3, key->n, &rsa_s) != MP_OKAY) {
 		dropbear_exit("RSA error");
 	}
+#endif /* __trinix__ */
 
 #else
 

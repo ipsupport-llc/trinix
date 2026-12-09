@@ -9,7 +9,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <signal.h>
+#include <poll.h>
 #include <tryton.h>
+
+static volatile sig_atomic_t interrupted;
+static int intr_on;                          /* ty_interrupts installed the handler */
+
+static void interrupt(int sig)
+{
+    (void)sig;
+    interrupted = 1;
+}
+
+void ty_check_interrupt(void)
+{
+    if (!interrupted) return;
+    interrupted = 0;
+    ty_fail("KeyboardInterrupt", "");
+}
 
 TyTry *ty_top;
 TyExc *ty_cur;
@@ -80,6 +98,7 @@ static char *builtin[] = {
     "InternalError", "DatabaseError",
     "ProgrammingError", "DatabaseError",
     "NotSupportedError", "DatabaseError",
+    "error", "Exception",                   /* zlib's */
     0
 };
 
@@ -143,6 +162,32 @@ long ty_excode(TyExc *e, long which)
     }
     if (!e->code) ty_fatal("TypeError", "e.errno is None here: Tryton v1 cannot represent None");
     return e->code;
+}
+
+void ty_interrupts(void)
+{
+    struct sigaction old, act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = interrupt;
+    sigemptyset(&act.sa_mask);
+    if (!sigaction(SIGINT, NULL, &old) && old.sa_handler == SIG_DFL && !sigaction(SIGINT, &act, NULL)) {
+        intr_on = 1;
+        setvbuf(stdin, NULL, _IONBF, 0);     /* so poll() sees what input() has not read */
+    }
+}
+
+/* before input() blocks on stdin: a Ctrl-C that came after the prompt
+ * but before read() would set the flag and leave read() waiting; wait in
+ * short polls that look at the flag instead */
+void ty_wait_input(void)
+{
+    if (!intr_on) return;
+    for (;;) {
+        ty_check_interrupt();
+        struct pollfd p = { 0, POLLIN, 0 };
+        int r = poll(&p, 1, 100);
+        if (r > 0 || (r < 0 && errno != EINTR)) return;   /* ready, at end or an error: read() says which */
+    }
 }
 
 void ty_init(int argc, char **argv)
@@ -280,7 +325,11 @@ static char *oscls(long err)
     return "OSError";
 }
 
-TyExc *ty_oserror(long err, char *path) { return ty_exos(oscls(err), err, strerror((int)err), path); }
+TyExc *ty_oserror(long err, char *path)
+{
+    if (err == EINTR) ty_check_interrupt();
+    return ty_exos(oscls(err), err, strerror((int)err), path);
+}
 
 TyExc *ty_exitcode(long code)
 {

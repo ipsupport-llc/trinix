@@ -11,10 +11,24 @@
 #define TLS_MAXPLAIN 16384
 #define TLS_MAXREC (TLS_MAXPLAIN + 256)
 
-/* GCM: the hash key H as four 32-bit words, and its multiples (gcm.c) */
-struct ghash { long h[16][4]; };
+/* GCM: the hash key H's multiples (gcm.c). On the binary machines a
+ * state is four 32-bit words; on trivm the same 128 bits are eight
+ * 16-bit chunks kept as trits (gcm.c), so y is GHASH_WORDS longs and
+ * is made the zero state with ghash_zero, not by writing zeros. */
+#ifdef __trivm__
+#define GHASH_WORDS 8
+#else
+#define GHASH_WORDS 4
+#endif
+struct ghash {
+    long h[16][GHASH_WORDS];
+#if defined(__x86_64__) && defined(__trinix__)
+    unsigned char hr[16];       /* H bit-reversed a byte, for PCLMULQDQ (gcm.c) */
+#endif
+};
+void ghash_zero(long *y);
 void ghash_init(struct ghash *g, const unsigned char *h);
-void ghash_add(struct ghash *g, long *y, const unsigned char *p, long n);   /* y: 4 words */
+void ghash_add(struct ghash *g, long *y, const unsigned char *p, long n);   /* y: GHASH_WORDS words */
 void ghash_tag(struct ghash *g, long *y, long alen, long clen, const unsigned char *ej0, unsigned char *tag);
 
 /* one direction's traffic keys */

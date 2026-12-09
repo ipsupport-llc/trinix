@@ -1,0 +1,25 @@
+import random as rnd
+from random import randrange as rr
+
+import modules_mid as mid
+import modules_helper as helper
+import modules_core as core
+from modules_core import total as copied_total, squares as sq, CoreError as CE
+from modules_mid import *
+
+print("main", __name__, core.loads, copied_total, core_total, mid_answer)
+rnd.seed(4)
+print("random", rnd.randrange(100), rr(100))
+print("once", helper.bump(), core.loads)
+core.total = 50
+print("copy", copied_total, core_total, core.total)
+print("value", mid_value(), mid.mid_value())
+print("items", core.items)
+print("comp", sq(4), core.nested(6))
+try:
+    core.fail()
+except CE as e:
+    print("exc", type(e).__name__, isinstance(e, CE), e)
+if __name__ == "__main__":
+    print("direct")
+print("done")

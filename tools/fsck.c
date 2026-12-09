@@ -68,6 +68,11 @@ static void raw_write8(long b, unsigned char *d)
 #endif
 
 #include "tfscore.h"
+static void ck_sync(void)
+{
+    if (fsync(dfd) < 0) { perror("fsck: sync"); exit(8); }
+}
+
 #include "tfsck.h"
 
 static int root_readonly(void)

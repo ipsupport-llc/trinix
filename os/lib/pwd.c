@@ -5,6 +5,7 @@
  * a caller who can read the file (login, su, passwd, dropbear run as
  * root), everyone else sees "x". A passwd field that is not "x" (an
  * old inline hash, "*" or "!") is used as it is. */
+#include <sys/jail.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,36 @@ struct group *getgrent(void)
     return 0;
 }
 
+/* Read the account database independently of the process's effective IDs. */
+int getgrouplist(const char *user, long gid, long *groups, int *count)
+{
+    int capacity = *count, n = 1;
+    if (capacity > 0) groups[0] = gid;
+
+    FILE *f = fopen("/etc/group", "r");
+    if (f) {
+        while (fgets(grline, sizeof grline, f)) {
+            if (grline[0] == '#') continue;
+            struct group *g = grparse();
+            if (!g || g->gr_gid == gid) continue;
+            for (char **member = g->gr_mem; *member; member++) {
+                if (strcmp(*member, user)) continue;
+                if (n < capacity) groups[n] = g->gr_gid;
+                n++;
+                break;
+            }
+        }
+        int failed = ferror(f);
+        fclose(f);
+        if (failed) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+
+    *count = n;
+    return capacity < n ? -1 : n;
+}
+
 /* the supplementary groups: the caller's gid and every /etc/group entry
  * that lists the user */
 int getgroups(int size, long *list)
@@ -224,8 +255,17 @@ int getgroups(int size, long *list)
 struct group *getgrnam(char *name) { return grfind(name, 0); }
 struct group *getgrgid(long gid) { return grfind(0, gid); }
 
+/* a jail's own hostname (jail(2)); else the kernel's, else /etc's */
 int gethostname(char *buf, long n)
 {
+    struct jailinfo ji;
+    int e = errno;
+    if (jail_get(0, 0, &ji) > 0) {
+        strncpy(buf, ji.hostname, n);
+        if (n > 0) buf[n - 1] = 0;
+        return 0;
+    }
+    errno = e;
     FILE *f = fopen("/proc/sys/kernel/hostname", "r");   /* the kernel's */
     if (!f) f = fopen("/etc/hostname", "r");
     if (!f) { strncpy(buf, "trinix", n); return 0; }
