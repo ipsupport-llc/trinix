@@ -1,0 +1,25 @@
+# /root/.profile for the x86sysupdate suite: run by the autologin shell
+# on both boots of one self-booting disk. The first (X.Y.0) updates to
+# the mirror's X.Y.1 with sysupdate and powers off; the second must run
+# X.Y.1 from kernel slot B and base tree B, confirmed good by init.
+echo SU-START
+grep '^TRINIX_VERSION=' /usr/lib/os-release
+sysctl kernel.bootslot kernel.basetree
+if [ -f /root/updated ]; then
+    echo SU-BOOT2
+    cat /root/note
+    grep -c kept-by-sysupdate /etc/motd
+    sysupdate status
+    sysupdate; echo "same status $?"
+    echo SU-DONE
+else
+    echo SU-BOOT1
+    echo mine > /root/note
+    echo '# kept-by-sysupdate' >> /etc/motd
+    sysupdate check; echo "check status $?"
+    sysupdate; echo "update status $?"
+    sysupdate status
+    touch /root/updated
+    echo SU-REBOOT
+fi
+poweroff

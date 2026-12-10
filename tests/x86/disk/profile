@@ -1,0 +1,27 @@
+# /root/.profile for the x86disk suite: run by the autologin shell
+# on both boots. The first boot (slot A) installs the running
+# kernel with kinstall, which writes slot B as a trial and makes
+# it active; the second boot must run from slot B, and the trial
+# must be confirmed good by then (init's kernel.bootok), and the
+# whole disk read three times over (the virtio used index wraps).
+echo DISK-START bootslot=$(sysctl -n kernel.bootslot)
+if [ -f /root/installed ]; then
+    echo BOOT2
+    # more than 65536 requests in one boot: the used index wraps.
+    # The disk driver once stopped waiting for its device there.
+    n=0
+    while [ $n -lt 3 ]; do
+        dd if=/dev/disk of=/dev/null bs=4096 2> /dev/null || break
+        n=$((n+1))
+    done
+    echo DISK-WRAP passes=$n
+    kinstall -l
+    echo DISK-DONE
+else
+    echo BOOT1
+    kinstall /boot/kernel.elf /boot/kernel.map && echo KINSTALL-OK
+    kinstall -l
+    touch /root/installed
+    echo DISK-REBOOT
+fi
+poweroff

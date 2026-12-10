@@ -28,6 +28,8 @@
  *
  ****************************************************************
  */
+/* trinix: modified for trinix, 2026-12-02: bce on by default; marked
+ * with __trinix__ (ports/screen/TRINIX.md). */
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -165,7 +167,11 @@ struct NewWindow nwin_default =
   0,		/* slowpaste */
   0,		/* gr */
   1,		/* c1 */
+#ifdef __trinix__
+  1,		/* bce: trinix: on, as xterm erases; deco paints its panels so */
+#else
   0,		/* bce */
+#endif
   0,		/* encoding */
   (char *)0,	/* hstatus */
   (char *)0	/* charset */

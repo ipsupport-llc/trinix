@@ -1,6 +1,6 @@
 /* tld.c - the linker. Objects (tas output) -> an executable.
  *
- *   tld [--target=trivm|riscv64] [-o out] [-r] [-s] [-b base] [-e entry] [-M map] files...
+ *   tld [--target=trivm|riscv64|x86_64] [-o out] [-r] [-s] [-b base] [-e entry] [-M map] files...
  *   tld -A lib.a objects...       make an indexed library (tldar.h)
  *   tld -A lib.a @LIST            the same, the object names in the file LIST
  *   -K map                        take the symbols of a link map (tld -M) as
@@ -39,6 +39,8 @@ struct obj *objs;
 /* without --target: the machine it runs on, in trinix; else trivm */
 #if defined(__trinix__) && defined(__riscv)
 static int target = TGT_RV64;
+#elif defined(__trinix__) && defined(__x86_64__)
+static int target = TGT_X86_64;
 #else
 static int target = TGT_TRIVM;
 #endif
@@ -49,25 +51,25 @@ static int target = TGT_TRIVM;
  * (rv_rmagic); its positions and spans are bytes */
 static int in_num(FILE *f, long *v)
 {
-    switch (target) { case TGT_TRIVM: return tv_rnum(f, v); case TGT_RV64: return rv_rnum(f, v); }
+    switch (target) { case TGT_TRIVM: return tv_rnum(f, v); case TGT_RV64: return rv_rnum(f, v); case TGT_X86_64: return x_rnum(f, v); }
     return 0;
 }
 
 static int in_magic(FILE *f, long *v)
 {
-    switch (target) { case TGT_TRIVM: return tv_rnum(f, v); case TGT_RV64: return rv_rmagic(f, v); }
+    switch (target) { case TGT_TRIVM: return tv_rnum(f, v); case TGT_RV64: return rv_rmagic(f, v); case TGT_X86_64: return x_rmagic(f, v); }
     return 0;
 }
 
 static int in_str(FILE *f, char *buf)
 {
-    switch (target) { case TGT_TRIVM: return tv_rstr(f, buf); case TGT_RV64: return rv_rstr(f, buf); }
+    switch (target) { case TGT_TRIVM: return tv_rstr(f, buf); case TGT_RV64: return rv_rstr(f, buf); case TGT_X86_64: return x_rstr(f, buf); }
     return 0;
 }
 
 static int in_units(FILE *f, long *u, long n)
 {
-    switch (target) { case TGT_TRIVM: return tv_runits(f, u, n); case TGT_RV64: return rv_runits(f, u, n); }
+    switch (target) { case TGT_TRIVM: return tv_runits(f, u, n); case TGT_RV64: return rv_runits(f, u, n); case TGT_X86_64: return x_runits(f, u, n); }
     return 0;
 }
 
@@ -79,27 +81,28 @@ static long lib_magic(void) { switch (target) { case TGT_TRIVM: return tv_lib_ma
 
 static void out_libmagic(FILE *f)
 {
-    switch (target) { case TGT_TRIVM: tv_wnum(f, tv_lib_magic()); return; case TGT_RV64: rv_wlibmagic(f); return; }
+    switch (target) { case TGT_TRIVM: tv_wnum(f, tv_lib_magic()); return; case TGT_RV64: rv_wlibmagic(f); return; case TGT_X86_64: x_wlibmagic(f); return; }
 }
 
 static void out_num(FILE *f, long v)
 {
-    switch (target) { case TGT_TRIVM: tv_wnum(f, v); return; case TGT_RV64: rv_wnum(f, v); return; }
+    switch (target) { case TGT_TRIVM: tv_wnum(f, v); return; case TGT_RV64: rv_wnum(f, v); return; case TGT_X86_64: x_wnum(f, v); return; }
 }
 
 static void out_str(FILE *f, char *s)
 {
-    switch (target) { case TGT_TRIVM: tv_wstr(f, s); return; case TGT_RV64: rv_wstr(f, s); return; }
+    switch (target) { case TGT_TRIVM: tv_wstr(f, s); return; case TGT_RV64: rv_wstr(f, s); return; case TGT_X86_64: x_wstr(f, s); return; }
 }
 
-static long page(void) { switch (target) { case TGT_TRIVM: return tv_page(); case TGT_RV64: return 4096; } return 1; }
+static long page(void) { switch (target) { case TGT_TRIVM: return tv_page(); case TGT_RV64: case TGT_X86_64: return 4096; } return 1; }
 
 static void write_exe(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
-                      int raw, int strip)
+                      int raw, int strip, long pbase)
 {
     switch (target) {
-    case TGT_TRIVM: tv_write(out, eaddr, base, etext, dbase, edata, end, raw, strip); return;
-    case TGT_RV64: rv_write(out, eaddr, base, etext, dbase, edata, end, raw, strip); return;
+    case TGT_TRIVM: tv_write(out, eaddr, base, etext, dbase, edata, end, raw, strip, pbase); return;
+    case TGT_RV64: rv_write(out, eaddr, base, etext, dbase, edata, end, raw, strip, pbase); return;
+    case TGT_X86_64: x_write(out, eaddr, base, etext, dbase, edata, end, raw, strip, pbase); return;
     }
 }
 
@@ -205,7 +208,7 @@ static struct obj *read_obj(int lib)
      * here, not a write outside a buffer later */
     for (int i = 0; i < 3; i++) {
         o->size[i] = rword();
-        o->align[i] = target == TGT_RV64 ? rword() : 1;      /* TOB8: and its alignment */
+        o->align[i] = target != TGT_TRIVM ? rword() : 1;      /* TOB8: and its alignment */
         if (o->align[i] < 1 || o->align[i] > 65536) die("bad section alignment", infile);
         if (o->size[i] < 0 || o->size[i] > MAXSEC) die("bad section size", infile);
     }
@@ -276,7 +279,7 @@ static void read_file(char *path, int lib)
             return;
         }
         if (magic != obj_magic())
-            die(target == TGT_RV64 ? "not a TOB8 object or TLIB8 library" :
+            die(target != TGT_TRIVM ? "not a TOB8 object or TLIB8 library" :
                 "not a TOB3 object or TLIB library (rebuild it)", path);
         struct obj *o = read_obj(lib);
         o->lib = lib;
@@ -340,7 +343,7 @@ static void patch(struct obj *o, struct rel *r)
     long s = symaddr(o, r, &ok);
     if (!ok) return;
     if (r->sec > 1) die("relocation in bss", o->file);
-    switch (target) { case TGT_TRIVM: tv_patch(o, r, s); return; case TGT_RV64: rv_patch(o, r, s); return; }
+    switch (target) { case TGT_TRIVM: tv_patch(o, r, s); return; case TGT_RV64: rv_patch(o, r, s); return; case TGT_X86_64: x_patch(o, r, s); return; }
 }
 
 /* a placed at the next multiple of al (trivm's sections: al = 1) */
@@ -378,7 +381,7 @@ int main(int argc, char **argv)
 {
     char *out = "a.out", *entry = "_start", *map = 0, *kmap = 0;
     int strip = 0;
-    long base = -1;
+    long base = -1, pbase = -1;
     int raw = 0, i;
     struct obj *o;
     for (i = 1; i < argc; i++) {
@@ -388,6 +391,11 @@ int main(int argc, char **argv)
             char *e;
             base = strtol(argv[++i], &e, 0);
             if (*e || base < 0) die("bad base", argv[i]);
+        }
+        else if (!strcmp(a, "-p") && i + 1 < argc) {   /* the physical load base (ELF paddr), when it is not -b */
+            char *e;
+            pbase = strtol(argv[++i], &e, 0);
+            if (*e || pbase < 0) die("bad physical base", argv[i]);
         }
         else if (!strcmp(a, "-e") && i + 1 < argc) entry = argv[++i];
         else if (!strcmp(a, "-M") && i + 1 < argc) map = argv[++i];
@@ -399,7 +407,8 @@ int main(int argc, char **argv)
                 if (!strncmp(argv[k], "--target=", 9)) {
                     if (!strcmp(argv[k] + 9, "trivm")) target = TGT_TRIVM;
                     else if (!strcmp(argv[k] + 9, "riscv64")) target = TGT_RV64;
-                    else die("unknown target (known: trivm riscv64)", argv[k] + 9);
+                    else if (!strcmp(argv[k] + 9, "x86_64")) target = TGT_X86_64;
+                    else die("unknown target (known: trivm riscv64 x86_64)", argv[k] + 9);
                     argv[k] = 0;
                 }
             int n = 0;
@@ -411,16 +420,17 @@ int main(int argc, char **argv)
         else if (!strncmp(a, "--target=", 9)) {
             if (!strcmp(a + 9, "trivm")) target = TGT_TRIVM;
             else if (!strcmp(a + 9, "riscv64")) target = TGT_RV64;
-            else die("unknown target (known: trivm riscv64)", a + 9);
+            else if (!strcmp(a + 9, "x86_64")) target = TGT_X86_64;
+            else die("unknown target (known: trivm riscv64 x86_64)", a + 9);
         }
-        else if (a[0] == '-') die("usage: tld [--target=trivm|riscv64] [-o out] [-r] [-s] [-b base] [-e entry] [-M map] files... | tld -A lib.a objects...", 0);
+        else if (a[0] == '-') die("usage: tld [--target=trivm|riscv64|x86_64] [-o out] [-r] [-s] [-b base] [-p physbase] [-e entry] [-M map] files... | tld -A lib.a objects...", 0);
         else {
             int n = (int)strlen(a);
             read_file(a, n > 2 && a[n - 2] == '.' && a[n - 1] == 'a');
         }
     }
     if (!objs) die("no input files", 0);
-    if (base < 0) base = raw ? 0 : target == TGT_RV64 ? 2147483648L : page();   /* riscv64: RAM */
+    if (base < 0) base = raw ? 0 : target == TGT_RV64 ? 2147483648L : target == TGT_X86_64 ? 4194304L : page();   /* riscv64: RAM; x86_64: the usual 4 MiB */
     if (kmap) load_kmap(kmap);
     resolve();
     load_members();
@@ -447,7 +457,7 @@ int main(int argc, char **argv)
     if (errors) exit(1);
     long eaddr = e->o ? e->o->addr[e->sec] + e->off : e->val;
 
-    write_exe(out, eaddr, base, etext, dbase, edata, end, raw, strip);
+    write_exe(out, eaddr, base, etext, dbase, edata, end, raw, strip, pbase);
 
     if (map) {
         FILE *m = fopen(map, "w");

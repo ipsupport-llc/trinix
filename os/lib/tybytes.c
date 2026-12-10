@@ -1,13 +1,17 @@
 /* tybytes.c - Tryton's bytes (os/include/tryton.h, docs/TRYTON.md):
  * one byte (0..255) per element, with Python's methods and messages.
  * A str holds one code point per tryte; encode and decode convert it
- * from and to UTF-8. */
+ * from and to UTF-8. On a byte machine (CHAR_BIT 8: riscv64) a str is
+ * UTF-8 text itself, as its literals, files and input are there: UTF-8
+ * decoding checks the bytes and keeps them, encoding copies them. */
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <tryton.h>
+#include <tytext.h>
 
 /* bytes and text: never scanned by the collector */
 static void *balloc(long n) { return ty_gcleaf(n); }
@@ -192,12 +196,21 @@ static void decode_err(char *enc, TyBytes *b, long pos, long end, char *why)
     strcpy(m, "'");
     strcat(m, enc);
     strcat(m, "' codec can't decode byte 0x");
-    num[0] = hexd[b->v[pos] / 16];
-    num[1] = hexd[b->v[pos] % 16];
-    num[2] = 0;
-    strcat(m, num);
-    strcat(m, " in position ");
-    strcat(m, ty_str(pos, "i"));
+    if (end == pos + 1) {
+        num[0] = hexd[b->v[pos] / 16];
+        num[1] = hexd[b->v[pos] % 16];
+        num[2] = 0;
+        strcat(m, num);
+        strcat(m, " in position ");
+        strcat(m, ty_str(pos, "i"));
+    } else {
+        strcpy(m, "'");
+        strcat(m, enc);
+        strcat(m, "' codec can't decode bytes in position ");
+        strcat(m, ty_str(pos, "i"));
+        strcat(m, "-");
+        strcat(m, ty_str(end - 1, "i"));
+    }
     strcat(m, ": ");
     strcat(m, why);
     char *args = balloc(b->len * 4 + strlen(enc) + strlen(why) + 80);
@@ -239,38 +252,80 @@ char *ty_bdecode(TyBytes *b, char *enc)
             v = v * 64 + d - 0x80;
         }
         if (!v) ty_fatal("ValueError", "decode(): NUL, which a Tryton str cannot hold");
-        if (v > 9841) ty_fatal("ValueError", "decode(): a character above 9841, which a tryte cannot hold");
+#if CHAR_BIT == 8
+        for (k = 0; k < len; k++) s[n++] = (char)b->v[i + k];
+#else
+        if (v > 9841) ty_fail("ValueError", "decode(): a character above 9841, which a tryte cannot hold");
         s[n++] = (char)v;
+#endif
         i += len;
     }
     s[n] = 0;
     return s;
 }
 
+#ifndef __trivm__
+char *ty_textcheck(char *s)
+{
+    for (char *p = s; *p;) {
+        if ((unsigned char)*p < 0x80) { p++; continue; }
+        long n = ty_textwidth(p);
+        if (n == 1) return ty_bdecode(ty_blit(s, strlen(s)), "utf-8");
+        p += n;
+    }
+    return s;
+}
+#endif
+
+static void encode_err(char *s, long c, long pos, long end)
+{
+    char *m = balloc(120);
+    if (end == pos + 1) {
+        char h[11];
+        long n = c < 256 ? 2 : c < 65536 ? 4 : 8;
+        h[0] = '\\';
+        h[1] = n == 2 ? 'x' : n == 4 ? 'u' : 'U';
+        h[n + 2] = 0;
+        for (long i = n + 1; i >= 2; i--, c /= 16) h[i] = hexd[c % 16];
+        strcpy(m, "'ascii' codec can't encode character '");
+        strcat(m, h);
+        strcat(m, "' in position ");
+        strcat(m, ty_str(pos, "i"));
+    } else {
+        strcpy(m, "'ascii' codec can't encode characters in position ");
+        strcat(m, ty_str(pos, "i"));
+        strcat(m, "-");
+        strcat(m, ty_str(end - 1, "i"));
+    }
+    strcat(m, ": ordinal not in range(128)");
+    char *r = ty_repr((long)s, "s");
+    char *args = balloc(strlen(r) + 100);
+    strcpy(args, "'ascii', ");
+    strcat(args, r);
+    strcat(args, ", ");
+    strcat(args, ty_str(pos, "i"));
+    strcat(args, ", ");
+    strcat(args, ty_str(end, "i"));
+    strcat(args, ", 'ordinal not in range(128)'");
+    ty_raise(ty_exnew("UnicodeEncodeError", m, args));
+}
+
 TyBytes *ty_sencode(char *s, char *enc)
 {
     int utf = isutf8(enc);
-    long n = strlen(s), o = 0;
-    unsigned char *v = balloc(n * 3);
-    for (long i = 0; i < n; i++) {
-        long c = (unsigned char)s[i];
+    long n = strlen(s);
+#if CHAR_BIT == 8
+    if (utf) return ty_blit(s, n);                 /* already UTF-8 */
+#endif
+    long o = 0;
+    unsigned char *v = balloc(utf ? n * 3 : n);
+    for (char *p = s; *p; p++) {
+        long c = (unsigned char)*p;
         if (c < 0x80) v[o++] = (unsigned char)c;
         else if (!utf) {
-            char *m = balloc(80);
-            strcpy(m, "'ascii' codec can't encode character ");
-            strcat(m, ty_repr((long)ty_chr(c), "s"));
-            strcat(m, " in position ");
-            strcat(m, ty_str(i, "i"));
-            strcat(m, ": ordinal not in range(128)");
-            char *args = balloc(n * 6 + 80);
-            strcpy(args, "'ascii', ");
-            strcat(args, ty_repr((long)s, "s"));
-            strcat(args, ", ");
-            strcat(args, ty_str(i, "i"));
-            strcat(args, ", ");
-            strcat(args, ty_str(i + 1, "i"));
-            strcat(args, ", 'ordinal not in range(128)'");
-            ty_raise(ty_exnew("UnicodeEncodeError", m, args));
+            char *q = p;
+            do { q += ty_textwidth(q); } while ((unsigned char)*q >= 0x80);
+            encode_err(s, ty_textpoint(p), o, o + ty_textcount(p, q - p));
         } else if (c < 0x800) {
             v[o++] = (unsigned char)(0xC0 + c / 64);
             v[o++] = (unsigned char)(0x80 + c % 64);
@@ -325,14 +380,19 @@ TyBytes *ty_bfromhex(char *s)
     return r;
 }
 
-TyList *ty_bsplit(TyBytes *b, TyBytes *sep)
+TyList *ty_bsplit(TyBytes *b, TyBytes *sep) { return ty_bsplitn(b, sep, -1); }
+
+/* bytes.split(sep, maxsplit), as str's */
+TyList *ty_bsplitn(TyBytes *b, TyBytes *sep, long max)
 {
     TyList *l = ty_lnew(0);
-    long i = 0, n = b->len;
+    long i = 0, n = b->len, cuts = 0;
     if (!sep) {
         for (;;) {
             while (i < n && isspc(b->v[i])) i++;
             if (i >= n) return l;
+            if (max >= 0 && cuts == max) { ty_lappend(l, (long)bcopy_(b->v + i, n - i)); return l; }
+            cuts++;
             long e = i;
             while (e < n && !isspc(b->v[e])) e++;
             ty_lappend(l, (long)bcopy_(b->v + i, e - i));
@@ -341,8 +401,9 @@ TyList *ty_bsplit(TyBytes *b, TyBytes *sep)
     }
     if (!sep->len) ty_fail("ValueError", "empty separator");
     for (;;) {
-        long e = at(b, sep, i);
+        long e = max >= 0 && cuts == max ? -1 : at(b, sep, i);
         if (e < 0) { ty_lappend(l, (long)bcopy_(b->v + i, n - i)); return l; }
+        cuts++;
         ty_lappend(l, (long)bcopy_(b->v + i, e - i));
         i = e + sep->len;
     }

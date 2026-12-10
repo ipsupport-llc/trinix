@@ -18,7 +18,14 @@ https://...`, and the tool `tlsget`. The CA bundle is third-party data (below).
   crypto port's ChaCha20 and Poly1305 are the fast ones here) and
   TLS_AES_128_GCM_SHA256 (the suite every TLS 1.3 server must have).
   AES-GCM is the port's AES (CTR blocks on trits) plus GHASH in gcm.c:
-  Shoup's 4-bit tables on 32-bit words, shifts by constants only.
+  Shoup's 4-bit tables - on 32-bit words with native shifts on the
+  binary machines, and on trivm as eight 16-bit chunks kept as trits
+  (XOR and the 4-bit shift are one instruction each there, where the
+  word form's divisions and XOR helpers cost 2018M instructions a
+  megabyte; `tlsget -g KB` measures it). On an x86-64 with PCLMULQDQ
+  and SSSE3 the same multiply is one carry-less product a block
+  (ghashx_mult in libc, behind <cpuid.h>), and the port's AES there
+  is AES-NI; the table form stays as the fallback.
 - **Signatures** the client accepts in CertificateVerify:
   ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ed25519,
   rsa_pss_rsae_sha256/384/512; in certificates also RSA PKCS#1 v1.5
@@ -116,6 +123,7 @@ then calls ty_ssl_init() to give urlopen its https hook.
 ```
 tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]
 tlsget -t
+tlsget -g KB
 ```
 
 Connects, prints the suite and the handshake's time and user-mode

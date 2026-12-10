@@ -23,6 +23,42 @@ struct swctx {
 static struct swctx *sw[16];
 static int nsw;
 
+/* A switch's dispatch. In the order of the cases it was a chain of
+ * compare-and-branch, one per case: the kernel's system call switch
+ * (some 120 cases) spent a third of a getppid() walking it. A switch
+ * on a signed value with more than eight cases is now a binary search
+ * over the sorted values, about log2(n) compares, each leaf of up to
+ * four cases the back end's chain; an unsigned one keeps the chain
+ * (the back ends compare signed, and a value's sign extension differs
+ * per machine). */
+static void sw_tree(long slot, long *vals, int *labels, int lo, int hi, int def)
+{
+    int n = hi - lo + 1;
+    if (n <= 4) { be_switch(slot, vals + lo, labels + lo, n, def); return; }
+    int mid = lo + n / 2, left = new_label();
+    be_switch_lt(slot, vals[mid], left);
+    sw_tree(slot, vals, labels, mid, hi, def);
+    label(left);
+    sw_tree(slot, vals, labels, lo, mid - 1, def);
+}
+
+static void sw_dispatch(long slot, struct swctx *c, int def, int is_signed)
+{
+    int n = c->ncase;
+    if (!is_signed || n <= 8) { be_switch(slot, c->vals, c->labels, n, def); return; }
+    long *v = xalloc(n * sizeof(long));
+    int *l = xalloc(n * sizeof(int));
+    for (int i = 0; i < n; i++) {           /* insertion sort by value */
+        int j = i;
+        while (j > 0 && v[j - 1] > c->vals[i]) { v[j] = v[j - 1]; l[j] = l[j - 1]; j--; }
+        v[j] = c->vals[i];
+        l[j] = c->labels[i];
+    }
+    sw_tree(slot, v, l, 0, n - 1, def);
+    free(v);
+    free(l);
+}
+
 static int iskw(char *s) { return tok->kind == T_ID && !strcmp(tok->s, s); }
 
 /* Labels code outside a statement can jump to (case, default, goto):
@@ -202,7 +238,7 @@ void stmt(void)
         nsw--;
         emit_jump(l2);
         label(l1);
-        be_switch(slot, c->vals, c->labels, c->ncase, c->deflabel ? c->deflabel : l2);
+        sw_dispatch(slot, c, c->deflabel ? c->deflabel : l2, !is_unsigned(v->ty));
         label(l2);
         free(c);
         return;
@@ -264,7 +300,7 @@ void stmt(void)
     if (tok->kind == T_ID && peek()->kind == T_PUNCT && !strcmp(peek()->s, ":")) {
         goto_label(tok->s, buf, sizeof buf);
         nentries++;
-        outf("%s:", buf);
+        named_label(buf);
         next();
         next();
         if (is("}")) return;

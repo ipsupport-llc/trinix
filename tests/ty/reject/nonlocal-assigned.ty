@@ -1,0 +1,9 @@
+# error: name 'x' is assigned to before nonlocal declaration
+def outer() -> int:
+    x = 1
+    def inner() -> int:
+        x = 2
+        nonlocal x
+        return x
+    return inner()
+print(outer())

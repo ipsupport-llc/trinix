@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tryton.h>
+#include <tytext.h>
 
 #define BUFSZ 8192
 
@@ -126,6 +127,7 @@ static long byte(TyFile *f, long peek)
     return c;
 }
 
+#ifdef __trivm__
 /* text: bytes with "\r\n" and "\r" made "\n", decoded as UTF-8. n
  * characters (n < 0: to the end), or one line */
 static char *readtext(TyFile *f, long n, long line)
@@ -150,16 +152,62 @@ static char *readtext(TyFile *f, long n, long line)
     return ty_bdecode(done(&a), "utf-8");
 }
 
+#else
+/* Read whole code points, including when a buffer ends mid-sequence.
+ * Treat CR as a newline only at a code point boundary. */
+static char *readtext(TyFile *f, long n, long line)
+{
+    Acc a;
+    memset(&a, 0, sizeof a);
+    for (long chars = 0; n < 0 || chars < n; chars++) {
+        long c = byte(f, 0);
+        if (c < 0) break;
+        if (c == '\r') {
+            if (byte(f, 1) == '\n') f->rpos++;
+            c = '\n';
+        }
+        unsigned char b[4];
+        b[0] = (unsigned char)c;
+        long len = 1;
+        if (c >= 0x80) {
+            long width = ty_utf8width(b[0]);
+            if (!width) return ty_bdecode(ty_blit((char *)b, 1), "utf-8");
+            while (len < width) {
+                long d = byte(f, 0);
+                if (d < 0) return ty_bdecode(ty_blit((char *)b, len), "utf-8");
+                b[len] = (unsigned char)d;
+                if (!ty_utf8tail(b[0], b[len], len))
+                    return ty_bdecode(ty_blit((char *)b, len + 1), "utf-8");
+                len++;
+            }
+        }
+        if (!c) ty_fatal("ValueError", "read(): NUL, which a Tryton str cannot hold");
+        put(&a, b, len);
+        if (line && c == '\n') break;
+    }
+    unsigned char nul = 0;
+    put(&a, &nul, 1);
+    return (char *)a.v;
+}
+
+#endif
+
 char *ty_iotread(TyFile *f, long n)
 {
     can(f, TY_FREAD, "read");
-    return f->fp ? ty_ftext(f, n, 0) : readtext(f, n, 0);
+#ifdef __trivm__
+    if (f->fp) return ty_ftext(f, n, 0);
+#endif
+    return readtext(f, n, 0);
 }
 
 char *ty_iotreadline(TyFile *f)
 {
     can(f, TY_FREAD, "readline");
-    return f->fp ? ty_ftext(f, -1, 1) : readtext(f, -1, 1);
+#ifdef __trivm__
+    if (f->fp) return ty_ftext(f, -1, 1);
+#endif
+    return readtext(f, -1, 1);
 }
 
 /* f.readlines() */
@@ -199,8 +247,12 @@ long ty_iotwrite(TyFile *f, char *s)
 {
     can(f, TY_FWRITE, "write");
     if (f->fp) { ty_fput(f, s, strlen(s)); return ty_slen(s); }
+#ifdef __trivm__
     TyBytes *b = ty_sencode(s, "utf-8");
     wbuf(f, b->v, b->len);
+#else
+    wbuf(f, (unsigned char *)s, strlen(s));
+#endif
     return ty_slen(s);
 }
 

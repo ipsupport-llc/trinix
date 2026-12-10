@@ -4,6 +4,9 @@
 #include <netinet/in.h>
 struct hostent { char *h_name; char **h_aliases; int h_addrtype, h_length; char **h_addr_list; };
 #define h_addr h_addr_list[0]
+struct netent { char *n_name; char **n_aliases; int n_addrtype; unsigned long n_net; };
+struct protoent { char *p_name; char **p_aliases; int p_proto; };
+struct servent { char *s_name; char **s_aliases; int s_port; char *s_proto; };
 struct addrinfo {
     int ai_flags, ai_family, ai_socktype, ai_protocol;
     socklen_t ai_addrlen;
@@ -29,6 +32,7 @@ struct addrinfo {
 extern int h_errno;
 #define HOST_NOT_FOUND 1
 #define TRY_AGAIN 2
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int family);
 struct hostent *gethostbyname(const char *name);
 int getaddrinfo(const char *host, const char *serv, const struct addrinfo *hints, struct addrinfo **res);
 void freeaddrinfo(struct addrinfo *ai);

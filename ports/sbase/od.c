@@ -90,6 +90,17 @@ printchunk(const unsigned char *s, unsigned char format, size_t len)
 		}
 		fmt[2] = big_endian ? '-' : ' ';
 		fmt[6] = format;
+#ifdef __trinix__
+		/* hex and octal with leading zeros to the full width of the
+		 * size, as other ods print them: -tx1 gives two digits a byte */
+		if (format == 'x' || format == 'o') {
+			int width = (int)(3 * len + len - 1);
+			int digits = format == 'x' ? (int)(2 * len) : (int)((8 * len + 2) / 3);
+			printf(format == 'x' ? " %*s%0*llx" : " %*s%0*llo",
+			       width - digits, "", digits, res);
+			break;
+		}
+#endif
 		printf(fmt, (int)(3 * len + len - 1), res);
 	}
 }
@@ -214,6 +225,9 @@ main(int argc, char *argv[])
 	struct type *t;
 	int ret = 0, len;
 	char *s;
+#ifdef __trinix__
+	char fmtc;
+#endif
 
 	big_endian = (*(uint16_t *)"\0\xff" == 0xff);
 
@@ -260,9 +274,15 @@ main(int argc, char *argv[])
 			case 'o':
 			case 'u':
 			case 'x':
+#ifdef __trinix__
+				fmtc = *s;	/* s moves on to the size below */
+#endif
 				/* todo: allow multiple digits */
 				if (*(s+1) > '0' && *(s+1) <= '9') {
 					len = *(s+1) - '0';
+#ifdef __trinix__
+					s++;	/* the size is not a type of its own */
+#endif
 				} else {
 					switch (*(s+1)) {
 					case 'C':
@@ -280,8 +300,16 @@ main(int argc, char *argv[])
 					default:
 						len = sizeof(int);
 					}
+#ifdef __trinix__
+					if (*(s+1) && strchr("CSIL", *(s+1)))
+						s++;
+#endif
 				}
+#ifdef __trinix__
+				addtype(fmtc, len);
+#else
 				addtype(*s, len);
+#endif
 				break;
 			default:
 				usage();

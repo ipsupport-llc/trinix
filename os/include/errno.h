@@ -18,6 +18,7 @@ int *__errno(void);
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
+#define ENOTBLK 15
 #define EEXIST 17
 #define EXDEV 18
 #define ENOTDIR 20
@@ -68,4 +69,6 @@ int *__errno(void);
 #define EHOSTUNREACH 113
 #define EALREADY 114
 #define EINPROGRESS 115
+#define EUCLEAN 117                     /* a file system not cleanly unmounted: fsck it first (mount) */
+#define ECANCELED 125                   /* a thread's cancellation (pthread_cancel) */
 #endif

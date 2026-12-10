@@ -19,8 +19,18 @@ struct cpu cpus[NCPU];
 static void load(long h);
 static void save(void);
 int this_cpu, ncpu = 1;
-static long bkl;                       /* 0 free, 1 taken: only CAS touches it */
+/* A test-and-set lock: whichever waiting hart runs takes it. A ticket
+ * lock was tried (2026-12-08, rc.44): handing the lock out in order
+ * made every hart wait for one whose host thread or vCPU the host had
+ * preempted, even with the lock free - smpos timed out under a loaded
+ * host in three full runs, never alone. The x86-64 stop on Proxmox it
+ * was meant for came from a missing UART read as endless input (mdev.c),
+ * not from the lock: with that fixed this lock runs a 4-core KVM VM
+ * well. Only CAS touches it. */
+static long bkl;
 long bkl_owner;                        /* hart + 1 while one holds it (BKL_HELD checks) */
+long bkl_since;                        /* when the holder took it (the board's stall check) */
+int bkl_pid;                           /* the holder's process then */
 static struct proc idle_procs[NCPU];   /* curtf target while a hart idles */
 
 /* TLB shootdown requests, one word per hart: 1 = flush asked */
@@ -33,14 +43,43 @@ void bkl_lock(void)
 {
     if (ncpu < 2) return;
     long h = arch_hartid();
-    while (arch_cas(&bkl, 0, 1) != 0) {
+    long t0 = 0, told = 0, spins = 0;
+    for (;;) {
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+        if (rv_board) rv_park_check(h);
+#endif
+        if (arch_cas(&bkl, 0, 1) == 0) break;
+        if (!told && ++spins % 4096 == 0) {     /* now and then: a hart that waits 10 s says what for */
+            long now = arch_clock_ms();
+            if (!t0) t0 = now;
+            else if (now - t0 > 10000) {
+                told = 1;
+                static long reported;
+                if (arch_cas(&reported, 0, 1)) continue;      /* one hart reports, the console stays legible */
+                long o = bkl_owner - 1, d = o >= 0 && o < NCPU ? cpus[o].doing : 0, n0 = o >= 0 && o < NCPU ? cpus[o].nirq : 0;
+                kprintf("bkl: hart %ld waits 10 s for the lock (owner %ld, pid %d, %s %ld, %ld irqs)\n", h, o, bkl_pid,
+                        d > 0 ? "in system call" : d < 0 && d > -1000 ? "in irq" : "at mark", d > 0 ? d - 1 : -d, n0);
+                long t1 = arch_clock_ms();
+                while (arch_clock_ms() - t1 < 1000) ;
+                if (o >= 0 && o < NCPU) {
+                    struct proc *q = cpus[o].cur;
+                    kprintf("bkl: owner %ld took %ld irqs in the next second; it runs pid %d (state %d, last system call %ld), now at %ld\n",
+                            o, cpus[o].nirq - n0, q ? q->pid : -1, q ? (int)q->state : -1, q ? q->sysnum : -1, cpus[o].doing);
+                    struct proc *k = cpus[o].picked;
+                    if (k) kprintf("bkl: its scheduler picked pid %d tid %d '%s' (state %d, tg %lx, table %lx, killed %d tkill %d)\n",
+                                   k->pid, k->tid, k->name, (int)k->state, (long)k->tg, k->tg ? k->tg->pt : -1, k->killed, k->tkill);
+                }
+            }
+        }
         if (tlb_req[h]) {
             arch_tlb_flush();  /* writing PTBR flushes the TLB */
             arch_cas(&tlb_req[h], 1, 0);
         }
-        for (int i = 0; i < 30; i++) ;     /* back off before trying again */
+        for (int i = 0; i < 30; i++) ;     /* back off before looking again */
     }
     bkl_owner = h + 1;
+    bkl_since = arch_clock_ms();
+    bkl_pid = cur ? cur->pid : -1;
     arch_icache_check(h);              /* code another hart wrote (a module) */
 }
 
@@ -54,6 +93,12 @@ void tlb_shootdown(struct tgroup *g)
 {
     int asked[NCPU];
     arch_pt_load(g->pt);
+#ifdef arch_tlb_remote
+    long mask = 0;
+    for (int h = 0; h < ncpu; h++)
+        if (h != this_cpu && cpus[h].online && cpus[h].cur->tg == g) mask |= 1L << h;
+    if (arch_tlb_remote(mask)) return;
+#endif
     for (int h = 0; h < ncpu; h++) {
         asked[h] = h != this_cpu && cpus[h].online && cpus[h].cur->tg == g;
         if (!asked[h]) continue;
@@ -167,10 +212,21 @@ static void kick_idle(void)
     if (!idle) return;
     int runnable = 0;
     for (int i = 0; i < NPROC; i++)
-        if (proc[i].state == P_RUNNABLE) { runnable = 1; break; }
+        if (proc[i].state == P_RUNNABLE && !proc_parked(&proc[i])) { runnable = 1; break; }
     if (!runnable) return;
     for (int h = 0; h < ncpu; h++)
         if (h != this_cpu && cpus[h].online && cpus[h].idle) arch_ipi(h);
+}
+
+/* wakeup() made a thread runnable: an idle hart is told at once (one
+ * is enough: it takes the thread, or another runnable one), else the
+ * thread waited for some hart's next tick or return to user mode,
+ * half a tick on average (iperf3 on the VisionFive 2: thousands of
+ * 5-9 ms waits in /proc/stat's wakelat) */
+void smp_wake_idle(void)
+{
+    for (int h = 0; h < ncpu; h++)
+        if (h != this_cpu && cpus[h].online && cpus[h].idle) { arch_ipi(h); return; }
 }
 
 /* leaving the kernel: returns the trap frame to restore */
@@ -194,9 +250,12 @@ void smp_idle(void)
     arch_pt_idle();                    /* not the last process's table: another hart may free it */
     save();
     bkl_unlock();
+    long before = arch_clock_ms();
     arch_wfi();
+    long slept = arch_clock_ms() - before;
     bkl_lock();
     load(h);
+    cpus[h].idle_ms += slept;
     cpus[h].idle = 0;
 }
 
@@ -235,7 +294,8 @@ void ap_main(void)
     bkl_lock();
     load(h);
     cpus[h].online = 1;
+    arch_irq_spread();                 /* its share of the device interrupts (kernel.irq.*) */
     for (char *s = "smp: hart online\n"; *s; s++) klog_putc(*s);
     arch_timer_start(TICK_MS);
-    schedule();
+    scheduler();
 }

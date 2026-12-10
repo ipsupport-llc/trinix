@@ -1,0 +1,20 @@
+; cpuid.tas - x86-64: the CPUID instruction for user space
+; (<cpuid.h>). CPUID writes rbx, which the calling convention keeps
+; callee-saved, and rdx, which holds the out pointer, so the pointer
+; rides out the instruction in r8.
+        .text
+        .global cpuid_leaf
+
+; void cpuid_leaf(unsigned leaf, unsigned subleaf, unsigned out[4])
+cpuid_leaf:
+        PUSH  rbx
+        MOVQ  r8, rdx
+        MOVL  eax, edi
+        MOVL  ecx, esi
+        CPUID
+        MOVL  0(r8), eax
+        MOVL  4(r8), ebx
+        MOVL  8(r8), ecx
+        MOVL  12(r8), edx
+        POP   rbx
+        RET

@@ -1,7 +1,7 @@
 /* tyfile.c - the files of open() (os/include/tryton.h,
  * docs/TRYTON-LIB.md). A file is a TyFile with fp set (a stdio stream);
  * tyio.c's read and write functions come here for it. A trinix file
- * holds trytes:
+ * holds UTF-8 text or raw bytes on riscv64, and holds trytes on trivm:
  *  - text ("r", "w", "a"): one code point per tryte, as every trinix
  *    tool writes text; reads use universal newlines ("\r\n" and "\r"
  *    become "\n"). A tryte that no str can hold (NUL, negative) stops
@@ -72,14 +72,17 @@ long ty_ffill(TyFile *f)
         f->eof = 1;
         return 0;
     }
+#ifdef __trivm__
     if (!(f->mode & TY_FTEXT))
         for (long i = 0; i < f->rlen; i++)
             if (b[i] < 0 || b[i] > 255)
                 ty_fatal("ValueError", "read(): a file opened 'rb' holds a tryte outside 0..255 (text or a program): "
                          "its bytes are tryton.tbytes_read(path)");
+#endif
     return f->rlen;
 }
 
+#ifdef __trivm__
 /* text: n characters (n < 0: to the end), or one line */
 char *ty_ftext(TyFile *f, long n, long line)
 {
@@ -108,7 +111,9 @@ char *ty_ftext(TyFile *f, long n, long line)
     return s;
 }
 
-/* trytes out: a str's code points, or bytes */
+#endif
+
+/* Native text units or bytes. */
 void ty_fput(TyFile *f, char *p, long n)
 {
     if (n && fwrite(p, 1, n, f->fp) != (size_t)n) ioerr();

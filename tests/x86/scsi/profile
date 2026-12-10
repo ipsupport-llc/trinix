@@ -1,0 +1,15 @@
+# /root/.profile for the x86scsi suite: run by the autologin shell
+# on both boots. The first boot writes a file (a virtio-scsi
+# WRITE(10) through the buffer cache's flush); the second must
+# read the same words back, so both directions over the
+# controller are checked, not only the loader's reads.
+echo SCSI-START bootslot=$(sysctl -n kernel.bootslot)
+if [ -f /root/scsi-written ]; then
+    echo "SCSI-READ-BACK $(cat /root/scsi-written)"
+    echo SCSI-DONE
+else
+    echo scsi-persist-42 > /root/scsi-written
+    sync
+    echo SCSI-WROTE
+fi
+poweroff

@@ -41,6 +41,8 @@ typedef socklen_t host_socklen;
 
 /* once, first thing in main: sockets, console code pages, binary stdio */
 void host_init(void);
+int host_take_power(void);              /* consume a host power-button event on hart 0 */
+void host_rearm_power(void);            /* deliver it again after a guest reboot */
 
 /* ---- time ---- */
 double host_now_ms(void);               /* monotonic, ms, from an arbitrary origin */
@@ -50,10 +52,19 @@ double host_cpu_ms(void);               /* CPU time this process used, ms */
 int  host_in_tty(void);                 /* stdin is a terminal */
 int  host_out_tty(void);                /* stdout is a terminal */
 /* raw input: the guest echoes and edits; before_restore runs first when
- * the terminal is given back (at exit or on a terminating signal) */
+ * the terminal is given back at normal exit */
 void host_tty_raw(int vmin0, void (*before_restore)(void));
 int  host_tty_is_raw(void);
 void host_con_init(void);               /* input is read without blocking from now on */
+/* host_con_init also takes the output's newline over: a terminal's own
+ * LF -> CR LF is turned off (and given back at exit), so the guest can
+ * move down a line without going to its start. host_out_cr says whether
+ * the emulator must then write the CR of a guest newline itself (stdout
+ * is a terminal); 0 for a pipe or a file, which get the newline as it is.
+ * host_out_cooked gives the terminal its own LF -> CR LF back early, for
+ * the emulator's last words (a crash report). */
+int  host_out_cr(void);
+void host_out_cooked(void);
 int  host_con_fd(void);                 /* what host_poll waits on for input; -1: none */
 /* up to n bytes of input: > 0 bytes, 0 at the end of input, -1 none now */
 long host_con_read(void *buf, long n);
@@ -82,5 +93,6 @@ int  host_entropy(void *buf, size_t n); /* 1 ok */
 const char *host_desc(void);            /* "<cpu> (<os> <arch>)" */
 int  host_dns(uint32_t *ip);            /* the first IPv4 resolver, host order: 1 ok */
 int  host_rename(const char *from, const char *to);   /* replacing to */
+int  host_fsync(FILE *f);               /* f's writes onto the host's disk (fsync, F_FULLFSYNC on macOS, FlushFileBuffers): 1 ok */
 
 #endif

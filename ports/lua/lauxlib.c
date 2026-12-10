@@ -823,6 +823,9 @@ LUALIB_API int luaL_loadfilex (lua_State *L, const char *filename,
     if (lf.f == NULL) return errfile(L, "open", fnameindex);
   }
   lf.n = 0;
+#if defined(__trivm__)
+  memset(&lf.tbs, 0, sizeof lf.tbs);  /* trinix: tb_read's state starts empty */
+#endif
   if (skipcomment(lf.f, &c))  /* read initial portion */
     lf.buff[lf.n++] = '\n';  /* add newline to correct line numbers */
   if (c == LUA_SIGNATURE[0]) {  /* binary file? */

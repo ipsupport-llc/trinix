@@ -10,6 +10,7 @@ print(z, list(b"\x00\x7f\x80\xff"), bytes([104, 105]), bytes(3), bytes(), bytes(
 print(b"lo" in b, b"xyz" in b, 111 in b, 0 not in b, bool(b), bool(b""))
 print(b.find(b"o"), b.find(b"zz"), b.index(b"w"), b.count(b"l"), b.count(b""))
 print(b.split(b", "), b"  a b  c ".split(), b"a,b,,c".split(b","), b"-".join([b"x", b"y", b"z"]))
+print(b"a,b,,c".split(b",", 1), b"a,b,,c".split(b",", 0), b"a,b,,c".split(b",", 9))
 print(b.startswith(b"hell"), b.endswith(b"d"), b.upper(), b"MiX".lower(), b"  pad \n".strip(), b"xx".lstrip(), b" y ".rstrip())
 print(b.replace(b"l", b"L"), b"ab".replace(b"", b"-"), b"123".isdigit(), b"ab1".isalpha(), b" \t".isspace())
 print(b.hex(), bytes.fromhex("de ad BE ef"), b"".hex())

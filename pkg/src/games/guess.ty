@@ -1,0 +1,46 @@
+#!/usr/bin/ty
+# guess - guess the number between 1 and 100 in ten tries (games(6))
+import os
+import random
+import sys
+
+LOW = 1
+HIGH = 100
+TRIES = 10
+
+
+def seed_from_env() -> None:
+    """GAMES_SEED makes a game repeatable (the tests use it)."""
+    s = os.getenv("GAMES_SEED", "")
+    if s.isdigit():
+        random.seed(int(s))
+
+
+def main() -> int:
+    seed_from_env()
+    target = random.randint(LOW, HIGH)
+    print(f"I'm thinking of a number from {LOW} to {HIGH}. You have {TRIES} tries; q quits.")
+    for attempt in range(1, TRIES + 1):
+        try:
+            text = input(f"Try {attempt}/{TRIES}: ").strip()
+        except EOFError:
+            print()
+            return 1
+        if text.lower() == "q":
+            print(f"The number was {target}.")
+            return 1
+        try:
+            guess = int(text)
+        except ValueError:
+            print("A whole number, please.")
+            continue
+        if guess == target:
+            print(f"Yes, {target}! Found in {attempt} {'try' if attempt == 1 else 'tries'}.")
+            return 0
+        print("Too low." if guess < target else "Too high.")
+    print(f"Out of tries: the number was {target}.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

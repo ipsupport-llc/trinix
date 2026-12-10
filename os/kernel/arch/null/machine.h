@@ -30,15 +30,20 @@ void arch_cons_putc(long c);
 long arch_cons_getc(void);
 long arch_cons_rows(void);
 long arch_cons_cols(void);
+void arch_cons_onlcr(long on);
 long arch_clock_ms(void);
 long arch_epoch(void);
+#define arch_set_epoch(t)       ((void)(t))
 void arch_timer_start(long ms);
 long arch_irq_pending(void);
 void arch_irq_ack(long n);
 #define DISK_READ 0
 #define DISK_WRITE 1
 long arch_disk_io(long op, long blk, void *buf);
+#define arch_disk_iov_max()     0L                         /* no runs on this machine's disk */
+#define arch_disk_iov(op, blk, n, pages) ((void)(op), (void)(blk), (void)(n), (void)(pages), -1L)
 long arch_disk_blocks(void);
+long arch_disk_flush(void);
 long arch_entropy(void);
 long arch_instret(void);
 long arch_uinstret(void);
@@ -80,6 +85,7 @@ void arch_set_frame(long tf);
 #define IRQ_CON     2
 #define IRQ_IPI     3
 #define IRQ_NET     4
+#define IRQ_POWER   5
 #define IRQ_MAX     8
 
 /* ---- memory ---- */
@@ -104,5 +110,16 @@ long arch_user_pc(long *tf);
 /* ---- harts ---- */
 #define NCPU 8
 #define KSTACK_PAGES 4
+#define KCTX_WORDS 14
+void arch_switch(long *from, long *to);
+#define arch_kctx_init(ctx, top, entry) ((ctx)[0] = (top), (ctx)[1] = 0, (ctx)[2] = (long)(entry))
+#define arch_kstack_set(h, top)         ((void)(h), (void)(top))
 
+/* no SD boot partition on this machine (/dev/mmcblk1p1, dev.c) */
+#define arch_panic_reboot()             0L
+
+/* one interrupt line, hart 0's: nothing to steer */
+#define arch_irq_route(slot, hart) (-ENODEV)
+#define arch_irq_row(i, irq, name, counts) 0
+#define arch_irq_spread() ((void)0)
 #endif
