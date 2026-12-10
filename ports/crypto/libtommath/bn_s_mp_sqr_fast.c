@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_SQR_FAST_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -46,6 +49,44 @@ mp_err s_mp_sqr_fast(const mp_int *a, mp_int *b)
       }
       c = w / 65536;
       W[ix] = w - c * 65536;
+   }
+   olduse = b->used;
+   b->used = pa;
+   pb = b->dp;
+   for (ix = 0; ix < pa; ix++) {
+      pb[ix] = W[ix];
+   }
+   MP_ZERO_DIGITS(pb + pa, olduse - pa);
+   mp_clamp(b);
+   return MP_OKAY;
+}
+#elif defined(MP_TRINIX_X86)
+/* trinix on x86-64: as s_mp_mul_digs_fast there, with ltm_sqcol
+ * counting the off-diagonal products twice and the diagonal once */
+mp_err s_mp_sqr_fast(const mp_int *a, mp_int *b)
+{
+   unsigned long hi = 0, lo = 0;
+   int      ix, k, tx, ty, pa, olduse, au = a->used;
+   mp_err   err;
+   mp_digit W[MP_WARRAY], *pb;
+
+   pa = au + au;
+   if (b->alloc < pa) {
+      if ((err = mp_grow(b, pa)) != MP_OKAY) {
+         return err;
+      }
+   }
+   for (ix = 0; ix < pa; ix++) {
+      ty = MP_MIN(au - 1, ix);
+      tx = ix - ty;
+      k = MP_MIN(au - tx, ty + 1);
+      k = MP_MIN(k, (ty - tx + 1) / 2);
+      ltm_sqcol(a->dp + tx, a->dp + ty, k, &hi, &lo);
+      if ((ix & 1) == 0) {
+         ltm_col(a->dp + ix / 2, a->dp + ix / 2, 1, &hi, &lo);
+      }
+      W[ix] = LTM_LO60(hi, lo);
+      LTM_SHR60(hi, lo);
    }
    olduse = b->used;
    b->used = pa;

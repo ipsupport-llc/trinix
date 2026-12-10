@@ -34,6 +34,7 @@ typedef struct Mach {
     int64_t blk_size, blk_sect, blk_buf, blk_stat;
     uint64_t disk_rd, disk_wr;       /* sectors transferred */
     int64_t  hint_free, hint_nproc;  /* monitor hints from the OS */
+    int      con_lf;                 /* CON_MODE 0: a newline is a bare line feed */
     struct Net *net;                 /* the NIC (net.c), NULL without -n */
 
     int      nharts;
@@ -122,6 +123,7 @@ void    dev_write(VM *vm, int64_t a, int64_t v);
 void    dev_poll(VM *vm);
 void    dev_wait(VM *vm);                  /* WFI: block until an irq */
 double  clock_ms(void);
+void    clock_boot(void);
 int     blk_attach(Mach *m, const char *path);
 void    con_init(void);
 void    tlb_flush(VM *vm);

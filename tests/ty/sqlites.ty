@@ -91,3 +91,8 @@ mem = sqlite3.connect(":memory:")
 x: tuple[int, str] = mem.execute("SELECT 6 * 7, upper('ok')").fetchone()
 print(x)
 mem.close()
+
+mem = sqlite3.connect(":memory:")
+unicode_row: tuple[str, int] = mem.execute("SELECT 'é€' || ?, length(?)", ("ж", "é€")).fetchone()
+print(unicode_row, len(unicode_row[0]), unicode_row[0][::-1])
+mem.close()

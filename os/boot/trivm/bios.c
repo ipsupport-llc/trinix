@@ -17,6 +17,7 @@
 #define REG(k) (*(long *)(-(k)))
 #define IPEND     21
 #define IACK      22
+#define IRQ_POWER 5
 #define TVEC      40
 #define EPC       41
 #define ECAUSE    42
@@ -34,7 +35,7 @@ void early(void);
 static void irq_ack(void)
 {
     long n;
-    while ((n = REG(IPEND)) != 0) REG(IACK) = n;
+    while ((n = REG(IPEND)) != 0 && n != IRQ_POWER) REG(IACK) = n;
 }
 
 /* sleep until an IRQ: console input, or the timer of a timed wait */

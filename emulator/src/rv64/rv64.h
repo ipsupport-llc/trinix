@@ -67,8 +67,10 @@ typedef struct Machine {
     FILE    *disk;
     uint64_t disk_sects;
     struct Net *net;                 /* NULL without -n */
+    int      irq_power;              /* host power button (device IRQ 5, to hart 0) */
     int      irq_net;                /* receive complete (device IRQ 4, to hart 0) */
     int      irq_con;                /* console input pending (device IRQ 2, to hart 0) */
+    int      con_lf;                 /* CON_MODE 0: a newline is a bare line feed */
     uint64_t boot_idx, host_idx;
     int      running, exitcode, reboot;   /* running: atomic; 0 stops every hart */
 } Machine;
@@ -142,6 +144,7 @@ int  rv_amo_addr(RV *rv, uint64_t va, int size, uint8_t **p);   /* LR, SC, AMO *
 
 /* dev.c */
 uint64_t rv_mtime(void);
+void     rv_clock_boot(void);
 int  rv_mmio_read(RV *rv, uint64_t pa, int size, uint64_t *v);   /* 0 ok */
 int  rv_mmio_write(RV *rv, uint64_t pa, int size, uint64_t v);
 void rv_poll(RV *rv);

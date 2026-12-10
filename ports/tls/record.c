@@ -2,6 +2,9 @@
  * their protection with ChaCha20-Poly1305 (RFC 8439) or AES-128-GCM,
  * alerts, and the key schedule's HKDF (RFC 5869) on SHA-256. */
 #include "tlsint.h"
+#ifdef __trivm__
+#include "tomcrypt_trivm.h"                /* rijndael_trivm_ctr */
+#endif
 
 int tls_sha256 = -1;
 
@@ -179,12 +182,12 @@ static void aesgcm(struct tls_key *k, const unsigned char *nc, const unsigned ch
                    unsigned char *p, long n, int enc, unsigned char *tag)
 {
     unsigned char j[16], ej0[16], ks[16];
-    long y[4], off, i, m;
+    long y[GHASH_WORDS], off, i, m;
     memcpy(j, nc, 12);
     j[12] = j[13] = j[14] = 0;
     j[15] = 1;
     aes_ecb_encrypt(j, ej0, &k->aes);
-    y[0] = y[1] = y[2] = y[3] = 0;
+    ghash_zero(y);
     ghash_add(&k->gcm, y, aad, alen);
     if (!enc) ghash_add(&k->gcm, y, p, n);
     for (off = 0; off < n; off += 16) {

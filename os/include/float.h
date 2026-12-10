@@ -8,6 +8,8 @@
 #include "arch/null/float.h"
 #elif defined(__riscv)
 #include "arch/riscv64/float.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/float.h"
 #else
 #error "trinix: unknown machine"
 #endif

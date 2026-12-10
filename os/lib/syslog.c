@@ -1,5 +1,5 @@
 /* Send one log record over AF_UNIX to syslogd. When nothing listens at
- * /dev/log (syslogd is not enabled, or not up yet) a record from root
+ * /var/run/log (syslogd is not enabled, or not up yet) a record from root
  * (login, su) goes into the kernel log instead, so dmesg still shows
  * it; other users' records are not let into the kernel ring, where
  * they could push out the kernel's own messages. */

@@ -21,4 +21,12 @@ typedef unsigned char u_char;
 typedef unsigned short u_short;
 typedef unsigned int u_int;
 typedef unsigned long u_long;
+#include <stdint.h>
+typedef uint8_t u_int8_t;               /* the BSDs' and glibc's */
+typedef uint16_t u_int16_t;
+typedef uint32_t u_int32_t;
+typedef uint64_t u_int64_t;
+typedef unsigned short ushort;          /* System V's, in glibc and the BSDs too */
+typedef unsigned int uint;
+typedef unsigned long ulong;
 #endif

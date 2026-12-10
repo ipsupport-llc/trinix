@@ -1,0 +1,108 @@
+#!/usr/bin/ty
+# tictactoe - you (X) against the machine (O), which never loses (games(6))
+import sys
+
+LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8),   # rows
+         (0, 3, 6), (1, 4, 7), (2, 5, 8),   # columns
+         (0, 4, 8), (2, 4, 6)]              # diagonals
+
+
+def show(board: list[str]) -> None:
+    print("    1   2   3")
+    for r in range(3):
+        cells = " | ".join([board[r * 3 + c] for c in range(3)])
+        print(f"{r + 1}   {cells}")
+        if r < 2:
+            print("   ---+---+---")
+
+
+def winner(board: list[str]) -> str:
+    for a, b, c in LINES:
+        if board[a] != " " and board[a] == board[b] == board[c]:
+            return board[a]
+    return ""
+
+
+def free(board: list[str]) -> list[int]:
+    return [i for i in range(9) if board[i] == " "]
+
+
+def score(board: list[str], turn: str, depth: int) -> int:
+    """Minimax: positive is good for O. Quicker wins and slower losses score higher."""
+    w = winner(board)
+    if w == "O":
+        return 10 - depth
+    if w == "X":
+        return depth - 10
+    cells = free(board)
+    if not cells:
+        return 0
+    best = -100 if turn == "O" else 100
+    for i in cells:
+        board[i] = turn
+        s = score(board, "X" if turn == "O" else "O", depth + 1)
+        board[i] = " "
+        best = max(best, s) if turn == "O" else min(best, s)
+    return best
+
+
+def machine_move(board: list[str]) -> int:
+    best, move = -100, -1
+    for i in free(board):
+        board[i] = "O"
+        s = score(board, "X", 1)
+        board[i] = " "
+        if s > best:
+            best, move = s, i
+    return move
+
+
+def ended(board: list[str]) -> bool:
+    w = winner(board)
+    if w:
+        show(board)
+        print("You win!" if w == "X" else "The machine wins.")
+        return True
+    if not free(board):
+        show(board)
+        print("A draw.")
+        return True
+    return False
+
+
+def main() -> int:
+    board = [" " for _ in range(9)]
+    print("Tic-tac-toe: you are X. Moves are 'row column', like '2 3'; q quits.")
+    while True:
+        show(board)
+        try:
+            text = input("Your move: ").strip()
+        except EOFError:
+            print()
+            return 1
+        if text.lower() == "q":
+            return 1
+        parts = text.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            print("Two numbers, row and column, like '2 3'.")
+            continue
+        r, c = int(parts[0]), int(parts[1])
+        if not (1 <= r <= 3 and 1 <= c <= 3):
+            print("Rows and columns go from 1 to 3.")
+            continue
+        i = (r - 1) * 3 + c - 1
+        if board[i] != " ":
+            print("That square is taken.")
+            continue
+        board[i] = "X"
+        if ended(board):
+            return 0
+        m = machine_move(board)
+        board[m] = "O"
+        print(f"The machine plays {m // 3 + 1} {m % 3 + 1}.")
+        if ended(board):
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -10,6 +10,9 @@
 #ifdef __trivm__
 #include "tomcrypt_trivm.h"
 #endif
+#if defined(__x86_64__) && defined(__trinix__)
+#include "tomcrypt_x86.h"
+#endif
 
 /**
   @file sha256.c
@@ -203,6 +206,14 @@ static int  sha256_compress(hash_state * md, unsigned char *buf)
 #endif
     int i;
 
+#if defined(__x86_64__) && defined(__trinix__)
+    /* SHA-NI, where the CPU has it (PSHUFB makes SSSE3 part of the
+     * ask); the rounds below are the fallback (tomcrypt_x86.h) */
+    if ((cpuid_features() & (CPUID_SHA | CPUID_SSSE3)) == (CPUID_SHA | CPUID_SSSE3)) {
+        sha256ni_block(md->sha256.state, buf);
+        return CRYPT_OK;
+    }
+#endif
     /* copy state into S */
     for (i = 0; i < 8; i++) {
         S[i] = md->sha256.state[i];

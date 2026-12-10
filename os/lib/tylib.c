@@ -6,9 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <tnn.h>
 #include <tryton.h>
+#include <tytext.h>
 
 static char *msg2(char *a, char *b, char *c)
 {
@@ -54,11 +56,11 @@ char *ty_fread(char *path)
     if (!f) ty_raise(ty_oserror(errno, path));
     char *s = readall(f, path, 1);
     fclose(f);
-    return s;
+    return ty_textcheck(s);
 }
 
 /* sys.stdin.read(), sys.stdin.isatty() */
-char *ty_stdin_read(void) { return readall(stdin, "<stdin>", 0); }
+char *ty_stdin_read(void) { return ty_textcheck(readall(stdin, "<stdin>", 0)); }
 
 long ty_stdin_isatty(void) { return isatty(0) != 0; }
 
@@ -71,7 +73,7 @@ char *ty_input(char *prompt)
     int c;
     fputs(prompt, stdout);
     fflush(stdout);
-    while (s && (c = getc(stdin)) != EOF && c != '\n') {
+    while (s && (ty_wait_input(), c = getc(stdin)) != EOF && c != '\n') {
         if (c == 0) continue;
         if (n + 2 > cap) {
             char *t = ty_gcleaf(cap * 2);
@@ -81,10 +83,14 @@ char *ty_input(char *prompt)
         }
         if (s) s[n++] = (char)c;
     }
+    if (c == EOF && ferror(stdin) && errno == EINTR) {
+        clearerr(stdin);
+        ty_check_interrupt();
+    }
     if (!s) ty_fatal("MemoryError", "out of memory");
     if (c == EOF && !n) ty_fail("EOFError", "EOF when reading a line");
     s[n] = 0;
-    return s;
+    return ty_textcheck(s);
 }
 
 /* ---- tnn ---- */
@@ -103,11 +109,11 @@ static struct tnn_layer *layer(TyModel *m, long i)
 
 TyModel *ty_nload(char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f) ty_raise(ty_oserror(errno, path));
-    char w[3];
-    long magic = fread(w, 1, 3, f) == 3 ? w[0] + w[1] * 19683L + w[2] * 19683L * 19683L : 0;
-    fclose(f);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) ty_raise(ty_oserror(errno, path));
+    long magic = 0;                    /* the file's first word, in this machine's form (<tnn.h>) */
+    if (tlm_rdw(fd, &magic, 1) < 0) magic = 0;
+    close(fd);
     TyModel *m = malloc(sizeof(struct tnn_model));   /* never collected (nor scanned) */
     if (!m) ty_fatal("MemoryError", "out of memory");
     if (magic == TLM_MAGIC) {

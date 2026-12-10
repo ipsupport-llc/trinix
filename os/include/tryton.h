@@ -5,7 +5,8 @@
  * (docs/TRYTON.md).
  *
  * Values are words: int and bool are long, str is a NUL-terminated
- * char * (one code point per tryte), list[T] is a TyList * whose items
+ * char * (one code point per tryte on trivm, UTF-8 on riscv64),
+ * list[T] is a TyList * whose items
  * are words (pointers stored as long). Runtime functions that must know
  * the element type take a type code: "i" int, "b" bool, "s" str,
  * "L..." list of the type that follows ("LLi" is list[list[int]]),
@@ -53,6 +54,9 @@ extern TyTry *ty_top;
 extern TyExc *ty_cur;                         /* the exception being raised */
 extern TyList *ty_argv;                       /* sys.argv */
 void ty_init(int argc, char **argv);
+void ty_check_interrupt(void);
+void ty_interrupts(void);
+void ty_wait_input(void);
 void ty_push(TyTry *h);
 void ty_pop(TyTry *h);
 void ty_raise(TyExc *e);
@@ -134,6 +138,17 @@ char *ty_sslice(char *s, long lo, long hi, long step, long has);
 char *ty_chr(long c);
 long ty_ord(char *s);
 long ty_sfind(char *s, char *sub);
+long ty_scontains(char *s, char *sub);
+long ty_ssearch(char *s, char *sub, long lo, long hi, long has, long mode);
+/* Fetch a character and advance a native-char offset. */
+#ifdef __trivm__
+#define ty_snext(s, offset) ty_chr((unsigned char)(s)[(*(offset))++])
+#else
+char *ty_snext(char *s, long *offset);
+#endif
+char *ty_sformat(char *s, char *spec);
+char *ty_sfields(char *fmt, TyList *args);
+char *ty_spercent(char *fmt, long v, char *tc);
 long ty_int(char *s);
 char *ty_sjoin(char *sep, TyList *xs);
 TyList *ty_ssplit(char *s, char *sep);        /* sep 0: runs of white space */
@@ -143,6 +158,16 @@ long ty_sstarts(char *s, char *p);
 long ty_sends(char *s, char *p);
 char *ty_sreplace(char *s, char *old, char *new_);
 long ty_sis(char *s, long kind);              /* 0 digit, 1 alpha, 2 space */
+char *ty_sjustify(char *s, long width, char *fill, long mode);
+char *ty_szfill(char *s, long width);
+char *ty_stitle(char *s);
+char *ty_scapitalize(char *s);
+char *ty_sswapcase(char *s);
+long ty_siscase(char *s, long kind);          /* 3 upper, 4 lower, 5 alnum */
+TyList *ty_spartition(char *s, char *sep, long rev);
+TyList *ty_ssplitlines(char *s, long keep);
+char *ty_sremoveprefix(char *s, char *p);
+char *ty_sremovesuffix(char *s, char *p);
 
 /* list */
 TyList *ty_lnew(long n);
@@ -165,6 +190,22 @@ TyList *ty_lrep(TyList *l, long n);
 TyList *ty_lslice(TyList *l, long lo, long hi, long step, long has);
 long ty_lext(TyList *l, long tcmax, char *tc); /* min (0) / max (1) of a list */
 long ty_lsum(TyList *l);
+TyList *ty_range(long start, long stop, long step);
+
+/* the one-shot iterators of enumerate(), zip() and reversed(). Every
+ * input is a TyList, or another TyIter when its flag is 1; ty_itnext
+ * writes the next boxed element and returns whether there was one. */
+typedef struct TyIter TyIter;
+TyIter *ty_enumerate(long obj, long isiter, long start);
+TyIter *ty_zip2(long a, long aiter, long b, long biter);
+TyIter *ty_zip3(long a, long aiter, long b, long biter, long c, long citer);
+TyIter *ty_revlist(TyList *l);
+TyIter *ty_revrange(long start, long stop, long step);
+long ty_itnext(TyIter *it, long *out);
+TyList *ty_itlist(TyIter *it);
+long ty_isum(TyIter *it);
+TyList *ty_isorted(TyIter *it, char *tc);
+long ty_iext(TyIter *it, long max, char *tc);
 
 /* dict and set (os/lib/tydict.c): entries in insertion order, TY_DENT
  * words each: live (1, or 0 once deleted), hash, key, value. tc is the
@@ -294,11 +335,12 @@ long ty_ioclose(TyFile *f);
 long ty_iofill(TyFile *f);                    /* more bytes into the read buffer; 0 at the end */
 TyList *ty_ioreadlines(TyFile *f);
 
-/* open() and its files (os/lib/tyfile.c): trytes on disk, a code point
- * or a byte (0..255) each; the methods are tyio.c's */
+/* open() and its files (os/lib/tyfile.c): the methods are in tyio.c. */
 TyFile *ty_open(char *path, char *fmode, long mode);
 long ty_ffill(TyFile *f);
+#ifdef __trivm__
 char *ty_ftext(TyFile *f, long n, long line);
+#endif
 void ty_fput(TyFile *f, char *p, long n);
 long ty_fflush(TyFile *f);
 long ty_fclose(TyFile *f);
@@ -381,6 +423,16 @@ long ty_qlastrowid(TyQCur *k);
 TyList *ty_qfetchone(TyQCur *k, char *tc);
 TyList *ty_qfetch(TyQCur *k, long n, char *tc);  /* fetchall (n < 0), fetchmany(n) */
 
+/* zlib (ports/gzip/tyzlib.c, in /usr/lib/libz.a: ty links it when a
+ * program imports zlib) */
+typedef struct TyZobj TyZobj;
+TyBytes *ty_zcomp(TyBytes *data, long level);
+TyBytes *ty_zdecomp(TyBytes *data);
+TyZobj *ty_znew(void);
+TyBytes *ty_zdo(TyZobj *z, TyBytes *data);    /* .decompress(data) */
+TyBytes *ty_zunused(TyZobj *z);
+long ty_zeof(TyZobj *z);
+
 /* the tryton module: base 27 (tybytes.c) */
 char *ty_b27enc(TyBytes *b);
 TyBytes *ty_b27dec(char *s);
@@ -438,9 +490,40 @@ long ty_lhead(TyModel *m);
 long ty_llogit(TyModel *m, long i);
 long ty_lsetlogit(TyModel *m, long i, long v);
 long ty_lsample(TyModel *m, long temp, long r);
+TyList *ty_lcdf(TyModel *m, long tok);
+TyList *ty_lfindcdf(TyModel *m, long cum);
+long ty_ltotalfreq(TyModel *m);
+long ty_lmodelid(TyModel *m);
 long ty_lslots(TyModel *m, long n, long ctx);
 long ty_luseslot(TyModel *m, long i);
 long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
+
+/* closure environments of nested functions: one word a value, scanned
+ * like a list. v[i] is typed by the program; the union member makes the
+ * generated lvalue have that type. */
+typedef union TyWord {
+    long i;
+    char *s;
+    TyList *l;
+    TyBytes *y;
+    TyExc *x;
+    TyModel *m;
+    TySock *so;
+    TyResp *r;
+    TyFile *f;
+    TyCtx *c;
+    TyStat *st;
+    TyProc *p;
+    TyHash *h;
+    TyQCon *qc;
+    TyQCur *qr;
+    TyZobj *z;
+    TyDict *d;
+    TyIter *it;
+} TyWord;
+typedef struct TyEnv { struct TyEnv *up; long n; TyWord v[1]; } TyEnv;
+TyEnv *ty_envnew(long n, TyEnv *up);
+TyEnv *ty_envup(TyEnv *e, long n);
 
 /* ternary builtins: one instruction each on trivm, plain C elsewhere
  * (<tern.h>) */
@@ -452,4 +535,45 @@ long ty_lattr(TyModel *m, long which);        /* 0 ctx, 1 dim, 2 vocab, 3 eos */
 #define ty_tmax(a, b) t_max(a, b)
 #define ty_tshl(x, n) t_shl(x, n)
 
+/* term: one terminal session and one history editor per process. All output
+ * helpers return strings; frame submits the composed screen in one write. */
+long ty_term_start(void);
+void ty_term_stop(void);
+TyList *ty_term_size(void);                 /* [rows, columns] */
+char *ty_term_key(long milliseconds);       /* empty on timeout, EOF on hangup */
+char *ty_term_decode(char *sequence);
+void ty_term_frame(char *s);
+char *ty_term_move(long row, long col);     /* zero based */
+char *ty_term_style(long fg, long bg, long bold); /* -1 default, else 0..7 */
+long ty_term_columns(char *s);
+char *ty_term_cut(char *s, long start, long count);
+char *ty_term_view(char *text, long width, long height, long offset);
+char *ty_term_paint(TyList *lines, TyList *styles, long width, long height, long offset);
+char *ty_term_status(char *text, long width);
+char *ty_term_line(char *key);              /* submit, eof, cancel, or empty */
+char *ty_term_text(void);
+TyList *ty_term_history(void);               /* oldest first */
+void ty_term_sethistory(TyList *lines);
+char *ty_term_editor(long width);
+char *ty_term_answer(char *key);            /* y, n, a, or empty */
+
+/* time: whole seconds (v1 has no floats); sleep resumes after a caught
+ * signal and lets a pending Ctrl-C raise KeyboardInterrupt */
+long ty_time(void);                         /* seconds since 1970 */
+long ty_monotonic(void);                    /* seconds since power-on */
+long ty_monotonic_ms(void);                 /* milliseconds since power-on */
+void ty_sleep(long seconds);
+void ty_sleep_ms(long milliseconds);
+
+/* random: CPython's MT19937; os/lib/tyrandom.c */
+void ty_rseed(long n);
+void ty_rseed0(void);
+long ty_rbits(long k);
+long ty_rrange1(long stop);
+long ty_rrange(long start, long stop, long step, long hasstep);
+long ty_rint(long a, long b);
+long ty_rchoicel(TyList *xs);
+char *ty_rchoices(char *s);
+void ty_rshuffle(TyList *xs);
+TyList *ty_rsample(TyList *population, long k);
 #endif

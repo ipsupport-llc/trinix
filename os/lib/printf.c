@@ -249,9 +249,9 @@ int vfprintf(FILE *f, char *fmt, va_list ap)
 {
     struct sink k;
     k.f = f; k.s = 0; k.cap = 0; k.n = 0;
-    __stdio_lock();                    /* one call's output stays together */
+    flockfile(f);                      /* one call's output stays together */
     int r = doprint(&k, fmt, ap);
-    __stdio_unlock();
+    funlockfile(f);
     return r;
 }
 

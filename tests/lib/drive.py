@@ -18,7 +18,11 @@ its output is copied to our stdout as it comes. Script lines:
                 ("...# " or "...$ ") taken off; the line being written
                 counts too
     ^C          types Ctrl-C (any ^X: that control character)
+    ^XTEXT      that control character, then TEXT, with no newline (^Ac
+                takes QEMU's mux back to the serial line and types
+                nothing into the guest)
     !kill       kills COMMAND at once (a power loss)
+    !term       sends SIGTERM to COMMAND
     !close      ends COMMAND's input
     \\TEXT       TEXT typed as is (for lines that start with ? ! ^ \\)
 
@@ -118,10 +122,12 @@ def main():
                 sys.exit(124)
         elif line == "!kill":
             p.kill()
+        elif line == "!term":
+            p.send_signal(signal.SIGTERM)
         elif line == "!close":
             p.stdin.close()
-        elif len(line) == 2 and line[0] == "^" and "@" <= line[1].upper() <= "_":
-            send(bytes([ord(line[1].upper()) - 64]))
+        elif len(line) >= 2 and line[0] == "^" and "@" <= line[1].upper() <= "_":
+            send(bytes([ord(line[1].upper()) - 64]) + line[2:].encode())
         else:
             if line.startswith("\\"):
                 line = line[1:]

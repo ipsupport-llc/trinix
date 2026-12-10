@@ -2,14 +2,15 @@
  * here: each one is paired with a host socket, and the bytes are copied
  * between the two. Towards the guest this is a small TCP: handshake,
  * sequence numbers, the guest's window, FIN, RST, retransmission after
- * 200 ms, MSS as the only option. Port forwards (-N) are connections
+ * 200 ms, and MSS and window scale options. Port forwards (-N) are connections
  * the gateway opens towards the guest. */
 #include "slirp.h"
 #include <stdlib.h>
 #include <string.h>
+#include "../../../os/modules/inet4/window.h"
 
-#define SBUF    65536         /* host -> guest, not yet acknowledged by the guest */
-#define RBUF    65535         /* guest -> host, not yet taken by the host socket */
+#define SBUF    TCP_WS_BUF         /* host -> guest, not yet acknowledged by the guest */
+#define RBUF    TCP_WS_BUF         /* guest -> host, not yet taken by the host socket */
 #define RTO_MS  200
 #define TRIES   15            /* retransmissions before giving up (backoff to 1.6 s) */
 #define TCP_MAX 256
@@ -27,7 +28,8 @@ struct Tcp {
     uint32_t rip;                       /* the remote end's address as the guest sees it */
     uint16_t rport, gport;
     uint32_t iss, snd_una, snd_nxt, snd_max, rcv_nxt, wnd;
-    int      mss;
+    uint32_t wl_seq, wl_ack, rcv_adv;
+    int      mss, scaled, snd_shift;
     uint8_t *sbuf, *rbuf;               /* sbuf[0] is the byte at snd_una */
     int      slen, rlen, lastwin;
     int      host_eof, fin_sent, fin_acked, guest_fin, shut_wr;
@@ -43,19 +45,26 @@ struct Lsn { Lsn *next; int fd; uint16_t gport; };
 /* a segment from the gateway's end of c */
 static void seg_out(Slirp *s, Tcp *c, uint32_t seq, int flags, const uint8_t *d, int len)
 {
-    uint8_t b[24 + MSS];
-    int hl = flags & F_SYN ? 24 : 20, win = RBUF - c->rlen;
+    uint8_t b[28 + MSS];
+    int syn = !!(flags & F_SYN), shift = c->scaled ? TCP_WS_SHIFT : 0;
+    int hl = syn ? ((c->scaled || !(flags & F_ACK)) ? 28 : 24) : 20;
+    long field = tcp_win_encode(RBUF - c->rlen, shift, syn);
     put16(b, c->rport);
     put16(b + 2, c->gport);
     put32(b + 4, seq);
     put32(b + 8, flags & F_ACK ? c->rcv_nxt : 0);
     b[12] = (uint8_t)(hl / 4 << 4);
     b[13] = (uint8_t)flags;
-    put16(b + 14, (uint32_t)win);
+    put16(b + 14, (uint32_t)field);
     put32(b + 16, 0);
-    if (hl == 24) { b[20] = 2; b[21] = 4; put16(b + 22, MSS); }
+    if (syn) { b[20] = 2; b[21] = 4; put16(b + 22, MSS); }
     if (len) memcpy(b + hl, d, (size_t)len);
-    c->lastwin = win;
+    if (hl == 28) tcp_write_ws(b + 24);
+    c->lastwin = (int)tcp_win_decode(field, shift, syn);
+    if ((flags & (F_ACK | F_RST)) == F_ACK) {
+        uint32_t edge = c->rcv_nxt + (uint32_t)c->lastwin;
+        if (syn || SEQ_LT(c->rcv_adv, edge)) c->rcv_adv = edge;
+    }
     ip_out(s, c->rip, GUEST_IP, 6, b, hl + len);
 }
 
@@ -76,19 +85,15 @@ static void rst_out(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *seg, in
     ip_out(s, dst, src, 6, b, 20);
 }
 
-static int mss_opt(const uint8_t *seg, int hl)
+static void peer_syn(Tcp *c, const uint8_t *seg, int hl)
 {
-    for (int i = 20; i < hl; ) {
-        if (seg[i] == 0) break;
-        if (seg[i] == 1) { i++; continue; }
-        if (i + 1 >= hl || seg[i + 1] < 2) break;
-        if (seg[i] == 2 && seg[i + 1] == 4 && i + 4 <= hl) {
-            int m = get16(seg + i + 2);
-            return m < 64 ? 64 : m > MSS ? MSS : m;
-        }
-        i += seg[i + 1];
-    }
-    return 536;
+    int scale;
+    c->mss = tcp_syn_opts(seg, hl, MSS, &scale);
+    c->scaled = scale >= 0;
+    c->snd_shift = c->scaled ? scale : 0;
+    c->wnd = get16(seg + 14);
+    c->wl_seq = get32(seg + 4);
+    c->wl_ack = c->snd_una;
 }
 
 static int events(Tcp *c)
@@ -155,7 +160,10 @@ static void host_flush(Slirp *s, Tcp *c)
         moved = 1;
     }
     if (c->guest_fin && !c->rlen && !c->shut_wr) { shutdown(c->fd, SHUT_WR); c->shut_wr = 1; }
-    if (moved && c->lastwin < RBUF / 2 && RBUF - c->rlen >= RBUF / 2) seg_out(s, c, c->snd_nxt, F_ACK, NULL, 0);
+    int limit = c->scaled ? RBUF : 65535;
+    long field = tcp_win_encode(RBUF - c->rlen, c->scaled ? TCP_WS_SHIFT : 0, 0);
+    if (moved && ((!c->lastwin && field) || (c->lastwin < limit / 2 && RBUF - c->rlen >= limit / 2)))
+        seg_out(s, c, c->snd_nxt, F_ACK, NULL, 0);
     check_close(s, c);
 }
 
@@ -165,8 +173,15 @@ static Tcp *tcp_new(Slirp *s, int fd, uint32_t rip, uint16_t rport, uint16_t gpo
     for (Tcp *c = s->tcp; c; c = c->next) n++;
     if (n >= TCP_MAX) return NULL;
     Tcp *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
     c->sbuf = malloc(SBUF);
     c->rbuf = malloc(RBUF);
+    if (!c->sbuf || !c->rbuf) {
+        free(c->sbuf);
+        free(c->rbuf);
+        free(c);
+        return NULL;
+    }
     c->fd = fd;
     c->rip = rip;
     c->rport = rport;
@@ -202,8 +217,7 @@ static void tcp_open(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *seg, i
     Tcp *c = r == 0 || sock_connecting() ? tcp_new(s, fd, dst, get16(seg + 2), get16(seg), T_CONNECTING) : NULL;
     if (!c) { sock_close(fd); rst_out(s, src, dst, seg, 0); return; }
     c->rcv_nxt = get32(seg + 4) + 1;
-    c->wnd = get16(seg + 14);
-    c->mss = mss_opt(seg, hl);
+    peer_syn(c, seg, hl);
     if (r == 0) { c->state = T_SYNRCVD; syn_out(s, c, F_SYN | F_ACK); }
 }
 
@@ -231,12 +245,12 @@ void tcp_input(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *seg, int len
     if (c->state == T_SYNSENT) {                           /* a port forward */
         if ((fl & (F_SYN | F_ACK)) != (F_SYN | F_ACK) || ack != c->iss + 1) return;
         c->rcv_nxt = seq + 1;
-        c->mss = mss_opt(seg, hl);
+        c->rcv_adv = c->rcv_nxt;
+        peer_syn(c, seg, hl);
         c->snd_una = ack;
         c->state = T_EST;
         c->tries = 0;
         c->rto = 0;
-        c->wnd = get16(seg + 14);
         seg_out(s, c, c->snd_nxt, F_ACK, NULL, 0);
         s->changed = 1;
         return;
@@ -253,7 +267,12 @@ void tcp_input(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *seg, int len
         c->tries = 0;
         c->rto = 0;
     }
-    c->wnd = get16(seg + 14);
+    if (SEQ_LE(c->snd_una, ack) && SEQ_LE(ack, c->snd_max) &&
+        (SEQ_LT(c->wl_seq, seq) || (seq == c->wl_seq && SEQ_LE(c->wl_ack, ack)))) {
+        c->wl_seq = seq;
+        c->wl_ack = ack;
+        c->wnd = (uint32_t)tcp_win_decode(get16(seg + 14), c->snd_shift, 0);
+    }
     if (SEQ_LT(c->snd_una, ack) && SEQ_LE(ack, c->snd_max)) {
         uint32_t n = ack - c->snd_una;
         if (n > (uint32_t)c->slen) { c->fin_acked = c->fin_sent = 1; n = (uint32_t)c->slen; }  /* and our FIN */
@@ -269,7 +288,8 @@ void tcp_input(Slirp *s, uint32_t src, uint32_t dst, const uint8_t *seg, int len
         uint32_t end = seq + (uint32_t)dl;
         if (SEQ_LE(seq, c->rcv_nxt) && SEQ_LT(c->rcv_nxt, end)) {
             int skip = (int)(c->rcv_nxt - seq), take = dl - skip;
-            if (take > RBUF - c->rlen) take = RBUF - c->rlen;
+            int room = SEQ_LT(c->rcv_nxt, c->rcv_adv) ? (int)(c->rcv_adv - c->rcv_nxt) : 0;
+            if (take > room) take = room;
             memcpy(c->rbuf + c->rlen, d + skip, (size_t)take);
             c->rlen += take;
             c->rcv_nxt += (uint32_t)take;
@@ -408,15 +428,36 @@ void tcp_timers(Slirp *s, double now)
         else if (c->state == T_EST) {
             c->snd_nxt = c->snd_una;           /* go back to the first unacknowledged byte */
             c->fin_sent = 0;
-            if (c->wnd == 0 && c->slen) {      /* probe a closed window with one byte */
-                seg_out(s, c, c->snd_una, F_ACK, c->sbuf, 1);
-                c->snd_nxt = c->snd_una + 1;
+            uint32_t flight = c->snd_max - c->snd_una;
+            if (c->slen && (!c->wnd || (flight > c->wnd && c->tries == 1))) {
+                int len = c->wnd ? (int)flight : 1;
+                if (len > c->mss) len = c->mss;
+                if (len > c->slen) len = c->slen;
+                seg_out(s, c, c->snd_una, F_ACK, c->sbuf, len);
+                c->snd_nxt = c->snd_una + (uint32_t)len;
                 if (SEQ_LT(c->snd_max, c->snd_nxt)) c->snd_max = c->snd_nxt;
-                c->tries--;
+                if (!c->wnd) c->tries--;
                 arm(s, c);
             } else output(s, c);
         }
     }
+}
+
+/* kill -USR1 (nic.c): a line a connection, for a transfer that stalls.
+ * slen: bytes from the host not yet acknowledged by the guest; wnd:
+ * the guest's window; una/nxt/max from iss; rto: ms until the timer */
+void tcp_dump(Slirp *s, FILE *f)
+{
+    double now = slirp_now();
+    int n = 0;
+    for (Tcp *c = s->tcp; c; c = c->next, n++)
+        fprintf(f, "tcp %u.%u.%u.%u:%u <- guest:%u state %d%s%s slen %d rlen %d wnd %u mss %d una %u nxt %u max %u "
+                "tries %d rto %.0f host_eof %d fin_sent %d fin_acked %d guest_fin %d shut_wr %d\n",
+                c->rip >> 24, c->rip >> 16 & 255, c->rip >> 8 & 255, c->rip & 255, c->rport, c->gport, c->state,
+                c->dead ? " dead" : "", c->abort ? " abort" : "", c->slen, c->rlen, c->wnd, c->mss,
+                c->snd_una - c->iss, c->snd_nxt - c->iss, c->snd_max - c->iss, c->tries,
+                c->rto ? c->rto - now : -1.0, c->host_eof, c->fin_sent, c->fin_acked, c->guest_fin, c->shut_wr);
+    fprintf(f, "%d tcp connections\n", n);
 }
 
 void tcp_free_all(Slirp *s)

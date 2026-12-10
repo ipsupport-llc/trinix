@@ -32,6 +32,9 @@
 #ifdef __trivm__
 #include "tomcrypt_trivm.h"
 #endif
+#if defined(__x86_64__) && defined(__trinix__)
+#include "tomcrypt_x86.h"
+#endif
 
 #ifdef LTC_RIJNDAEL
 
@@ -284,6 +287,16 @@ int SETUP(const unsigned char *key, int keylen, int num_rounds, symmetric_key *s
        skey->rijndael.eKt[2 * i + 1] = ltc_trivm_t16[temp / 65536];
     }
 #endif
+#if defined(__x86_64__) && defined(__trinix__)
+    /* the same schedule as round-key bytes, for AES-NI where the
+     * CPU has it (tomcrypt_x86.h); the C schedule above is kept, so
+     * this is only a copy out of it, and the decrypt order AESDEC
+     * wants made from it with AESIMC */
+    for (i = 0; i < 4 * (skey->rijndael.Nr + 1); i++)
+       STORE32H(skey->rijndael.eK[i], skey->rijndael.xk + 4 * i);
+    if (cpuid_features() & CPUID_AES)
+       aesni_imc(skey->rijndael.xk, skey->rijndael.Nr, skey->rijndael.xdk);
+#endif
     return CRYPT_OK;
 }
 
@@ -428,6 +441,12 @@ int ECB_ENC(const unsigned char *pt, unsigned char *ct, symmetric_key *skey)
     LTC_ARGCHK(ct != NULL);
     LTC_ARGCHK(skey != NULL);
 
+#if defined(__x86_64__) && defined(__trinix__)
+    if (cpuid_features() & CPUID_AES) {
+       aesni_encrypt(pt, ct, skey->rijndael.xk, skey->rijndael.Nr);
+       return CRYPT_OK;
+    }
+#endif
     Nr = skey->rijndael.Nr;
     rk = skey->rijndael.eK;
 
@@ -609,6 +628,12 @@ int ECB_DEC(const unsigned char *ct, unsigned char *pt, symmetric_key *skey)
     LTC_ARGCHK(ct != NULL);
     LTC_ARGCHK(skey != NULL);
 
+#if defined(__x86_64__) && defined(__trinix__)
+    if (cpuid_features() & CPUID_AES) {
+       aesni_decrypt(ct, pt, skey->rijndael.xdk, skey->rijndael.Nr);
+       return CRYPT_OK;
+    }
+#endif
     Nr = skey->rijndael.Nr;
     rk = skey->rijndael.dK;
 

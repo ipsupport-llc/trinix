@@ -1,6 +1,11 @@
 /* lex.c - Tryton tokens: Python's lexical rules for the v1 subset
  * (indentation, brackets join lines, string prefixes r/f/u). */
 #include "ty.h"
+#ifdef __trinix__
+#include <tytext.h>
+#else
+#include "../../include/tytext.h"
+#endif
 
 char *srcname = "?";
 Tok *toks;
@@ -71,7 +76,7 @@ long unescape(char *s, long n, char *out, int mode, int line)
     int raw = mode & 1, bytes = mode & 2;
     for (long i = 0; i < n; i++) {
         if (o && !out[o - 1] && !bytes) err(line, "NUL characters in strings are not in Tryton v1 (C strings end at NUL)%s", "");
-        int c = s[i];
+        int c = (unsigned char)s[i];
         if (bytes && (unsigned char)c >= 128) err(line, "bytes can only contain ASCII literal characters%s", "");
         if (c != '\\' || raw) {
             if (raw && c == '\\' && i + 1 < n) { out[o++] = '\\'; c = s[++i]; }
@@ -92,29 +97,46 @@ long unescape(char *s, long n, char *out, int mode, int line)
         else if (c == 'v') out[o++] = 11;
         else if (c == '\n') continue;
         else if (bytes && (c == 'u' || c == 'N' || c == 'U')) { out[o++] = '\\'; out[o++] = (char)c; }
-        else if (c == 'x' || c == 'u') {
-            int nd = c == 'x' ? 2 : 4;
+        else if (c == 'x' || c == 'u' || c == 'U') {
+            int nd = c == 'x' ? 2 : c == 'u' ? 4 : 8;
             long v = 0;
             for (int k = 0; k < nd; k++) {
                 int h = i + 1 < n ? hexval(s[i + 1]) : -1;
-                if (h < 0) err(line, "bad \\%s escape", c == 'x' ? "x" : "u");
+                if (h < 0 || v > 0x10ffff) err(line, "bad \\%s escape", c == 'x' ? "x" : "u");
                 v = v * 16 + h;
                 i++;
             }
-            if (v > 9841) err(line, "character above 9841: a tryte cannot hold it%s", "");
-            out[o++] = (char)v;
+#ifdef __trivm__
+            if (!bytes && v > 9841) err(line, "character above 9841: a tryte cannot hold it%s", "");
+#else
+            if (v > 0x10ffff || (v >= 0xd800 && v < 0xe000))
+                err(line, "escape is outside Unicode scalar values%s", "");
+#endif
+            if (bytes) out[o++] = (char)v;
+            else o += ty_textput(out + o, v);
         } else if (c >= '0' && c <= '7') {
             long v = c - '0';
             for (int k = 0; k < 2 && i + 1 < n && s[i + 1] >= '0' && s[i + 1] <= '7'; k++) v = v * 8 + s[++i] - '0';
             if (bytes && v > 255) err(line, "invalid octal escape in a bytes literal (above \\377)%s", "");
-            out[o++] = (char)v;
+            if (bytes) out[o++] = (char)v;
+            else o += ty_textput(out + o, v);
         } else {
-            if (c == 'N' || c == 'U') err(line, "\\%s escapes are not supported", c == 'N' ? "N" : "U");
+            if (c == 'N') err(line, "\\N escapes are not supported%s", "");
             out[o++] = '\\';
             out[o++] = (char)c;
         }
     }
     if (o && !out[o - 1] && !bytes) err(line, "NUL characters in strings are not in Tryton v1 (C strings end at NUL)%s", "");
+#ifndef __trivm__
+    if (!bytes) {
+        out[o] = 0;
+        for (long i = 0; i < o;) {
+            long w = ty_textwidth(out + i);
+            if (w == 1 && (unsigned char)out[i] >= 0x80) err(line, "invalid UTF-8 in string literal%s", "");
+            i += w;
+        }
+    }
+#endif
     return o;
 }
 

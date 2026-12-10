@@ -8,6 +8,10 @@
  *   tfs boot   IMG [active A|B | tries N]   show or change the slots
  *   tfs symlink IMG TARGET /path       a symbolic link
  *   tfs cleartree IMG A|B              empty the base tree /system/A or B
+ *   tfs export IMG /DIR HOSTDIR        what is below /DIR into HOSTDIR, in
+ *                                      the byte view, and a line each
+ *                                      (type, mode, owner, size) on stdout
+ *                                      (tfsexport.h; also on a binary TFS)
  *   (paths follow links, and /usr is the active slot's base tree,
  *   /system/A or B; $TFS_TREE=A|B picks one: an update writes it, and
  *   tfs kernel then binds the new slot to it)
@@ -25,11 +29,11 @@
  *   tfs chown  IMG UID GID /path
  *   tfs fsck   IMG [-y|-p]          check the file system (tfsck.h);
  *                                      -y or -p repairs it
- *   tfs grow   IMG NBLOCKS          a bigger disk, the files kept
+ *   tfs grow   IMG NBLOCKS [NINODES] a bigger disk (more inodes), the files kept
  *   tfs mkfs8  IMG NBLOCKS NINODES [KERNEL.elf]   a binary TFS (riscv64,
  *                                      tfs8.c): 4096-byte blocks, kernel
  *                                      slots A and B; on such an image
- *                                      kernel, boot, mkdir, mknod, put
+ *                                      kernel, boot, export, mkdir, mknod, put
  *                                      (bytes as they are), chmod, chown,
  *                                      cat, getb, ls, fsck and grow work
  *
@@ -40,6 +44,11 @@
 #include <string.h>
 #include "wio.h"
 #include <time.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 
 static FILE *img;
@@ -57,6 +66,16 @@ static void raw_write(long b, long *w)
 }
 
 #include "tfscore.h"
+static void ck_sync(void)
+{
+    if (fflush(img)) die("flush failed", 0);
+#ifdef _WIN32
+    if (_commit(_fileno(img))) die("sync failed", 0);
+#else
+    if (fsync(fileno(img))) die("sync failed", 0);
+#endif
+}
+
 #include "tfsck.h"
 
 static long *read_trx(const char *path, long *hdr)
@@ -189,6 +208,8 @@ static int tb_dec(const unsigned char *b, long n, long *t)
     return len;
 }
 
+#include "tfsexport.h"
+
 /* tfs tbytes HOST: the file as `tfs put` would store it, in the byte
  * view, on stdout (pkg/mkmirror.py: a package carries its files so) */
 static long *host_trytes(const char *host, int raw, long *count, long *magicp);
@@ -300,7 +321,7 @@ static void pututf8(long c)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) die("usage: tfs mkfs|kernel|boot|upgrade|mkdir|mknod|put|putb|puttb|getb|cat|ls|fsck IMG ... | tbytes HOST", 0);
+    if (argc < 3) die("usage: tfs mkfs|kernel|boot|upgrade|export|mkdir|mknod|put|putb|puttb|getb|cat|ls|fsck IMG ... | tbytes HOST", 0);
     char *cmd = argv[1], *path = argv[2];
     if (!strcmp(cmd, "tbytes") && argc == 3) { cmd_tbytes(path); return 0; }   /* no image: HOST */
     if (!strcmp(cmd, "mkfs8") || (strcmp(cmd, "mkfs") && tfs8_is(path))) return tfs8_main(argc, argv);
@@ -325,6 +346,7 @@ int main(int argc, char **argv)
         clear_dir(t, sys);
     }
     else if (!strcmp(cmd, "upgrade") && argc == 3) cmd_upgrade();
+    else if (!strcmp(cmd, "export") && argc == 5) cmd_export(argv[3], argv[4]);
     else if (!strcmp(cmd, "mkdir") && argc == 4) {
         char last[256];
         long dir = nameiparent(argv[3], last);
@@ -365,7 +387,7 @@ int main(int argc, char **argv)
         fclose(o);
         free(d);
     }
-    else if (!strcmp(cmd, "grow") && argc == 4) cmd_grow(atol(argv[3]));
+    else if (!strcmp(cmd, "grow") && (argc == 4 || argc == 5)) cmd_grow(atol(argv[3]), argc == 5 ? atol(argv[4]) : 0);
     else if (!strcmp(cmd, "chmod") && argc == 5) {
         long inum = namei(argv[4]), ino[27];
         if (!inum) die("not found", argv[4]);

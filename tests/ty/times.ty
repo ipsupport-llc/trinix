@@ -1,0 +1,27 @@
+import time
+import tryton
+
+t0 = time.time()
+print(t0 >= 1767225600)          # 2026-01-01 UTC
+m0 = time.monotonic()
+print(m0 >= 0)
+time.sleep(0)
+print(time.monotonic() >= m0)
+time.sleep(1)
+print(time.time() >= t0)
+print(time.monotonic() - m0 >= 1)
+try:
+    time.sleep(-1)
+    print("no error")
+except ValueError:
+    print("ValueError")
+
+ms0 = tryton.monotonic_ms()
+print(ms0 >= 0)
+tryton.sleep_ms(1)
+print(tryton.monotonic_ms() >= ms0)
+try:
+    tryton.sleep_ms(-1)
+    print("no error")
+except ValueError:
+    print("ValueError")
