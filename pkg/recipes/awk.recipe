@@ -1,0 +1,15 @@
+# awk: The One True Awk, the second edition (UTF-8), ports/awk (ports/awk/TRINIX.md)
+name = awk
+version = 20261106
+revision = 1
+summary = The One True Awk: pattern scanning and processing, awk 'PROGRAM' FILE...
+license = LicenseRef-awk
+homepage = https://github.com/onetrueawk/awk
+machines = trivm riscv64 x86_64
+depends =
+file = bin/awk {build}/ports/awk/awk.{x}
+link = bin/awk
+file = share/man/man1/awk.md man/man1/awk.md
+link = share/man/man1/awk.md
+file = share/licenses/awk ports/awk/LICENSE
+link = share/licenses/awk

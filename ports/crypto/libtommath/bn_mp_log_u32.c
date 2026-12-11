@@ -3,6 +3,20 @@
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
 
+#ifdef MP_TRINIX_X86
+/* trinix on x86-64: mp_word is one word here, and the bracket
+ * squaring below needs the double word (a digit just under 2^60
+ * squares to almost 2^120); divide instead - at most 60 steps */
+static mp_digit s_digit_ilogb(mp_digit base, mp_digit n)
+{
+   mp_digit ret = 0;
+   while (n >= base) {
+      n /= base;
+      ret++;
+   }
+   return ret;
+}
+#else
 /* Compute log_{base}(a) */
 static mp_word s_pow(mp_word base, mp_word exponent)
 {
@@ -65,6 +79,7 @@ static mp_digit s_digit_ilogb(mp_digit base, mp_digit n)
 
    return ret;
 }
+#endif /* MP_TRINIX_X86 */
 
 /* TODO: output could be "int" because the output of mp_radix_size is int, too,
          as is the output of mp_bitcount.

@@ -50,9 +50,7 @@ static char *brk0;
 static void (*fins[NFIN])(void *);  /* kinds 2..: scanned, with a finalizer */
 static long nfins = 2;
 
-#ifdef __trivm__
-extern long _data[], _end[];
-#endif
+extern long _data[], _end[];       /* tld gives both machines these */
 
 static void stats_out(void)
 {
@@ -78,9 +76,7 @@ void ty_gcinit(char **argv)
     stats = s && *s && *s != '0' ? (*s == '2' ? 2 : 1) : 0;
     brk0 = sbrk(0);
     if (stats) atexit(stats_exit);
-#ifdef __trivm__
     stacktop = (long *)argv;
-#endif
 }
 
 static void *grow(void *old, long n, long *cap, long size)
@@ -256,9 +252,7 @@ void ty_gccollect(void)
     if (nblk) {
         below = (long)(blk[0] - HW) - 1;
         above = (long)((char *)blk[nblk - 1] + blk[nblk - 1][-2]) + 1;
-#ifdef __trivm__
         scan(_data, _end);
-#endif
         scan_stack();
         drain();
         sweep();

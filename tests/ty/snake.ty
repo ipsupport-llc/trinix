@@ -1,0 +1,76 @@
+# a fixed-move snake game: grid, segments, seeded random food, collision, board output
+
+import random
+
+h = 6
+w = 8
+grid = [[0 for _ in range(w)] for _ in range(h)]
+walls = [(0, 0), (0, 1), (1, 1), (3, 6), (5, 0), (5, 7)]
+for wr, wc in walls:
+    grid[wr][wc] = 1
+
+snake: list[tuple[int, int]] = [(2, 2), (2, 1), (2, 0)]
+random.seed(11)
+deltas = {"R": (0, 1), "L": (0, -1), "U": (-1, 0), "D": (1, 0)}
+moves = ["R", "R", "D", "D", "L", "U", "U", "R", "R", "U", "R"]
+
+
+def free_cells(body: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    return [(r, c) for r in range(h) for c in range(w)
+            if grid[r][c] == 0 if (r, c) not in body]
+
+
+def place_food(body: list[tuple[int, int]]) -> tuple[int, int]:
+    return random.choice(free_cells(body))
+
+
+def cell(r: int, c: int, body: list[tuple[int, int]],
+         food: tuple[int, int]) -> str:
+    here = (r, c)
+    if here == body[0]:
+        return "O"
+    if here in {p for p in body[1:]}:
+        return "o"
+    if here == food:
+        return "*"
+    if grid[r][c] != 0:
+        return "#"
+    return "."
+
+
+def draw(step: int, move: str, body: list[tuple[int, int]],
+         food: tuple[int, int]) -> None:
+    print("step", step, move)
+    for r in range(h):
+        print("".join([cell(r, c, body, food) for c in range(w)]))
+
+
+def play() -> int:
+    score = 0
+
+    def ate() -> None:
+        nonlocal score
+        score += 10 + len(snake)
+
+    food = place_food(snake)
+    for step, move in enumerate(moves, 1):
+        delta = deltas[move]
+        head = (snake[0][0] + delta[0], snake[0][1] + delta[1])
+        hit = head[0] < 0 or head[0] >= h or head[1] < 0 or head[1] >= w
+        if not hit:
+            hit = grid[head[0]][head[1]] != 0 or any(part == head for part in snake)
+        if hit:
+            print("crash at", head)
+            break
+        snake.insert(0, head)
+        if head == food:
+            ate()
+            food = place_food(snake)
+        else:
+            snake.pop()
+        draw(step, move, snake, food)
+    return score
+
+
+score = play()
+print("final", snake, "score", score, "cells", len(free_cells(snake)))

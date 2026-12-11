@@ -77,12 +77,16 @@ static int natf;
 static void fork_prepare(void)
 {
     for (int i = natf - 1; i >= 0; i--) if (atf[i][0]) atf[i][0]();
-    if (__threaded) { __malloc_lock(); __stdio_lock(); }
+    /* the stream table's lock before malloc's: fopen grows the table
+     * with calloc under it, so the other order could deadlock. Each
+     * stream's own lock is not taken: the child starts with them all
+     * free (a thread blocked in a read must not hold fork up) */
+    if (__threaded) { __stdio_fork_prepare(); __malloc_lock(); }
 }
 
 static void fork_parent(void)
 {
-    if (__threaded) { __stdio_unlock(); __malloc_unlock(); }
+    if (__threaded) { __malloc_unlock(); __stdio_fork_parent(); }
     for (int i = 0; i < natf; i++) if (atf[i][1]) atf[i][1]();
 }
 
@@ -155,9 +159,71 @@ void __pthread_main(void)
 static void (*dtors[PTHREAD_KEYS_MAX])(void *);
 static int keys[PTHREAD_KEYS_MAX];
 
+long _thread_cancel(long tid);          /* sys.tas: calls 106 and 107 (thread.c) */
+long _cancel_ctl(long op, long arg);
+
+int pthread_cancel(pthread_t t)
+{
+    if (!t || !t->tid) return ESRCH;
+    int e = errno;
+    int r = _thread_cancel(t->tid) < 0 ? errno : 0;
+    errno = e;
+    return r;
+}
+
+int pthread_setcancelstate(int state, int *old)
+{
+    if (state != PTHREAD_CANCEL_ENABLE && state != PTHREAD_CANCEL_DISABLE) return EINVAL;
+    long o = _cancel_ctl(0, state == PTHREAD_CANCEL_DISABLE);
+    if (old) *old = o ? PTHREAD_CANCEL_DISABLE : PTHREAD_CANCEL_ENABLE;
+    return 0;
+}
+
+/* asynchronous: the kernel cancels at the thread's next system call of
+ * any kind, not only at the cancellation points */
+int pthread_setcanceltype(int type, int *old)
+{
+    if (type != PTHREAD_CANCEL_DEFERRED && type != PTHREAD_CANCEL_ASYNCHRONOUS) return EINVAL;
+    struct __pthread *t = __self();
+    if (old) *old = t->canceltype;
+    t->canceltype = type;
+    _cancel_ctl(2, type == PTHREAD_CANCEL_ASYNCHRONOUS);
+    return 0;
+}
+
+void pthread_testcancel(void) { _cancel_ctl(1, 0); }   /* ECANCELED there ends the thread (sysret) */
+
+void __pthread_cleanup_push(struct __ptcleanup *c, void (*fn)(void *), void *arg)
+{
+    struct __pthread *t = __self();
+    c->fn = fn;
+    c->arg = arg;
+    c->next = t->cleanup;
+    t->cleanup = c;
+}
+
+void __pthread_cleanup_pop(struct __ptcleanup *c, int run)
+{
+    __self()->cleanup = c->next;
+    if (run) c->fn(c->arg);
+}
+
+/* a cancellation point said ECANCELED: no more cancellation (its
+ * cleanup handlers may call such points), then pthread_exit's way */
+void __pthread_cancelled(void)
+{
+    _cancel_ctl(0, 1);
+    pthread_exit(PTHREAD_CANCELED);
+}
+
 void pthread_exit(void *ret)
 {
     struct __pthread *t = __self();
+    while (t->cleanup) {                           /* the cleanup handlers, newest first, as POSIX */
+        struct __ptcleanup *c = t->cleanup;
+        t->cleanup = c->next;
+        c->fn(c->arg);
+    }
     for (int round = 0; round < 4; round++)        /* key destructors, as POSIX */
         for (int k = 0; k < PTHREAD_KEYS_MAX; k++) {
             void *v = t->spec[k];
@@ -177,7 +243,8 @@ int pthread_join(pthread_t t, void **ret)
     long id;
     if (t == __self()) return EDEADLK;
     if (t->detached) return EINVAL;
-    while ((id = get(&t->tid)) != 0) _futex(&t->tid, FUTEX_WAIT, id, 0);
+    while ((id = get(&t->tid)) != 0)
+        if (_futex(&t->tid, FUTEX_WAIT | FUTEX_CANCEL, id, 0) == -ECANCELED) __pthread_cancelled();
     if (ret) *ret = t->ret;
     stack_put(t, 0);
     return 0;
@@ -272,9 +339,10 @@ static int cond_wait(pthread_cond_t *c, pthread_mutex_t *m, struct timespec *abs
     if (abs && (ms = ms_until(abs)) <= 0) return ETIMEDOUT;
     m->count = 1;
     pthread_mutex_unlock(m);
-    r = _futex(&c->seq, FUTEX_WAIT, seq, abs ? ms : 0);
+    r = _futex(&c->seq, FUTEX_WAIT | FUTEX_CANCEL, seq, abs ? ms : 0);
     pthread_mutex_lock(m);
     m->count = count;
+    if (r == -ECANCELED) __pthread_cancelled();   /* with the mutex held again, as POSIX says */
     return r == -ETIMEDOUT ? ETIMEDOUT : 0;
 }
 

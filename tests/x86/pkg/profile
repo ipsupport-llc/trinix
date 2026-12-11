@@ -1,0 +1,12 @@
+# /root/.profile for the x86pkg suite: run by the autologin shell.
+# The image's /etc/pkg.conf names the host's copy of out/mirror
+# (tests/x86/pkg/run.sh); the disk came with the default packages.
+echo PKG-START
+command -v kilo > /dev/null && echo DEFAULT-KILO
+pkg update && echo PKG-UPDATED
+pkg install hello iperf3 && echo PKG-INSTALLED
+hello
+iperf3 --version 2> /dev/null | head -1
+sysupdate check
+echo PKG-DONE
+poweroff

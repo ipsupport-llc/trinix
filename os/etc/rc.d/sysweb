@@ -1,0 +1,19 @@
+# /etc/rc.d/sysweb - the machine's state page (sysweb(8), sbin/sysweb.ty):
+# a FastCGI responder in Tryton on unix:/var/run/sysweb.sock (or
+# sysweb_flags's address); httpd routes /sys to it when enabled.
+. /etc/rc.subr
+
+name=sysweb
+command=/sbin/sysweb
+start_cmd=sysweb_start
+
+sysweb_start()
+{
+    # as the unprivileged sysweb user; exec keeps its pid in the pidfile
+    su sysweb -c "exec /sbin/sysweb $sysweb_flags" >> /var/log/$name.log 2>&1 &
+    echo $! > $pidfile
+    echo "Starting $name."
+}
+
+load_rc_config
+run_rc_command "$1"

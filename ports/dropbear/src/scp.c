@@ -306,6 +306,27 @@ void tolocal(int, char *[]);
 void toremote(char *, int, char *[]);
 void usage(void);
 
+#ifdef __trinix__
+/* Each remote source gets its own SSH child and pipes. Keep its exit status
+ * before a later source (or a local cp) replaces do_cmd_pid. */
+static void
+finish_remote_copy(void)
+{
+	int status;
+	pid_t waited;
+
+	close(remin);
+	close(remout);
+	remin = remout = -1;
+	do {
+		waited = waitpid(do_cmd_pid, &status, 0);
+	} while (waited == -1 && errno == EINTR);
+	do_cmd_pid = -1;
+	if (waited == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		errs = 1;
+}
+#endif
+
 #if defined(DBMULTI_scp) || !DROPBEAR_MULTI
 #if defined(DBMULTI_scp) && DROPBEAR_MULTI
 int scp_main(int argc, char **argv)
@@ -314,7 +335,10 @@ int
 main(int argc, char **argv)
 #endif
 {
-	int ch, fflag, tflag, status;
+	int ch, fflag, tflag;
+#ifndef __trinix__
+	int status;
+#endif
 	double speed;
 	char *targ, *endp;
 	extern char *optarg;
@@ -439,6 +463,11 @@ main(int argc, char **argv)
 			verifydir(argv[argc - 1]);
 		tolocal(argc, argv);	/* Dest is local host. */
 	}
+#ifdef __trinix__
+	/* Uploads reuse the SSH connection for all local sources. */
+	if (do_cmd_pid != -1)
+		finish_remote_copy();
+#else
 	/*
 	 * Finally check the exit status of the ssh process, if one was forked
 	 * and no error has occurred yet
@@ -455,6 +484,7 @@ main(int argc, char **argv)
 				errs = 1;
 		}
 	}
+#endif
 	exit(errs != 0);
 }
 #endif /* DBMULTI_scp stuff */
@@ -566,6 +596,9 @@ tolocal(int argc, char **argv)
 				addargs(&alist, "-r");
 			if (pflag)
 				addargs(&alist, "-p");
+#ifdef __trinix__
+			addargs(&alist, "--");
+#endif
 			addargs(&alist, "%s", argv[i]);
 			addargs(&alist, "%s", argv[argc-1]);
 			if (do_local_cmd(&alist))
@@ -607,8 +640,12 @@ tolocal(int argc, char **argv)
 		}
 		xfree(bp);
 		sink(1, argv + argc - 1, src);
+#ifdef __trinix__
+		finish_remote_copy();
+#else
 		(void) close(remin);
 		remin = remout = -1;
+#endif
 	}
 }
 

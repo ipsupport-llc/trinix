@@ -1,0 +1,22 @@
+; memops.tas - x86-64: memcpy and memset with the string instructions.
+; REP MOVSB and REP STOSB move a byte a step in the architecture's
+; terms, but every x86-64 of the last decade does them in cache lines
+; (ERMSB, "fast short REP MOV"): on a 3.5 GHz CPU tens of bytes a
+; cycle against the one byte a loop of trc's code moved. The System V
+; call has d in rdi, s in rsi, n in rdx, and the direction flag clear
+; at every call. memmove stays in C (string.c): it calls memcpy when
+; the copy goes forward without overlap trouble.
+        .text
+        .global memcpy, memset
+
+memcpy:   MOVQ  rax, rdi              ; the result is d
+        MOVQ  rcx, rdx
+        REPMOVSB
+        RET
+
+memset:   MOVQ  r11, rdi              ; d, for the result
+        MOVQ  rax, rsi                ; the byte in al
+        MOVQ  rcx, rdx
+        REPSTOSB
+        MOVQ  rax, r11
+        RET

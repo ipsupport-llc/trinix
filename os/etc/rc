@@ -6,6 +6,11 @@
 #   rm -f /tmp/*
 #   /usr/local/bin/mydaemon &
 
+# persistent doas timestamps are for this boot only
+if [ -d /run/doas ]; then
+    rm -f /run/doas/*
+fi
+
 # a local file for site-specific commands, if one exists
 if [ -r /etc/rc.local ]; then
     . /etc/rc.local

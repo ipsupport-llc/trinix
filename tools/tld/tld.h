@@ -12,7 +12,7 @@
 
 #define HASH 4096
 
-enum { TGT_TRIVM = 1, TGT_RV64 = 2 };
+enum { TGT_TRIVM = 1, TGT_RV64 = 2, TGT_X86_64 = 3 };
 
 struct rel {
     int sec;
@@ -75,7 +75,7 @@ void tv_wstr(FILE *f, char *s);
 long tv_page(void);
 void tv_patch(struct obj *o, struct rel *r, long s);
 void tv_write(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
-              int raw, int strip);
+              int raw, int strip, long pbase);
 
 /* tld_rv64.c */
 int rv_rmagic(FILE *f, long *m);
@@ -87,5 +87,17 @@ void rv_wnum(FILE *f, long v);
 void rv_wstr(FILE *f, char *s);
 void rv_patch(struct obj *o, struct rel *r, long s);
 void rv_write(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
-              int raw, int strip);
+              int raw, int strip, long pbase);
+
+/* tld/x86_64.c */
+int x_rmagic(FILE *f, long *m);
+int x_rnum(FILE *f, long *v);
+int x_rstr(FILE *f, char *buf);
+int x_runits(FILE *f, long *u, long n);
+void x_wlibmagic(FILE *f);
+void x_wnum(FILE *f, long v);
+void x_wstr(FILE *f, char *s);
+void x_patch(struct obj *o, struct rel *r, long s);
+void x_write(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
+              int raw, int strip, long pbase);
 #endif

@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "util.h"
@@ -167,8 +168,17 @@ main(int argc, char *argv[])
 		}
 	}
 	if (seek) {
+#ifdef __trinix__
+		/* POSIX truncates only a regular file: a disk (of=/dev/sda)
+		 * has no length to set, and its ftruncate fails */
+		struct stat st;
+		if (!(conv & NOTRUNC) && fstat(ofd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    ftruncate(ofd, seek * ibs) != 0)
+			eprintf("ftruncate:");
+#else
 		if (!(conv & NOTRUNC) && ftruncate(ofd, seek * ibs) != 0)
 			eprintf("ftruncate:");
+#endif
 		if (lseek(ofd, seek * ibs, SEEK_SET) < 0)
 			eprintf("lseek:");
 		/* XXX: handle non-seekable files */

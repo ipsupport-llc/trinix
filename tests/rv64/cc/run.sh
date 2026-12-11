@@ -51,7 +51,7 @@ for src in tests/cc/*.c tests/rv64/cc/*.c; do
         ${CC:-cc} -w -funsigned-char -ffp-contract=off -o $O/$n.host "$src" $hostlibs && $O/$n.host > $O/$n.want ||
             { echo "FAIL $n (host)"; fail=1; continue; }
     fi
-    timeout 120 $RUN $O/$n.elf > $O/$n.got 2>&1
+    timeout -k 10 120 $RUN $O/$n.elf > $O/$n.got 2>&1
     rc=$?
     if [ $n = libm ]; then
         if [ $rc -eq 0 ] && python3 -I tests/rv64/cc/ulpcmp.py $O/$n.got $O/$n.want > $O/$n.ulp; then
@@ -77,7 +77,7 @@ if out/tas --target=riscv64 -o $O/link1.o $L/link1.tas && out/tas --target=riscv
    [ "$(wc -c < $O/link.bin | tr -d ' ')" = "$(awk 'NR == 1 { split($4, t, "\\."); sub("\\.\\.", "", $8); print $8 - t[1]; exit }' $O/link.map)" ]; then
     built=$((built + 1))
     if [ -n "$RUN" ]; then
-        timeout 20 $RUN $O/link.elf > $O/link.got 2>&1
+        timeout -k 10 20 $RUN $O/link.elf > $O/link.got 2>&1
         if [ $? -eq 0 ] && [ "$(cat $O/link.got)" = OK ]; then echo "ok   link"; ran=$((ran + 1))
         else echo "FAIL link: $(cat $O/link.got)"; fail=1; fi
     fi

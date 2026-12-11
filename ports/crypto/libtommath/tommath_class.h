@@ -1312,8 +1312,14 @@
 #undef BN_MP_KARATSUBA_SQR_C
 #undef BN_MP_TOOM_MUL_C
 #undef BN_MP_TOOM_SQR_C
+#ifndef __trinix__
 #undef BN_S_MP_KARATSUBA_MUL_C
 #undef BN_S_MP_KARATSUBA_SQR_C
+#else
+/* trinix keeps Karatsuba (bn_s_mp_karatsuba_mul.c, _sqr.c): on trivm
+ * a 2048-bit product is 128 digits of 16 bits, past the point where
+ * three half-size products beat the comba's n*n (ports/crypto/TRINIX.md) */
+#endif
 #undef BN_S_MP_TOOM_MUL_C
 #undef BN_S_MP_TOOM_SQR_C
 /* Dropbear uses its own random source */

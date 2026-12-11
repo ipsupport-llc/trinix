@@ -1,0 +1,11 @@
+# The DNS forwarder (dnsfwd(8)) for the machines of the connected
+# networks, to the name servers of /etc/resolv.conf. Runs after
+# /etc/rc.net, so resolv.conf has what DHCP gave.
+. /etc/rc.subr
+
+name=dnsfwd
+command=/sbin/dnsfwd
+command_args=
+
+load_rc_config
+run_rc_command "$1"

@@ -1,7 +1,7 @@
 #ifndef _SYSLOG_H
 #define _SYSLOG_H
 #include <stdarg.h>
-#define _PATH_LOG "/dev/log"
+#define _PATH_LOG "/var/run/log"     /* syslogd's socket; /dev/log is a link to it (devfs(4)) */
 #define LOG_EMERG 0
 #define LOG_ALERT 1
 #define LOG_CRIT 2

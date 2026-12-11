@@ -14,3 +14,39 @@ print("ш/щ:", count)
 print("-".join(["α", "β", "γ"]), "αβγ" * 2, "абв".replace("б", "Б"))
 # Python's white space beyond ' \t\n\r\v\f'
 print("a\xa0b\x1cc d e".split(), "[" + " x\x85".strip() + "]", "\xa0".isspace())
+
+# Code point bounds, empty needles, and non-overlapping occurrences.
+s = "é€é€bé€"
+print(s.find("€", 2), s.index("é", -3), s.find("é€", 1, -1), s.count("é€", 1))
+print(s.count("", -3, -1), s.count("", 99), s.find("", 99), s.find("", 7), "ééé".count("éé"))
+print(repr(s[5:0:-2]), repr(s[-6:6:2]), s[2:2], s[::-3], list("é€a"))
+print("é€".replace("", "-"), "éé€é".split("é"), "é€".startswith("é"), "é€".endswith("€"))
+print(repr("\u200b\xadé"), repr(" é\xa0".lstrip()), repr(" é\xa0".rstrip()))
+print("é\351\u00e9".encode().hex(), b"\xc3\xa9\xe2\x82\xac".decode() == "é€")
+print({"é": 1, "€": 2}[chr(233)], b"\xc3\xa9".decode() in set("é€"))
+for c in "é€a":
+    if c == "€":
+        continue
+    print(ord(c), end=" ")
+print()
+try:
+    ord("é€")
+except TypeError as e:
+    print(e)
+try:
+    "xé€".encode("ascii")
+except UnicodeEncodeError as e:
+    print(e)
+try:
+    "xéy".encode("ascii")
+except UnicodeEncodeError as e:
+    print(e)
+try:
+    b"x\xe2\x82".decode()
+except UnicodeDecodeError as e:
+    print(e)
+
+s = "é€"
+print(f"|{s:>5}|{s:·^7}|{s:.1}|{s!r:>7}|")
+print(format(s, "é>5.1"), "|{:>5}|{:·<4.1}|".format(s, s))
+print("|%5.1s|%-5r|%3c|%%|" % (s, s, "€"), "[%*.*s]" % (5, 1, s))

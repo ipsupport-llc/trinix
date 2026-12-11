@@ -1,0 +1,7 @@
+alice 23 1200.50 Москва
+bob 31 980 Kyiv
+carol 27 1500.25 Київ
+dave 45 700 London
+
+eve 38 2100 Берлин
+frank 52 1830.75 Paris

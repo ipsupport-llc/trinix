@@ -139,7 +139,13 @@ long ping(long dst, long seq, long badip)
     p16(m + 2, fold(csum(0, m, len)));
     if (badip) tx[24] = (tx[24] + 1) % 256;
     send(14 + 20 + len);
-    while ((n = recv(500)) != 0) {
+    /* a reply that should come gets 3 s: the host's ICMP socket answers
+     * late on a loaded machine (a release run with every suite at once),
+     * and one that came after the wait would also take a place in the
+     * NIC's queue from the next check; a prompt reply returns at once.
+     * One that should not come (a bad checksum) is waited for 500 ms:
+     * the host side's forward check runs against a clock meanwhile */
+    while ((n = recv(badip ? 500 : 3000)) != 0) {
         long pl = ipok(n, 1);
         unsigned char *r = rx + 34;
         if (!pl || g32(rx + 26) != dst || r[0] != 0) continue;
@@ -211,8 +217,8 @@ void tcpseg(long flags, char *data, long n)
 }
 
 /* receive a segment of our connection: returns its length + 1 (0 = none);
- * rseq, rack, rflags, rdata, rmss describe it */
-long rseq, rack, rflags, rmss;
+ * rseq, rack, rflags, rdata, rmss and rhl describe it */
+long rseq, rack, rflags, rmss, rhl;
 unsigned char *rdata;
 long tcprecv(long ms)
 {
@@ -224,6 +230,7 @@ long tcprecv(long ms)
         if (!pl || g32(rx + 26) != trip || g16(s) != trport || g16(s + 2) != tlport) continue;
         if (fold(csum(pseudo(trip, ip4(10, 0, 2, 15), 6, pl), s, pl)) != 0) { pstr("bad tcp csum\n"); continue; }
         hl = s[12] / 16 * 4;
+        rhl = hl;
         rseq = g32(s + 4);
         rack = g32(s + 8);
         rflags = s[13];
@@ -257,7 +264,7 @@ void tcp_client(void)
     tcpseg(SYN, 0, 0);
     n = tcprecv(2000);
     ok = n == 1 && has(SYN) && has(ACK) && rack == tseq + 1 && rmss == 1460;
-    check("tcp syn-ack", ok);
+    check("tcp syn-ack", ok && rhl == 24);         /* our SYN did not offer window scaling */
     tseq = tseq + 1;
     tack = (rseq + 1) % M32;
     tcpseg(ACK, 0, 0);
@@ -317,7 +324,9 @@ void tcp_server(void)
         unsigned char *s = rx + 34;
         if (ipok(n, 6) && g16(s + 2) == 7777 && s[13] == SYN) { ok = 1; break; }
     }
-    check("fwd syn", ok && g32(rx + 26) == trip);
+    unsigned char *s = rx + 34;
+    check("fwd syn", ok && g32(rx + 26) == trip &&
+          s[12] == 112 && s[24] == 1 && s[25] == 3 && s[26] == 3 && s[27] == 1);
     if (!ok) return;
     trport = g16(rx + 34);
     tack = (g32(rx + 38) + 1) % M32;

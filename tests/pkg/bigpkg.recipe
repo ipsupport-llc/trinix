@@ -1,0 +1,13 @@
+# bigpkg: the pkg suite's generated large file (tests/pkg/run.sh makes
+# out/test-@N@/bigblob); not a mirror package of the real tree
+name = bigpkg
+version = 1.0
+revision = 1
+summary = a large generated file for pkg's streaming test
+license = Apache-2.0
+machines = trivm riscv64
+depends =
+file = share/bigpkg/blob out/test-@N@/bigblob
+link = share/bigpkg/blob
+file = share/licenses/bigpkg LICENSE
+link = share/licenses/bigpkg

@@ -88,5 +88,28 @@ for t in trivm riscv64; do
        grep -q "$seven" $O/defs-$t.tas; then :
     else echo "FAIL tools: trc -D values ($t)"; cat $O/defs-$t.err; fail=1; fi
 done
-[ $fail -eq 0 ] && echo "ok   tools (trc, tas and tld: $n checks of bad and good input, both targets)" && rm -rf $O
+# kzip: a kernel with the S-mode mark behind the stub, round trip
+# checked by kzip itself; no mark, or a stub over the kernel, refused
+out/tas --target=riscv64 -o $O/kzstub.o os/boot/riscv64/kzstub.tas > $O/kz.err 2>&1 &&
+out/tld --target=riscv64 -b 0x83000000 -e kz_start -o $O/kzstub.elf $O/kzstub.o >> $O/kz.err 2>&1 &&
+out/tld --target=riscv64 -b 0x80000000 -e kz_start -o $O/kzlow.elf $O/kzstub.o >> $O/kz.err 2>&1 ||
+    { echo "FAIL tools: the kzip stub does not build"; cat $O/kz.err; fail=1; }
+printf '        .text\n        .global _start\n_start: J .Lgo\n        .byte 83, 73, 66, 83\n.Lgo:   J .Lgo\n        .data\n        .asciz "trinix version 0.1 (trc, the trinix C compiler) #9 abc1234 x"\n        .zero 9000\n        .asciz "end"\n        .bss\n        .zero 70000\n' > $O/kk.tas
+printf '        .text\n        .global _start\n_start: J _start\n        .word 0\n' > $O/kn.tas
+for k in kk kn; do
+    out/tas --target=riscv64 -o $O/$k.o $O/$k.tas >> $O/kz.err 2>&1 &&
+    out/tld --target=riscv64 -b 0x80000000 -e _start -o $O/$k.elf $O/$k.o >> $O/kz.err 2>&1 ||
+        { echo "FAIL tools: the kzip test kernel $k"; cat $O/kz.err; fail=1; }
+done
+n=$((n + 4))
+out/kzip -o $O/kk.z $O/kzstub.elf $O/kk.elf > $O/kz.out 2>&1 && grep -q 'bytes of kernel in' $O/kz.out &&
+    LC_ALL=C grep -q 'C compiler) #9 abc1234' $O/kk.z ||
+    { echo "FAIL tools: kzip on a small kernel (or no version line in its output)"; cat $O/kz.out; fail=1; }
+out/kzip -o $O/kn.z $O/kzstub.elf $O/kn.elf > $O/kz.out 2>&1
+[ $? -eq 1 ] && grep -q 'KERNEL_SMODE' $O/kz.out || { echo "FAIL tools: kzip took a kernel without KERNEL_SMODE"; cat $O/kz.out; fail=1; }
+out/kzip -o $O/kl.z $O/kzlow.elf $O/kk.elf > $O/kz.out 2>&1
+[ $? -eq 1 ] && grep -q 'overlaps' $O/kz.out || { echo "FAIL tools: kzip took a stub over the kernel"; cat $O/kz.out; fail=1; }
+out/kzip -o $O/kx.z $O/kk.elf $O/kk.elf > $O/kz.out 2>&1
+[ $? -eq 1 ] && grep -q 'kz_payload' $O/kz.out || { echo "FAIL tools: kzip took a stub without kz_payload"; cat $O/kz.out; fail=1; }
+[ $fail -eq 0 ] && echo "ok   tools (trc, tas, tld and kzip: $n checks of bad and good input, both targets)" && rm -rf $O
 exit $fail

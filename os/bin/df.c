@@ -3,6 +3,7 @@
  * a binary machine); -h shows trytes or bytes with k/M suffixes (kT,
  * MT; kB, MB), -i inodes instead of blocks. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/statvfs.h>
 
@@ -30,7 +31,7 @@ static void line(char *fs, char *mnt)
     struct statvfs st;
     char a[32], b[32], c[32];
     if (statvfs(mnt, &st) < 0) { perror(mnt); return; }
-    if (!strcmp(fs, "proc")) { printf("%-12s %9s %9s %9s %5s %s\n", fs, "0", "0", "0", "-", mnt); return; }
+    if (!strcmp(fs, "proc") || !strcmp(fs, "devfs")) { printf("%-12s %9s %9s %9s %5s %s\n", fs, "0", "0", "0", "-", mnt); return; }
     unsigned long total = inodes ? st.f_files : st.f_blocks;
     unsigned long avail = inodes ? st.f_ffree : st.f_bavail;
     unsigned long used = total - avail;
@@ -50,15 +51,29 @@ int main(int argc, char **argv)
     }
     printf("%-12s %9s %9s %9s %5s %s\n", "Filesystem", inodes ? "Inodes" : human ? "Size" : BLKS,
            inodes ? "IUsed" : "Used", inodes ? "IFree" : "Avail", inodes ? "IUse%" : "Use%", "Mounted on");
-    if (paths) {
-        for (i = 1; i < argc; i++) if (argv[i][0] != '-') line(strncmp(argv[i], "/proc", 5) ? "/dev/disk" : "proc", argv[i]);
+    static char devs[16][64], mnts[16][128];
+    int n = 0;
+    FILE *f = fopen("/proc/mounts", "r");
+    char ln[256];
+    while (f && n < 16 && fgets(ln, sizeof ln, f))
+        if (sscanf(ln, "%63s %127s", devs[n], mnts[n]) == 2) n++;
+    if (f) fclose(f);
+    if (!n) { strcpy(devs[0], "/dev/disk"); strcpy(mnts[0], "/"); n = 1; }
+    if (!paths) {
+        for (i = 0; i < n; i++) line(devs[i], mnts[i]);
         return 0;
     }
-    FILE *f = fopen("/proc/mounts", "r");
-    char dev[64], mnt[128], ln[256];
-    if (!f) { line("/dev/disk", "/"); return 0; }
-    while (fgets(ln, sizeof ln, f))
-        if (sscanf(ln, "%s %s", dev, mnt) == 2) line(dev, mnt);
-    fclose(f);
+    for (i = 1; i < argc; i++) {                  /* each path: the mount it is under (the longest match) */
+        if (argv[i][0] == '-') continue;
+        char full[1024], *r = realpath(argv[i], full);
+        int best = -1;
+        size_t bl = 0;
+        for (int k = 0; r && k < n; k++) {
+            size_t ml = strlen(mnts[k]);
+            if (!strncmp(full, mnts[k], ml) && (ml == 1 || full[ml] == '/' || !full[ml]) && ml >= bl) { best = k; bl = ml; }
+        }
+        if (best < 0) { perror(argv[i]); continue; }
+        line(devs[best], argv[i]);
+    }
     return 0;
 }

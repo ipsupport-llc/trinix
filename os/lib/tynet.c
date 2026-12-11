@@ -265,6 +265,14 @@ long ty_slisten(TySock *s, long backlog)
 /* (conn, (host, port)) */
 TyList *ty_saccept(TySock *s)
 {
+    /* an AF_UNIX listener that a socket.socket annotation took (either
+     * family passes as one): accepted as one, its peer as ("", 0) */
+    if (live(s)->family == AF_UNIX) {
+        TyList *p = ty_sacceptu(s);
+        char *empty = nalloc(1);
+        empty[0] = 0;
+        return ty_lit(2, ty_lget(p, 0), (long)ty_lit(2, (long)empty, 0));
+    }
     struct sockaddr_in a;
     socklen_t n = sizeof a;
     ready(live(s), POLLIN);
@@ -278,6 +286,7 @@ long ty_socksend(TySock *s, unsigned char *buf, long n)
 {
     ready(live(s), POLLOUT);
     long r = send((int)s->fd, buf, n, MSG_NOSIGNAL);
+    ty_check_interrupt();                        /* a Ctrl-C (term.interrupts) while it waited */
     if (r < 0) oserr();
     return r;
 }
@@ -286,6 +295,7 @@ long ty_sockrecv(TySock *s, unsigned char *buf, long n)
 {
     ready(live(s), POLLIN);
     long r = recv((int)s->fd, buf, n, 0);
+    ty_check_interrupt();                        /* even when the wait ended as an empty read */
     if (r < 0) oserr();
     if (s->family == AF_UNIX) {                  /* trytes: only bytes may come into a bytes */
         TyBytes b;
