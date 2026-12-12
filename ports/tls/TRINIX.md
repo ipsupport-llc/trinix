@@ -15,10 +15,27 @@ https://...`, and the tool `tlsget`. The CA bundle is third-party data (below).
 - **Key exchange:** X25519 only. A server that wants another group asks
   with a HelloRetryRequest; that ends the handshake with a clear error.
 - **Cipher suites:** TLS_CHACHA20_POLY1305_SHA256 (offered first: the
-  crypto port's ChaCha20 and Poly1305 are the fast ones here) and
-  TLS_AES_128_GCM_SHA256 (the suite every TLS 1.3 server must have).
+  crypto port's ChaCha20 and Poly1305 are the fast ones here),
+  TLS_AES_128_GCM_SHA256 (the suite every TLS 1.3 server must have) and
+  TLS_AES_256_GCM_SHA384 (what OpenSSL servers that keep their own
+  order pick first; SHA-384 then drives the key schedule: the
+  transcript is hashed both ways until the ServerHello names the
+  suite).
   AES-GCM is the port's AES (CTR blocks on trits) plus GHASH in gcm.c:
-  Shoup's 4-bit tables on 32-bit words, shifts by constants only.
+  Shoup's 4-bit tables - on 32-bit words with native shifts on the
+  binary machines, and on trivm as eight 16-bit chunks kept as trits
+  (XOR and the 4-bit shift are one instruction each there, where the
+  word form's divisions and XOR helpers cost 2018M instructions a
+  megabyte; `tlsget -g KB` measures it). On an x86-64 with PCLMULQDQ
+  and SSSE3 the same multiply is one carry-less product a block
+  (ghashx_mult in libc, behind <cpuid.h>), and the port's AES there
+  is AES-NI; the table form stays as the fallback. Where the machine
+  has a crypto engine (crypto(4): the VisionFive 2's), each AES-GCM
+  record goes to /dev/crypto instead, and the client offers the two
+  AES suites first: on the board 32 MB over https came in 1.44 s with
+  AES-128-GCM and 1.55 s with AES-256-GCM (which a Python/OpenSSL
+  server chose by itself), 7.2 s with this code's AES-GCM and 3.8 s
+  with ChaCha20-Poly1305 (2026-12-11, a local server).
 - **Signatures** the client accepts in CertificateVerify:
   ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ed25519,
   rsa_pss_rsae_sha256/384/512; in certificates also RSA PKCS#1 v1.5
@@ -114,8 +131,9 @@ then calls ty_ssl_init() to give urlopen its https hook.
 ## tlsget
 
 ```
-tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]
+tlsget [-k] [-q] [-s chacha|aes|aes256] [-c CAFILE] [-n NAME] HOST PORT [PATH]
 tlsget -t
+tlsget -g KB
 ```
 
 Connects, prints the suite and the handshake's time and user-mode

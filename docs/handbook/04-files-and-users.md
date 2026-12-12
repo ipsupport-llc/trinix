@@ -8,6 +8,7 @@
 | /bin, /sbin, /lib | links to /usr/bin, /usr/sbin, /usr/lib |
 | /usr/src | the sources trinix rebuilds itself from (chapter 7) |
 | /usr/share/doc | the greeting (`welcome`), examples (`examples/`), this handbook (`handbook/`) and the reference (`reference/`) |
+| /usr/share/licenses | trinix's license and NOTICE, and the license of each program by others in the base (and of TriLM, the model trivm can download); a package's is in /pkg/share/licenses, and screen's screen.SOURCE there says where its source is |
 | /etc | the machine's settings: users, rc.conf, the host name. /etc/rc.d and /etc/defaults are links into the base |
 | /home | users' homes; root's is /root |
 | /var | data that changes: /var/www (httpd), /var/db/nn (neural networks' weights), /var/log, /var/run |
@@ -30,7 +31,7 @@ links and permissions. Only the block differs:
 | machine | block | a new disk |
 |---|---|---|
 | trivm | 2187 trytes | 59049 blocks (129 million trytes) |
-| riscv64 | 4096 bytes | 32768 blocks (128 MB) |
+| riscv64 | 4096 bytes | 49152 blocks (192 MB) |
 
 `df` shows how full it is. A bigger disk, the files kept (with the
 emulator stopped; N counts the machine's blocks):
@@ -76,3 +77,13 @@ Files have an owner, a group and the usual rwx permissions (`chmod`,
 
 Accounts without a password log in without one. Set passwords before
 you open ssh to the network.
+
+### Running a command as another user
+
+Install OpenDoas with `pkg install doas` as root. Create a root-owned
+`/etc/doas.conf` with mode 0644 or 0600. For example, the rule
+`permit user as root cmd /bin/id args -u` permits the account named
+`user` to run `doas /bin/id -u`. The user enters their own password.
+To check that rule from the user account, run
+`doas -C /etc/doas.conf /bin/id -u` with a readable configuration.
+See doas(1) and doas.conf(5).

@@ -1,0 +1,70 @@
+"""guestbook.ty - the form-and-redirect example of docs/TRYTON-WEB.md.
+
+A FastCGI responder: GET / shows the entries of /var/db/guestbook.txt
+and a form, POST /sign adds one and redirects back. Serve it with
+
+    httpd -p 80 -d /var/www -F /gb=unix:/var/run/guestbook.sock
+"""
+
+import fcgi
+import os
+import web
+
+DB = "/var/db/guestbook.txt"
+
+web.route("GET", "/", "index")
+web.route("POST", "/sign", "sign")
+
+PAGE = """<html><body>
+<h1>guestbook</h1>
+<form method="post" action="sign">
+<p><input name="who" size="20"> <input name="note" size="40"></p>
+<p><input type="submit" value="sign"></p>
+</form>
+{entries}
+</body></html>"""
+
+
+def index() -> None:
+    rows = ""
+    try:
+        for line in open(DB).read().split("\n"):
+            if line:
+                f2 = line.split("\t", 1)
+                if len(f2) == 2:
+                    who, note = f2[0], f2[1]
+                else:
+                    continue
+                rows += "<p><b>" + web.escape(who) + "</b>: " + \
+                        web.escape(note) + "</p>\n"
+    except OSError:
+        pass
+    web.html(web.tpl(PAGE, {"entries": rows}))
+
+
+def dispatch(name: str) -> None:
+    if name == "index":
+        index()
+    elif name == "sign":
+        who = web.form("who").replace("\t", " ").replace("\n", " ")
+        note = web.form("note").replace("\t", " ").replace("\n", " ")
+        if who and note:
+            f = open(DB, "a")
+            f.write(who + "\t" + note + "\n")
+            f.close()
+        web.redirect(".")              # back to the form
+    else:
+        web.notfound()
+
+
+srv = fcgi.listen("unix:/var/run/guestbook.sock")
+while True:
+    c = fcgi.accept(srv)
+    if web.begin(c):
+        try:
+            dispatch(web.dispatch())
+        except Exception as e:
+            web.fail(e)
+        web.finish(c)
+    else:
+        c.close()

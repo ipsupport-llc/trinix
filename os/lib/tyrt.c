@@ -6,6 +6,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <tryton.h>
+#include <tytext.h>
+#include "typrint.h"
 
 /* every block here is text: never scanned by the collector */
 static void *ty_alloc(long n) { return ty_gcleaf(n); }
@@ -132,17 +134,21 @@ static void srepr_to(Sb *b, char *s)
     long q = '\'';
     if (strchr(s, '\'') && !strchr(s, '"')) q = '"';
     sb_addc(b, q);
-    for (; *s; s++) {
-        long c = (unsigned char)*s;
+    for (; *s; s += ty_textwidth(s)) {
+        long c = ty_textpoint(s);
         if (c == q || c == '\\') { sb_addc(b, '\\'); sb_addc(b, c); }
         else if (c == '\n') sb_add(b, "\\n");
         else if (c == '\t') sb_add(b, "\\t");
         else if (c == '\r') sb_add(b, "\\r");
-        else if (c < 32 || c == 127 || (c >= 128 && c < 160)) {
-            char h[5];
-            h[0] = '\\'; h[1] = 'x'; h[2] = "0123456789abcdef"[c / 16]; h[3] = "0123456789abcdef"[c % 16]; h[4] = 0;
+        else if (!ty_printable(c)) {
+            char h[11];
+            long n = c < 256 ? 2 : c < 65536 ? 4 : 8;
+            h[0] = '\\';
+            h[1] = n == 2 ? 'x' : n == 4 ? 'u' : 'U';
+            h[n + 2] = 0;
+            for (long i = n + 1; i >= 2; i--, c /= 16) h[i] = "0123456789abcdef"[c % 16];
             sb_add(b, h);
-        } else sb_addc(b, c);
+        } else sb_addn(b, s, ty_textwidth(s));
     }
     sb_addc(b, q);
 }
@@ -241,7 +247,17 @@ long ty_minmax(long a, long b, char *tc, long max)
 }
 
 /* ---- str ---- */
-long ty_slen(char *s) { return strlen(s); }
+#ifndef __trivm__
+long ty_textcount(const char *s, long n)
+{
+    long count = n;
+    for (long i = 0; i < n; i++)
+        if (((unsigned char)s[i] & 0xc0) == 0x80) count--;
+    return count;
+}
+#endif
+
+long ty_slen(char *s) { return ty_textcount(s, strlen(s)); }
 long ty_strue(char *s) { return *s != 0; }
 
 static char *snew(char *s, long n)
@@ -283,19 +299,28 @@ char *ty_srep(char *s, long n)
     return sb_done(&b);
 }
 
+#ifdef __trivm__
 static char chr1[256][2];
+#else
+static char chr1[128][2];
+#endif
 
 char *ty_chr(long c)
 {
     if (c < 0 || c > 0x10ffff) ty_fail("ValueError", "chr() arg not in range(0x110000)");
-    if (c < 1 || c > 9841) ty_fatal("ValueError", c ? "chr() arg not in range (a tryte holds 1..9841)" : "chr(0): NUL is not in Tryton v1 strings");
-    if (c < 256) {
+    if (!c) ty_fatal("ValueError", "chr(0): NUL is not in Tryton v1 strings");
+#ifdef __trivm__
+    if (c > 9841) ty_fatal("ValueError", "chr() arg not in range (a tryte holds 1..9841)");
+#else
+    if (c >= 0xd800 && c < 0xe000) ty_fatal("ValueError", "chr(): a surrogate is not a Unicode scalar value");
+#endif
+    if (c < (long)(sizeof chr1 / sizeof chr1[0])) {
         chr1[c][0] = (char)c;
         return chr1[c];
     }
-    char t[1];
-    t[0] = (char)c;
-    return snew(t, 1);
+    char t[4];
+    long n = ty_textput(t, c);
+    return snew(t, n);
 }
 
 long ty_index_of(long i, long n, char *what)
@@ -305,10 +330,41 @@ long ty_index_of(long i, long n, char *what)
     return i;
 }
 
+/* s points to the start of a code point, and i counts code points. */
+static char *advance(char *s, long i)
+{
+#ifdef __trivm__
+    return s + i;
+#else
+    while (i > 0 && *s) {
+        if ((unsigned char)*s < 0x80) s++;
+        else s += ty_textwidth(s);
+        i--;
+    }
+    return s;
+#endif
+}
+
+#ifndef __trivm__
+char *ty_snext(char *s, long *offset)
+{
+    s += *offset;
+    *offset += ty_textwidth(s);
+    return ty_chr(ty_textpoint(s));
+}
+#endif
+
 char *ty_sindex(char *s, long i)
 {
+#ifdef __trivm__
     i = ty_index_of(i, strlen(s), "string index out of range");
     return ty_chr((unsigned char)s[i]);
+#else
+    if (i < 0) i = ty_index_of(i, ty_slen(s), "string index out of range");
+    char *p = advance(s, i);
+    if (!*p) ty_fail("IndexError", "string index out of range");
+    return ty_chr(ty_textpoint(p));
+#endif
 }
 
 /* Python's slice.indices(): has bit 1 lo, 2 hi, 4 step. Returns the
@@ -331,7 +387,25 @@ long ty_slice_ix(long n, long *lo, long hi, long *step, long has)
 
 char *ty_sslice(char *s, long lo, long hi, long step, long has)
 {
-    long k = ty_slice_ix(strlen(s), &lo, hi, &step, has);
+    long n = strlen(s);
+    long len = ty_textcount(s, n);
+    long k = ty_slice_ix(len, &lo, hi, &step, has);
+    if (!k) return "";
+#ifndef __trivm__
+    if (len != n) {
+        char *p = advance(s, lo);
+        if (step == 1) return snew(p, advance(p, k) - p);
+        Sb b;
+        b.s = 0; b.n = b.cap = 0;
+        for (long i = 0; i < k; i++) {
+            sb_addn(&b, p, ty_textwidth(p));
+            if (i + 1 == k) break;
+            if (step > 0) p = advance(p, step);
+            else for (long j = 0; j > step; j--) p = ty_textprev(p);
+        }
+        return sb_done(&b);
+    }
+#endif
     char *p = ty_alloc(k + 1);
     for (long i = 0; i < k; i++) p[i] = s[lo + i * step];
     p[k] = 0;
@@ -340,34 +414,65 @@ char *ty_sslice(char *s, long lo, long hi, long step, long has)
 
 long ty_ord(char *s)
 {
-    if (!s[0] || s[1]) {
+    if (!s[0] || s[ty_textwidth(s)]) {
         Sb b;
         b.s = 0; b.n = b.cap = 0;
         sb_add(&b, "ord() expected a character, but string of length ");
-        sb_add(&b, ty_itoa(strlen(s)));
+        sb_add(&b, ty_itoa(ty_slen(s)));
         sb_add(&b, " found");
         ty_fail("TypeError", b.s);
     }
-    return (unsigned char)s[0];
+    return ty_textpoint(s);
 }
+
+long ty_scontains(char *s, char *sub) { return strstr(s, sub) != 0; }
 
 long ty_sfind(char *s, char *sub)
 {
     char *p = strstr(s, sub);
-    return p ? p - s : -1;
+    return p ? ty_textcount(s, p - s) : -1;
 }
 
-long ty_sindexof(char *s, char *sub)
+/* str.find/index/count with optional code point bounds. An out-of-range
+ * positive start stays out of range even for an empty needle. */
+long ty_ssearch(char *s, char *sub, long lo, long hi, long has, long mode)
 {
-    char *p = strstr(s, sub);
-    if (!p) ty_fail("ValueError", "substring not found");
-    return p - s;
+    long found = -1, count = 0;
+    if (!has && mode != 2) found = ty_sfind(s, sub);
+    else {
+        long len = ty_slen(s);
+        if (!(has & 2) || hi > len) hi = len;
+        if (hi < 0) { hi += len; if (hi < 0) hi = 0; }
+        if (lo < 0) { lo += len; if (lo < 0) lo = 0; }
+        if (lo <= hi) {
+            if (!*sub) {
+                found = lo;
+                count = hi - lo + 1;
+            } else {
+                char *start = advance(s, lo);
+                char *end = advance(start, hi - lo);
+                long m = strlen(sub);
+                for (char *p = start; end - p >= m;) {
+                    p = strstr(p, sub);
+                    if (!p || end - p < m) break;
+                    if (mode != 2) { found = lo + ty_textcount(start, p - start); break; }
+                    count++;
+                    p += m;
+                }
+            }
+        }
+    }
+    if (mode == 2) return count;
+    if (mode == 1 && found < 0) ty_fail("ValueError", "substring not found");
+    return found;
 }
+
+long ty_sindexof(char *s, char *sub) { return ty_ssearch(s, sub, 0, 0, 0, 1); }
 
 TyList *ty_slist(char *s)
 {
-    TyList *l = ty_lnew(strlen(s));
-    for (; *s; s++) ty_lappend(l, (long)ty_chr((unsigned char)*s));
+    TyList *l = ty_lnew(ty_slen(s));
+    for (; *s; s += ty_textwidth(s)) ty_lappend(l, (long)ty_chr(ty_textpoint(s)));
     return l;
 }
 
@@ -404,19 +509,19 @@ char *ty_sjoin(char *sep, TyList *xs)
     return sb_done(&b);
 }
 
-/* Python's white space (str.isspace) up to code point 9841 */
+/* Python's white space (str.isspace). */
 static long isws(long c)
 {
     if (c < 128) return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31);
     return c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 ||
-           c == 0x2029 || c == 0x202f || c == 0x205f;
+           c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
 }
 
 /* case and the is... tests know ASCII only: fail loudly beyond it */
 static void ascii_only(char *s, char *what)
 {
-    for (; *s; s++)
-        if ((unsigned char)*s >= 128 && !isws((unsigned char)*s)) {
+    for (; *s; s += ty_textwidth(s))
+        if (ty_textpoint(s) >= 128 && !isws(ty_textpoint(s))) {
             Sb b;
             b.s = 0; b.n = b.cap = 0;
             sb_add(&b, what);
@@ -425,15 +530,22 @@ static void ascii_only(char *s, char *what)
         }
 }
 
-TyList *ty_ssplit(char *s, char *sep)
+TyList *ty_ssplit(char *s, char *sep) { return ty_ssplitn(s, sep, -1); }
+
+/* str.split(sep, maxsplit): at most max cuts (max < 0: all), as Python:
+ * by white space the rest after the last cut keeps its trailing spaces */
+TyList *ty_ssplitn(char *s, char *sep, long max)
 {
     TyList *l = ty_lnew(0);
+    long cuts = 0;
     if (!sep) {
         for (;;) {
-            while (isws(*s)) s++;
+            while (*s && isws(ty_textpoint(s))) s += ty_textwidth(s);
             if (!*s) return l;
+            if (max >= 0 && cuts == max) { ty_lappend(l, (long)snew(s, strlen(s))); return l; }
+            cuts++;
             char *e = s;
-            while (*e && !isws(*e)) e++;
+            while (*e && !isws(ty_textpoint(e))) e += ty_textwidth(e);
             ty_lappend(l, (long)snew(s, e - s));
             s = e;
         }
@@ -441,8 +553,9 @@ TyList *ty_ssplit(char *s, char *sep)
     long m = strlen(sep);
     if (!m) ty_fail("ValueError", "empty separator");
     for (;;) {
-        char *e = strstr(s, sep);
+        char *e = max >= 0 && cuts == max ? 0 : strstr(s, sep);
         if (!e) { ty_lappend(l, (long)snew(s, strlen(s))); return l; }
+        cuts++;
         ty_lappend(l, (long)snew(s, e - s));
         s = e + m;
     }
@@ -450,10 +563,14 @@ TyList *ty_ssplit(char *s, char *sep)
 
 char *ty_sstrip(char *s, long how)
 {
-    long n = strlen(s);
-    if (how & 1) while (n && isws(*s)) { s++; n--; }
-    if (how & 2) while (n && isws(s[n - 1])) n--;
-    return snew(s, n);
+    char *end = s + strlen(s);
+    if (how & 1) while (s < end && isws(ty_textpoint(s))) s += ty_textwidth(s);
+    if (how & 2) while (s < end) {
+        char *last = ty_textprev(end);
+        if (!isws(ty_textpoint(last))) break;
+        end = last;
+    }
+    return snew(s, end - s);
 }
 
 char *ty_scase(char *s, long upper)
@@ -483,7 +600,10 @@ char *ty_sreplace(char *s, char *old, char *new_)
     b.s = 0; b.n = b.cap = 0;
     if (!m) {
         sb_add(&b, new_);
-        for (; *s; s++) { sb_addc(&b, (unsigned char)*s); sb_add(&b, new_); }
+        for (; *s; s += ty_textwidth(s)) {
+            sb_addn(&b, s, ty_textwidth(s));
+            sb_add(&b, new_);
+        }
         return sb_done(&b);
     }
     for (;;) {
@@ -499,8 +619,8 @@ long ty_sis(char *s, long kind)
 {
     if (kind != 2) ascii_only(s, kind ? "isalpha()" : "isdigit()");
     if (!*s) return 0;
-    for (; *s; s++) {
-        long c = (unsigned char)*s;
+    for (; *s; s += ty_textwidth(s)) {
+        long c = ty_textpoint(s);
         if (kind == 0 && !(c >= '0' && c <= '9')) return 0;
         if (kind == 1 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return 0;
         if (kind == 2 && !isws(c)) return 0;

@@ -3,13 +3,18 @@
 ; 8-aligned; the psABI wants 16 at a call.
         .text
         .global _start
-        .extern main, exit, environ
-_start: LD    a0, 0(sp)             ; argc
-        LD    a1, 8(sp)             ; argv
-        LD    a2, 16(sp)            ; envp
+        .extern main, exit, environ, __init_progname
+_start: LD    s1, 0(sp)             ; argc
+        LD    s2, 8(sp)             ; argv
+        LD    s3, 16(sp)            ; envp
+        LD    a0, 0(s2)             ; argv[0]
+        ANDI  sp, sp, -16
+        CALL  __init_progname
+        MV    a0, s1
+        MV    a1, s2
+        MV    a2, s3
         LA    t0, environ
         SD    a2, 0(t0)
-        ANDI  sp, sp, -16
         LI    s0, 0
         CALL  main
         CALL  exit

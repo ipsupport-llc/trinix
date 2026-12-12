@@ -1,3 +1,3 @@
-# error: Tryton v1 has the modules
+# error: No module named 'csv' (searched: tests/ty/reject/csv.ty, tests/ty/reject/csv.py, /usr/share/tryton/csv.ty, /usr/share/tryton/csv.py)
 import csv
 print(csv.QUOTE_ALL)

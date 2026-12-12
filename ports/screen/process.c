@@ -28,6 +28,8 @@
  *
  ****************************************************************
  */
+/* trinix: modified for trinix, 2026-11-29: a use of w_FontE fenced by
+ * ENCODINGS; marked with trinix: (ports/screen/TRINIX.md). */
 
 #include "config.h"
 

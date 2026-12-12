@@ -95,7 +95,8 @@ static int c_big(void)                   /* past the first frame of the table, a
     if (dup2(0, 1200) >= 0 || errno != EBADF) return 3;
     if (fcntl(0, F_DUPFD, 1200) >= 0 || errno != EINVAL) return 4;
     close(1000);
-    if (fcntl(0, F_DUPFD, 999) != 1000) return 5;
+    /* Poll below needs a readable file even with no console input. */
+    if (fcntl(999, F_DUPFD, 999) != 1000) return 5;
     close(1100);                              /* room for the directory */
     DIR *d = opendir("/proc/self/fd");
     struct dirent *e;
@@ -154,7 +155,7 @@ static int tcp_listen(int port, int backlog)
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
+    sa.sin_port = htons((in_port_t)port);
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (s < 0 || bind(s, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(s, backlog) < 0) return -1;
     return s;
@@ -166,8 +167,8 @@ static int tcp_connect(int port, int nonblock)
     int s = socket(AF_INET, SOCK_STREAM | (nonblock ? SOCK_NONBLOCK : 0), 0);
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
-    sa.sin_addr.s_addr = INADDR_LOOPBACK;
+    sa.sin_port = htons((in_port_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (s < 0) return -1;
     if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0 && !(nonblock && errno == EINPROGRESS)) { close(s); return -1; }
     return s;
@@ -188,6 +189,7 @@ static void t_tcp(void)
     check(l >= 0, "listen");
     for (int i = 0; i < NC; i++) if ((c[i] = tcp_connect(7101, 0)) >= 0) n++;
     for (int i = 0; i < NC; i++) a[i] = accept(l, 0, 0);
+    long limit = sysget("/proc/sys/net/inet4/tcp/max_conns");
     long conns = sysget("/proc/sys/net/inet4/tcp/conns");
     for (int i = 0; i < NC; i++) {
         char ch = (char)('A' + i % 26), back = 0;
@@ -201,13 +203,13 @@ static void t_tcp(void)
     int s = socket(AF_INET, SOCK_STREAM, 0);
     check(s < 0 && errno == ENOBUFS, "net.inet4.tcp.max_conns refuses one more");
     if (s >= 0) close(s);
-    sysset("/proc/sys/net/inet4/tcp/max_conns", 256);
+    sysset("/proc/sys/net/inet4/tcp/max_conns", limit);
     for (int i = 0; i < NC; i++) { close(c[i]); close(a[i]); }
     close(l);
 
     /* net.core.somaxconn caps the backlog: two get in, the third waits */
     long old = sysget("/proc/sys/net/core/somaxconn");
-    check(old == 128, "net.core.somaxconn is 128");
+    check(old == 512, "net.core.somaxconn is 512");
     sysset("/proc/sys/net/core/somaxconn", 2);
     l = tcp_listen(7102, 100);
     int l2 = tcp_listen(7103, 5);
@@ -227,13 +229,19 @@ static void t_tcp(void)
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "show")) return soft() != atol(argv[2]);
-    check(soft() == 256 && hard() == 4096, "default RLIMIT_NOFILE 256 / 4096");
+#ifdef __trivm__
+    long initial = 4096;
+#else
+    long initial = 65536;
+#endif
+    check(soft() == 256 && hard() == initial, "default RLIMIT_NOFILE");
     check(sysconf(_SC_OPEN_MAX) == 256 && getdtablesize() == 256, "sysconf and getdtablesize follow it");
-    char line[200];
+    char line[200], expected[200];
+    snprintf(expected, sizeof expected, "Max open files            256                  %-21ldfiles     \n", initial);
     int found = 0;
     FILE *f = fopen("/proc/self/limits", "r");
     while (f && fgets(line, sizeof line, f))
-        if (!strcmp(line, "Max open files            256                  4096                 files     \n")) found = 1;
+        if (!strcmp(line, expected)) found = 1;
     if (f) fclose(f);
     check(found, "/proc/self/limits");
     check(in_child(c_emfile) == 0, "EMFILE at the soft limit (fd 255)");
@@ -245,9 +253,10 @@ int main(int argc, char **argv)
     check(dup2(nul, 15) < 0 && errno == EBADF, "dup2 to a fd at or above the soft limit: EBADF");
     close(20);
     close(nul);
-    check(setnofile(256, 5000) < 0 && errno == EPERM, "the hard limit stops at fs.nr_open");
+    check(sysset("/proc/sys/fs/nr_open", 4096) == 0 && setnofile(256, 5000) < 0 && errno == EPERM,
+          "the hard limit stops at fs.nr_open");
     check(sysset("/proc/sys/fs/nr_open", 8000) == 0 && setnofile(256, 5000) == 0, "fs.nr_open raised");
-    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 4096) == 0, "restored");
+    check(setnofile(256, 4096) == 0 && sysset("/proc/sys/fs/nr_open", 65536) == 0, "restored (65536 by default)");
     setnofile(100, 4096);
     check(in_child(c_fork) == 0, "fork inherits the limits");
     fflush(stdout);

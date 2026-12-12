@@ -45,6 +45,8 @@ unset IFS
 v=src/bin/sh.c
 printf '%s\n' "${v#*/}" "${v##*/}" "${v%.*}" "${v%%/*}"
 printf 'nested <%s>\n' "$(printf %s ')')"
+printf 'octal <\101\102\60> <%b> <%b>\n' 'x\0101y\ty' 'r\\s'
+printf '<%b>' 'kept\cdropped'; printf ' format \\\n'
 
 "$sh_under_test" -ec 'false && true; ! true; echo survived'
 "$sh_under_test" -ec '{ false && true; }; echo brace-survived'
@@ -108,3 +110,7 @@ echo "readonly-prefix-status=$?"
 "$sh_under_test" -c 'set -u; echo "bang=$!"' 2>/dev/null
 echo "unset-bang-status=$?"
 "$sh_under_test" -c 'echo "bang-default=${!:-none}"'
+"$sh_under_test" -c '(exit 3) & p=$!; set -m; sleep 1; wait $p; echo "wait-before-m=$?"' 2>/dev/null
+# an empty case item: POSIX's compound_list is optional before ;; and esac
+for v in a b c; do case $v in a) ;; b) echo "empty-case-b";; c)
+esac; done; echo "empty-case=$?"

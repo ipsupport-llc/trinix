@@ -215,7 +215,7 @@ tools/tfscore.h). A binary machine would use OpenSBI plus QEMU
 | tlm.c | 345 | c | `__tshl`, `__text`, `__tdot` (32, 156-170, 192) plus tlm_s.tas. Fixed point in powers of 3. A fallback is possible; the "same integers as the host" test still holds. |
 | tlmtok.c | 256 | b | Code points up to 9841 (13, 242). Weight rows in 729-word blocks (65). |
 | tbytes.c | 133 | b | The byte view, `#pragma trc byte_char` (2). On a byte machine it is the identity (`#ifndef __trivm__`). |
-| posix.c | 788 | b | st_blksize 2187 and st_blocks (55-56). sysconf PAGESIZE 2187 and ARG_MAX 19683 (205-206). NAME_MAX 23 (491). |
+| posix.c | 788 | b | st_blksize 2187 and st_blocks (55-56). sysconf PAGESIZE 2187 and ARG_MAX 19683 (205-206). NAME_MAX 255 (491). |
 | socket.c | 357 | b | The resolver assembles bytes from plain `char` (222-239). `htons` and friends are the identity, and addresses are `long` (include/netinet/in.h:7, 27). |
 | scanf.c | 255 | b | A `char` is a whole tryte (28). `[set]` handles characters above 255 separately (53-69). |
 | unix2.c | 265 | b | select's fd_set holds one tryte per fd (include/sys/select.h:3). |
@@ -263,7 +263,7 @@ About 130 lines would change in all. Details:
 
 - **Network ABI.** These programs read `*(long *)h->h_addr` and keep
   ports in host order, because trinix's htons is the identity: ping.c:50,
-  wget.c:50, nc.c:76, httpd.c:159. Moving to standard headers means
+  wget.c:50, nc.c:76, and the original httpd client. Moving to standard headers means
   htons and memcpy there.
 - **qsort comparators.** trinix declares `int (*)(void *, void *)`
   (stdlib.h:36). top.c:207 and sh/edit.c:371 pass `const void *`. This
@@ -271,7 +271,7 @@ About 130 lines would change in all. Details:
 - **Code points in `char`.**
   - scantest.c:60: `"\x43f"`, a clang error.
   - ttyinfo.c:76, 78, 141.
-  - httpd.c:127 decides "trytes or bytes" with `c < 0 || c > 255`.
+  - os/bin/httpd/static.c checks for trytes outside the byte range.
   - sh edit.c, the line editor (395-400, 530-536): insert, erase and
     cursor moves are per char.
   - sh expand.c:147: `${#v}` is strlen.

@@ -101,10 +101,17 @@ static Node *fstr_parts(char *s, int raw, int ln, Node **tail)
             f->a = parse_expr_src(e, ln);
             if (s[j] == '!') {
                 if (s[j + 1] == 'r') f->n = 1;
-                else if (s[j + 1] != 's') err(ln, "f-string conversion !%s is not in Tryton v1", "a");
+                else if (s[j + 1] == 's') f->n = 2;
+                else err(ln, "f-string conversions are !s and !r%s", "");
                 j += 2;
             }
-            if (s[j] == ':') err(ln, "f-string format specs are not in Tryton v1%s", "");
+            if (s[j] == ':') {
+                long start = ++j;
+                while (j < n && s[j] != '}' && s[j] != '{') j++;
+                if (j == n || s[j] != '}') err(ln, "f-string needs a literal format specification%s", "");
+                f->s = xalloc(j - start + 1);
+                unescape(s + start, j - start, f->s, raw, ln);
+            }
             if (s[j] != '}') err(ln, "f-string: expecting '}'%s", "");
             if (*tail) (*tail)->next = f; else head = f;
             *tail = f;
@@ -139,6 +146,9 @@ Node *parse_expr_src(char *src, int ln)
 }
 
 /* ---- expressions ---- */
+static Node *or_test(void);
+static Node *comprehension(Node *e, int ln, int kind);
+
 static Node *atom(void)
 {
     Tok *t = p_cur();
@@ -199,7 +209,11 @@ static Node *atom(void)
     if (p_accept("(")) {
         if (p_accept(")")) err(ln, "empty tuples are not in Tryton v1%s", "");
         Node *e = p_test();
-        if (p_iskw("for")) err(ln, "generator expressions are not in Tryton v1%s", "");
+        if (p_iskw("for")) {
+            n = comprehension(e, ln, C_GEN);
+            p_expect(")");
+            return n;
+        }
         if (p_isop(",")) {
             Node *tl = e;
             n = mknode(N_TUPLE, ln);
@@ -220,7 +234,12 @@ static Node *atom(void)
         Node *tl = 0;
         while (!p_isop("]")) {
             Node *e = p_test();
-            if (p_iskw("for")) err(ln, "list comprehensions are not in Tryton v1%s", "");
+            if (p_iskw("for")) {
+                if (tl) err(ln, "bad list comprehension%s", "");
+                n = comprehension(e, ln, C_LIST);
+                p_expect("]");
+                return n;
+            }
             if (tl) tl->next = e; else n->a = e;
             tl = e;
             if (!p_accept(",")) break;
@@ -243,7 +262,12 @@ static Node *atom(void)
                 pr->b = p_test();
                 e = pr;
             }
-            if (p_iskw("for")) err(ln, "dict and set comprehensions are not in Tryton v1%s", "");
+            if (p_iskw("for")) {
+                if (tl) err(ln, "bad dict or set comprehension%s", "");
+                n = comprehension(e, ln, n->k == N_SET ? C_SET : C_DICT);
+                p_expect("}");
+                return n;
+            }
             if (tl) tl->next = e; else n->a = e;
             tl = e;
             if (!p_accept(",")) break;
@@ -274,7 +298,7 @@ static Node *primary(void)
                     e->a = p_test();
                 } else {
                     e = p_test();
-                    if (p_iskw("for")) err(ln, "generator expressions are not in Tryton v1%s", "");
+                    if (p_iskw("for")) e = comprehension(e, ln, C_GEN);
                 }
                 if (tl) tl->next = e; else c->b = e;
                 tl = e;
@@ -435,6 +459,50 @@ static Node *or_test(void)
         b->b = and_test();
         n = b;
     }
+    return n;
+}
+
+/* the target of a comprehension's for: a name, or names as a tuple */
+static Node *comp_target(int ln)
+{
+    Node *e = p_expr_bor();
+    if (!p_isop(",")) return e;
+    Node *t = mknode(N_TUPLE, ln), *tl = e;
+    t->a = e;
+    while (p_accept(",") && !p_iskw("in")) {
+        tl->next = p_expr_bor();
+        tl = tl->next;
+    }
+    return t;
+}
+
+/* e for x in xs if c for y in ys ...: the clauses are a linked list.
+ * Their expressions are test_nocond in Python's grammar (or_test here):
+ * a conditional expression needs parentheses, so the 'if' that starts a
+ * filter is never taken for one. */
+static Node *comprehension(Node *e, int ln, int kind)
+{
+    Node *n = mknode(N_COMP, ln), *tl = 0;
+    int nf = 0;
+    n->a = e;
+    n->n = kind;
+    while (p_iskw("for") || p_iskw("if")) {
+        Node *c;
+        if (p_accept("for")) {
+            c = mknode(N_CFOR, p_line());
+            c->a = comp_target(c->line);
+            p_expect("in");
+            c->b = or_test();
+            nf++;
+        } else {
+            p_pos++;
+            c = mknode(N_CIF, p_line());
+            c->a = or_test();
+        }
+        if (tl) tl->next = c; else n->b = c;
+        tl = c;
+    }
+    if (!nf) err(ln, "a comprehension needs a 'for' clause%s", "");
     return n;
 }
 

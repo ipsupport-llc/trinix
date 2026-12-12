@@ -1,0 +1,31 @@
+# trinix build of jq 1.8.2 (TRINIX.md): jq from src/main.c, the rest
+# of src/ and decNumber in libport.a, without oniguruma. configure is
+# not run: config.h is written by hand and each of its defines becomes
+# a -D. src/builtin.inc (the builtins written in jq, src/builtin.jq) and
+# src/config_opts.inc are made at build time, as upstream's Makefile.am
+# makes them. compat.c is trinix's (UTF-8 and trytes on trivm).
+jq_PROGS = jq
+jq_MAN = jq.1.prebuilt
+jq_LIBSRC = $(filter-out src/main.c,$(patsubst ports/jq/%,%,$(wildcard ports/jq/src/*.c))) \
+	vendor/decNumber/decContext.c vendor/decNumber/decNumber.c compat.c
+# IEEE_8087 (configure's AC_C_BIGENDIAN): riscv64 and x86_64 are little
+# endian; trivm has no IEEE doubles and no dtoa (TRINIX.md)
+JQ_DEFS = $(shell sed -n 's/^\#define \([A-Za-z0-9_]*\) 1$$/-D\1/p' ports/jq/config.h) \
+	$(if $(filter-out trivm,$(MACHINE)),-DIEEE_8087)
+$(OSO)/ports/jq/%.tas: TRC += -I ports/jq -I ports/jq/vendor -I $(OSO)/ports/jq $(JQ_DEFS)
+JQ_TAS = $(patsubst %.c,$(OSO)/ports/jq/%.tas,$(jq_LIBSRC) src/main.c)
+$(JQ_TAS): ports/jq/config.h ports/jq/Makefile.trinix $(wildcard ports/jq/vendor/decNumber/*.h)
+$(OSO)/ports/jq/src/builtin.tas: $(OSO)/ports/jq/src/builtin.inc
+$(OSO)/ports/jq/src/main.tas: $(OSO)/ports/jq/src/config_opts.inc
+# upstream's recipe (Makefile.am): the bytes of builtin.jq as octal
+# constants for a char array
+$(OSO)/ports/jq/src/builtin.inc: ports/jq/src/builtin.jq
+	@mkdir -p $(dir $@)
+	od -v -A n -t o1 -- $< | sed -e 's/$$/ /' -e 's/\([0123456789]\) /\1, /g' \
+	    -e 's/ $$//' -e 's/ 0/  0/g' -e 's/ \([123456789]\)/ 0\1/g' > $@
+$(OSO)/ports/jq/src/config_opts.inc: ports/jq/Makefile.trinix
+	@mkdir -p $(dir $@)
+	echo '#define JQ_CONFIG "trinix: no configure (ports/jq/config.h), without oniguruma"' > $@
+# the program is src/main.c, not jq.c: an explicit link
+$(OSO)/ports/jq/jq.$(X): $(OSO)/ports/jq/src/main.o $(OSO)/ports/jq/libport.a $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
+	$(TLD) $(PROG_LDFLAGS) -o $@ $(OSO)/lib/crt0.o $< $(OSO)/ports/jq/libport.a $(OSO)/lib/libc.a

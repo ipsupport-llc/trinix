@@ -11,6 +11,12 @@ a.close()
 print(b.recv(16))
 b.close()
 
+def takes(s: socket.socket) -> str:
+    """socket.socket in an annotation names a unix socket too"""
+    s.settimeout(5)
+    return "passed"
+
+
 # a server at a path in the file system
 P = "usock.sock"
 if os.path.exists(P):
@@ -27,6 +33,7 @@ cli.sendall(b"hello over a unix socket")
 print(conn.recv(64))
 conn.sendall(b"reply")
 print(cli.recv(64))
+print(takes(cli))
 cli.close()
 print(conn.recv(64))
 conn.close()
@@ -75,3 +82,25 @@ for line in r:
     print(repr(line))
 r.close()
 y.close()
+
+# a unix listener through a socket.socket annotation: accept still works
+def serve_one(s: socket.socket) -> bytes:
+    c, peer = s.accept()
+    d = c.recv(16)
+    c.close()
+    return d
+
+
+Q = "usock.typed"
+if os.path.exists(Q):
+    os.remove(Q)
+srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv2.bind(Q)
+srv2.listen(1)
+cli2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+cli2.connect(Q)
+cli2.sendall(b"typed")
+print(serve_one(srv2))
+cli2.close()
+srv2.close()
+os.remove(Q)

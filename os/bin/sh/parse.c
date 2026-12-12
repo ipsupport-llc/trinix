@@ -253,7 +253,9 @@ static struct node *case_clause(void)
         }
         if (L->tok != T_RPAR) { syntax(); return n; }
         lex_next(L);
-        ci->body = list(0);
+        skip_nl();
+        /* an empty item ("pat) ;;", POSIX's compound_list is optional there) */
+        ci->body = L->tok == T_DSEMI || word_is("esac") ? 0 : list(0);
         *tail = ci;
         tail = &ci->next;
         skip_nl();

@@ -1,29 +1,54 @@
 /* tty.c - terminals: the line discipline, the console, sessions.
  *
  * ttys[0] is the console (the CON_IN/CON_OUT registers); ttys[1..NPTY]
- * are the pseudo-terminals of pty.c. Every one has the same line
+ * are the pseudo-terminals of pty.c; ttys[NPTY + 1..] the terminals on a
+ * screen (vt.c, /dev/ttyvN), whose output goes to the emulator and whose
+ * input a keyboard pushes in. Every one has the same line
  * discipline: in canonical mode (ICANON) characters are edited in a
  * line buffer with echo and a finished line moves to the read queue;
  * ^D ends input, ^U kills the line, ^W a word. Raw mode puts characters
  * straight in the queue; reads follow VMIN/VTIME. With ISIG, ^C and ^\
  * signal the foreground process group. Flags are Linux termios values
  * (layout in <termios.h>). A pty's output goes through OPOST/ONLCR into
- * a ring the master reads; the console writes characters as they are.
+ * a ring the master reads; the console writes characters as they are,
+ * and the machine turns a newline into CR LF for the host's terminal
+ * while OPOST and ONLCR are on (CON_MODE, docs/ISA.md): with ONLCR off a
+ * newline only moves down a line, which screen's cursor motion needs.
  *
  * Sessions: setsid() (sysproc.c) leaves the controlling terminal; a
  * session leader that opens a pty slave (without O_NOCTTY) or uses
  * TIOCSCTTY gets it as its controlling terminal, which /dev/tty then
  * means. Every process starts on the console (ctty 0, session 0).
+ *
+ * Job control (POSIX 11.1.4): ^Z (VSUSP) sends SIGTSTP to the
+ * foreground group; a background group that reads its terminal gets
+ * SIGTTIN, one that writes with TOSTOP, sets the modes or the
+ * foreground group gets SIGTTOU (tty_bg).
  */
 #include "kernel.h"
 
-struct tty ttys[NPTY + 1];
+#ifndef arch_kbd_ioctl
+#define arch_kbd_ioctl(req, va) ((void)(req), (void)(va), -ENOTTY)   /* no USB keyboards */
+#endif
+
+struct tty ttys[NPTY + 1 + NVT];
+
+/* the screen terminal t is, or -1 */
+static int vt_of(struct tty *t)
+{
+    long i = t - ttys - (NPTY + 1);
+    return i >= 0 && i < NVT ? (int)i : -1;
+}
+
+/* written straight through, without a ring: the console and a screen */
+static int direct(struct tty *t) { return t == &ttys[0] || vt_of(t) >= 0; }
 
 /* termios bits (binary, as in Linux) */
 #define T_ISIG   1
 #define T_ICANON 2
 #define T_ECHO   8
 #define T_ICRNL  256
+#define T_TOSTOP 256                  /* in lflag */
 #define T_OPOST  1
 #define T_ONLCR  4
 #define VMIN_I   6
@@ -39,6 +64,7 @@ static void apply(struct tty *t)
     t->icrnl = bit(t->tio.iflag, T_ICRNL);
     t->opost = bit(t->tio.oflag, T_OPOST);
     t->onlcr = bit(t->tio.oflag, T_ONLCR);
+    if (t == &ttys[0]) arch_cons_onlcr(t->opost && t->onlcr);   /* the machine adds the console's CR */
 }
 
 /* a terminal as it starts: cooked, echoing, ^C interrupts */
@@ -75,7 +101,7 @@ void tty_setup(struct tty *t)
 
 void tty_init(void)
 {
-    for (int i = 0; i <= NPTY; i++) tty_setup(&ttys[i]);
+    for (int i = 0; i <= NPTY + NVT; i++) tty_setup(&ttys[i]);
 }
 
 /* one character out: the console's register, or the pty's ring for the
@@ -83,10 +109,12 @@ void tty_init(void)
 static void putout(struct tty *t, int c)
 {
     if (t == &ttys[0]) { kputc(c); return; }
+    if (vt_of(t) >= 0) { vt_output(vt_of(t), c); return; }
     if (t->otail - t->ohead >= TTY_OUT) return;
+    int was_empty = t->otail == t->ohead;
     t->out[t->otail % TTY_OUT] = (char)c;
     t->otail++;
-    wakeup((long)&t->otail);
+    if (was_empty) wakeup((long)&t->otail);   /* a reader sleeps only on an empty ring */
 }
 
 static void output(struct tty *t, int c)
@@ -156,8 +184,8 @@ void tty_cons_resize(void)
 void tty_signal(int pgid, int sig)
 {
     if (pgid <= 1) return;
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &proc[i];
+    for (int i = 0; i < nprocs; i++) {
+        struct proc *p = &PROC_AT(i);
         if (p->state != P_UNUSED && p->state != P_ZOMBIE && p->pgid == pgid && p->pid != 1)
             send_sig(p, sig);
     }
@@ -169,11 +197,11 @@ void tty_input(struct tty *t, int c)
     if (c == '\r' && t->icrnl) c = '\n';
     /* the special characters come from c_cc; 0 disables one */
     long *cc = t->tio.cc;
-    if (t->isig && c && (c == cc[0] || c == cc[1])) {
+    if (t->isig && c && (c == cc[0] || c == cc[1] || c == cc[10])) {
         echo(t, c);
         if (t->echo) output(t, '\n');
         t->llen = 0;
-        tty_signal(t->fg, c == cc[0] ? SIGINT : SIGQUIT);
+        tty_signal(t->fg, c == cc[0] ? SIGINT : c == cc[1] ? SIGQUIT : SIGTSTP);
         return;
     }
     if (!t->icanon) {
@@ -211,8 +239,9 @@ void tty_input(struct tty *t, int c)
 
 /* The console pulls input only as it is needed: canonical mode stops
  * after a line, raw mode once `want` characters are queued. Type-ahead
- * stays in the device (and survives a reboot), echo shows up in order,
- * and a read still gets a whole escape sequence. */
+ * stays in the console's receive queue until read or handled by the
+ * current line discipline. This preserves line boundaries when the
+ * editor switches modes and leaves unread lines for the next command. */
 static void console_fill(long want)
 {
     struct tty *t = &ttys[0];
@@ -231,8 +260,34 @@ static void console_fill(long want)
 
 void tty_intr(void) { console_fill(1); }
 
+/* A call on t from a background process group (job control), only
+ * where t is the caller's controlling terminal and the caller's group is
+ * above 1 (not init's). A foreground group with no members lets an
+ * orphaned group through (a new login on the console after a shell has
+ * left: nobody would give it the terminal), not one whose shell lives:
+ * that shell takes the terminal back from its ended job a moment later.
+ * Returns 1: go on; 0: the caller's group got sig and stopped, the call
+ * starts again when it continues; -EINTR: sig has a handler; -EIO:
+ * SIGTTIN ignored or blocked, or the group is orphaned (SIGTTOU ignored
+ * or blocked: 1). */
+static long tty_bg(struct tty *t, int sig)
+{
+    if (cur->ctty != t - ttys || cur->pgid <= 1 || t->fg <= 1 || cur->pgid == t->fg) return 1;
+    int orphan = pgrp_orphaned(cur->pgid);
+    if (orphan && !pgrp_live(t->fg, -1)) return 1;
+    long h = cur->tg->sighand[sig];
+    if (h == SIG_IGN_K || cur->sigmask[sig]) return sig == SIGTTOU ? 1 : -EIO;
+    if (orphan) return -EIO;
+    tty_signal(cur->pgid, sig);
+    if (h != SIG_DFL_K) return -EINTR;
+    call_again();
+    return 0;
+}
+
 long tty_read(struct tty *t, struct file *f, long va, long n)
 {
+    long bg = tty_bg(t, SIGTTIN);
+    if (bg <= 0) return bg;
     if (t == &ttys[0]) {
         if (!t->icanon) console_fill(n);
         if (t->qhead == t->qtail) console_fill(1);
@@ -275,7 +330,9 @@ long tty_write(struct tty *t, struct file *f, long va, long n)
 {
     char tmp[243];
     long done = 0;
-    if (t != &ttys[0]) {
+    long bg = bit(t->tio.lflag, T_TOSTOP) ? tty_bg(t, SIGTTOU) : 1;
+    if (bg <= 0) return bg;
+    if (!direct(t)) {
         if (t->hup) return -EIO;
         long room = (TTY_OUT - (t->otail - t->ohead)) / 2;   /* ONLCR may double a character */
         if (room == 0) {
@@ -291,7 +348,20 @@ long tty_write(struct tty *t, struct file *f, long va, long n)
         for (long i = 0; i < k; i++) output(t, tmp[i]);
         done += k;
     }
+    if (vt_of(t) >= 0) vt_sync(vt_of(t));       /* the cursor, once a write */
     return done;
+}
+
+/* the channels a terminal is woken on (poll's wait); -1 for the
+ * console, whose input poll itself reads from the machine */
+int tty_chans(struct tty *t, long *c)
+{
+    if (t == &ttys[0]) return -1;
+    c[0] = (long)t->q;
+    c[1] = (long)&t->qhead;
+    c[2] = (long)&t->otail;
+    c[3] = (long)&t->ohead;
+    return 4;
 }
 
 /* POLLIN / POLLOUT / POLLHUP of the terminal side */
@@ -300,8 +370,8 @@ long tty_poll(struct tty *t)
     long r = 0;
     if (t == &ttys[0] && t->qhead == t->qtail) console_fill(1);
     if (t->qhead != t->qtail || t->eofs || t->hup) r += POLLIN;
-    if (t == &ttys[0] || TTY_OUT - (t->otail - t->ohead) >= 2) r += POLLOUT;
-    if (t != &ttys[0] && t->hup) r += POLLHUP;
+    if (direct(t) || TTY_OUT - (t->otail - t->ohead) >= 2) r += POLLOUT;
+    if (!direct(t) && t->hup) r += POLLHUP;
     return r;
 }
 
@@ -311,8 +381,8 @@ void tty_hangup(struct tty *t)
     int idx = (int)(t - ttys);
     t->hup = 1;
     if (t->fg > 1) { tty_signal(t->fg, SIGHUP); tty_signal(t->fg, SIGCONT); }
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &proc[i];
+    for (int i = 0; i < nprocs; i++) {
+        struct proc *p = &PROC_AT(i);
         if (p->state == P_UNUSED || p->ctty != idx) continue;
         if (t->sid && p->pid == t->sid && p->state != P_ZOMBIE) send_sig(p, SIGHUP);
         p->ctty = -1;
@@ -334,8 +404,8 @@ void tty_exit(struct proc *p)
         t->sid = 0;
         t->fg = 0;
     }
-    for (int i = 0; i < NPROC; i++)
-        if (proc[i].state != P_UNUSED && proc[i].sid == p->sid) proc[i].ctty = -1;
+    for (int i = 0; i < nprocs; i++)
+        if (PROC_AT(i).state != P_UNUSED && PROC_AT(i).sid == p->sid) PROC_AT(i).ctty = -1;
 }
 
 /* make t the controlling terminal of the caller, a session leader */
@@ -346,9 +416,9 @@ static long set_ctty(struct tty *t)
     if (cur->ctty == idx) return 0;
     if (cur->ctty >= 0) return -EPERM;
     if (t->sid && t->sid != cur->sid) {
-        if (cur->uid != 0) return -EPERM;         /* root may steal it, as on Linux */
-        for (int i = 0; i < NPROC; i++)
-            if (proc[i].state != P_UNUSED && proc[i].sid == t->sid) proc[i].ctty = -1;
+        if (cur->uid != 0 || jailed()) return -EPERM;   /* root may steal it, as on Linux (not a jail's) */
+        for (int i = 0; i < nprocs; i++)
+            if (PROC_AT(i).state != P_UNUSED && PROC_AT(i).sid == t->sid) PROC_AT(i).ctty = -1;
     }
     t->sid = cur->sid;
     t->fg = cur->pgid;
@@ -356,7 +426,8 @@ static long set_ctty(struct tty *t)
     return 0;
 }
 
-/* opening a pty slave: a session leader without a terminal takes it */
+/* opening a pty slave or a screen terminal: a session leader without a
+ * terminal takes it */
 long tty_open_ctty(struct tty *t, long flags)
 {
     if (!(flags & 256) && cur->sid == cur->pid && cur->ctty < 0 && t->sid == 0)   /* O_NOCTTY */
@@ -376,9 +447,25 @@ long tty_open_ctty(struct tty *t, long flags)
 #define FIONREAD   21531
 #define TIOCNOTTY  21538
 
+/* tcsetpgrp: the caller's terminal, a group of its session */
+static long set_fg(struct tty *t, long pgid)
+{
+    if (cur->ctty != t - ttys) return -ENOTTY;
+    long bg = tty_bg(t, SIGTTOU);
+    if (bg <= 0) return bg;
+    if (pgid <= 0) return -EINVAL;
+    if (!pgrp_live((int)pgid, cur->sid)) return -EPERM;
+    t->fg = (int)pgid;
+    return 0;
+}
+
 long tty_ioctl(struct tty *t, struct file *f, long req, long va)
 {
     long ws[4];
+    if (req == TCSETS || req == TCSETSW || req == TCSETSF) {
+        long bg = tty_bg(t, SIGTTOU);
+        if (bg <= 0) return bg;
+    }
     switch (req) {
     case TCGETS:
         return copyout(cur, va, (char *)&t->tio, sizeof t->tio) < 0 ? -EFAULT : 0;
@@ -403,7 +490,7 @@ long tty_ioctl(struct tty *t, struct file *f, long req, long va)
         } else kmemcpy((char *)ws, (char *)t->ws, sizeof ws);
         return copyout(cur, va, (char *)ws, sizeof ws) < 0 ? -EFAULT : 0;
     case TIOCSWINSZ:
-        if (t == &ttys[0]) return -EINVAL;
+        if (direct(t)) return -EINVAL;         /* the machine's or the screen's size */
         if (copyin(cur, (char *)ws, va, sizeof ws) < 0) return -EFAULT;
         if (ws[0] != t->ws[0] || ws[1] != t->ws[1] || ws[2] != t->ws[2] || ws[3] != t->ws[3]) {
             kmemcpy((char *)t->ws, (char *)ws, sizeof ws);
@@ -423,13 +510,16 @@ long tty_ioctl(struct tty *t, struct file *f, long req, long va)
         return copyout(cur, va, (char *)ws, WORD) < 0 ? -EFAULT : 0;
     case TIOCSPGRP:
         if (copyin(cur, (char *)ws, va, WORD) < 0) return -EFAULT;
-        if (cur->ctty != t - ttys) return -ENOTTY;
-        t->fg = (int)ws[0];
-        return 0;
+        return set_fg(t, ws[0]);
     case FIONREAD:
         ws[0] = t->qtail - t->qhead;
         return copyout(cur, va, (char *)ws, WORD) < 0 ? -EFAULT : 0;
     }
+    if (t == &ttys[0] || vt_of(t) >= 0) {      /* the keyboards' layouts (kbdmap(8)) */
+        long r = arch_kbd_ioctl(req, va);
+        if (r != -ENOTTY) return r;
+    }
+    if (vt_of(t) >= 0) return vt_ioctl(vt_of(t), req, va);   /* switching, the font */
     return -EINVAL;
 }
 
@@ -439,7 +529,6 @@ long sys_tcsetpgrp(long pgid, long fd)
     struct file *f = fd_get(cur->tg, fd);
     struct tty *t = f ? file_tty(f) : 0;
     if (!f) return -EBADF;
-    if (!t || cur->ctty != t - ttys) return -ENOTTY;
-    t->fg = (int)pgid;
-    return 0;
+    if (!t) return -ENOTTY;
+    return set_fg(t, pgid);
 }

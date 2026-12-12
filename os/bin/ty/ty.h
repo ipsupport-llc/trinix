@@ -30,12 +30,21 @@ enum {
     N_IFEXP, N_CALL, N_ATTR, N_INDEX, N_SLICE, N_KW, N_TUPLE, N_NONE, N_BYTES,
     /* statements */
     N_EXPR, N_ASSIGN, N_ANN, N_AUG, N_IF, N_WHILE, N_FOR, N_BREAK, N_CONT, N_PASS,
-    N_RETURN, N_GLOBAL, N_ASSERT, N_DEF, N_PARAM, N_IMPORT,
+    N_RETURN, N_GLOBAL, N_NONLOCAL, N_ASSERT, N_DEF, N_PARAM, N_IMPORT,
     N_RAISE, N_TRY, N_EXCEPT, N_WITH, N_CLASS,
     N_RAW,              /* generated C code of a known type (s, ty) */
     N_DICT, N_SET,      /* {k: v, ...} (a: N_PAIR entries, a key and b value), {a, b} */
-    N_PAIR, N_DEL       /* del targets (a) */
+    N_PAIR, N_DEL,      /* del targets (a) */
+    N_COMP,             /* a comprehension: a the element, b the clauses, n the kind */
+    N_CFOR, N_CIF,      /* its for and if clauses, linked by next */
+    N_COMPREST          /* inside one: the clauses still to emit (comp.c) */
 };
+
+/* N_COMP's n: the syntactic kind (a generator expression is lowered to
+ * a list where one of the calls of docs/TRYTON.md takes it) */
+enum { C_LIST = 1, C_DICT, C_SET, C_GEN };
+/* comp_call's agg: materialize, or any()/all() (short-circuiting) */
+enum { AG_NONE, AG_ANY, AG_ALL };
 
 typedef struct Type Type;
 typedef struct Node Node;
@@ -74,7 +83,9 @@ enum { TY_INT, TY_BOOL, TY_STR, TY_LIST, TY_NONE, TY_MODEL, TY_BYTES, TY_TUPLE, 
        TY_STAT,                       /* os.stat_result */
        TY_PROC,                       /* subprocess.CompletedProcess */
        TY_HASH,                       /* hashlib's hash objects */
-       TY_QCON, TY_QCUR };            /* sqlite3.Connection, sqlite3.Cursor */
+       TY_QCON, TY_QCUR,             /* sqlite3.Connection, sqlite3.Cursor */
+       TY_ZOBJ,                      /* what zlib.decompressobj() gives */
+       TY_ITER };                    /* enumerate(), zip() or reversed(): e the element type */
 struct Type {
     int k;
     Type *e;            /* list, set: the element type; dict: the value type; view: the dict */
@@ -106,24 +117,75 @@ void bputn(Buf *b, long v);
 void bputc(Buf *b, long c);
 char *bstr(Buf *b);
 
-void gen_program(Node *prog, Buf *out);
-
 typedef struct Op { Buf *b; Type *t; Node *n; } Op;   /* an operand: C code, type, node */
 extern int curline;                     /* the line being compiled */
 Buf *newbuf(void);
 
 /* gen.c: types, names, annotations */
-typedef struct Var { char *name, *cname; Type *t; struct Var *next; } Var;
-typedef struct Fn { char *name; Node *def; Type *ret; Type **pt; int np; struct Fn *next; } Fn;
+typedef struct Var {
+    char *name, *cname;
+    Type *t;
+    struct Var *next;
+    int cell;           /* >= 0: the slot of an environment cell */
+    int compcap;        /* a comprehension parameter: a loop target shadows it */
+    char *env;          /* the C expression of its TyEnv when cell >= 0 */
+} Var;
+typedef struct Cap { char *name; Type *t; int index; struct Cap *next; } Cap;
+typedef struct Fn {
+    char *name, *cname;
+    Node *def;
+    Type *ret;
+    Type **pt;
+    int np;
+    struct Fn *next;            /* every function, parents before children */
+    struct Fn *parent, *child, *sibling;
+    struct Cap *caps;
+    int envslots;
+    char **lnames, **gnames, **nonlocs;
+    int nlnames, ngnames, nnonlocs;
+} Fn;
+
+/* a built-in module (mod.c), and a source module of the program (umod.c) */
+typedef struct Mod { char *name; char **names; int imported; } Mod;
+enum { UM_SMOD = 1, UM_BMOD, UM_VAR, UM_FN, UM_EXC, UM_BNAME };
+typedef struct UMSym {
+    char *name;                 /* the name in this module's namespace */
+    int kind, imported;         /* imported: an import binding, not a definition */
+    struct UMod *mod;           /* UM_SMOD: the module; otherwise its owner */
+    Var *var;
+    Fn *fn;
+    char *exc;
+    Mod *bmod;
+    char *bname;                /* UM_BNAME: the member's own name */
+    char *orig;                 /* an import binding: the member's name in its module */
+    struct UMod *origmod;       /* an import binding: the member's source module */
+    struct UMSym *next;
+} UMSym;
+typedef struct UMod {
+    char *name, *path, *dir;
+    Node *prog;
+    Var *globals;
+    Fn *fns;
+    UMSym *syms;
+    Buf *data, *protos, *funcs, *initdecls, *initbody;
+    int id, main, loading, compiled;
+    char *initfn, *guard, *gpre;
+    struct UMod *next;
+} UMod;
+extern UMod *curmod, *mainmod;
+
 extern Var *globals, *locals;
 extern Fn *fns, *curfn;                 /* curfn 0: module level */
-extern char **lnames, **gnames;         /* a function's assigned and global names */
-extern int nlnames, ngnames;
+extern char **lnames, **gnames, **nonlocs;  /* a function's assigned, global and nonlocal names */
+extern int nlnames, ngnames, nnonlocs;
 extern Buf *decls;                      /* declarations of the current C function */
 extern int ntemp, loopdepth, depth;
+extern char *loopends[100];
+extern char *varpre;                    /* the C prefix target() gives a local */
 void nomodel(Type *t);
 int opaque(Type *t);
 Type *mklist(Type *e);
+Type *mkiter(Type *e);
 Type *mktuple(Type **el, int n);
 int teq(Type *a, Type *b);
 int intlike(Type *t);
@@ -136,13 +198,36 @@ char *czero(Type *t);
 int inlist(char **l, int n, char *s);
 Var *findvar(Var *l, char *s);
 Fn *findfn(char *s);
+char *defcname(Fn *f, int i);
+char *defcapname(Fn *f, int i);
 char *mangle(char *pre, char *s);
 int isglobal(char *s);
 Var *lookup(char *s, int line);
 char *newtemp(Type *t);
 Var *target(char *s, Type *t, int line);
+Fn *capture_owner(char *s, int *depth, Cap **cap);
+Var *capture_var(Fn *owner, Cap *cap, int depth);
+Var *capture_lookup(char *s, int line);
+Cap *findcap(Fn *f, char *s);
+void fn_caps(Fn *f);
 Type *annot(Node *n);
 int netobj(Type *t);                    /* a socket, file, response or SSLContext */
+
+/* umod.c: the program's own modules */
+char *readfile(char *path);
+UMod *umod_prepare(char *path);
+void umod_gen(Buf *out);
+UMod *umod_find(char *name);
+UMSym *umod_sym(UMod *m, char *name);
+UMSym *umod_add(UMod *m, char *name, int kind, int imported);
+void umod_add_builtin(UMod *m, char *name, Mod *bmod, char *bname, int line);
+int umod_imported_name(char *s);
+int mod_builtin_exists(char *s);
+void umod_import(Node *n, UMod *m);
+void umod_import_code(Node *n, Buf *o);
+UMod *umod_attrmodule(Node *n);
+UMSym *umod_attrsym(Node *n, UMod **owner);
+char **umod_exports(UMod *m, int line, int *count);
 
 /* ops.c: operands and operators */
 int isbuiltin(Node *callee, char *name);
@@ -169,16 +254,19 @@ void nargs(Node *call, char *name, int got, int lo, int hi);
 
 /* builtin.c, expr.c */
 Type *builtin(Node *n, char *f, Buf *o, Type *want);
+Type *iter_builtin(Node *n, char *f, Buf *o);
 Type *method(Node *n, Buf *o, Type *want);
+Type *usercall(Node *n, Fn *f, Buf *o);
 Type *call(Node *n, Buf *o, Type *want);
 Type *subscript(Node *n, Buf *o);
 Type *fstring(Node *n, Buf *o);
 Type *listlit(Node *n, Buf *o, Type *want);
 Type *ex(Node *n, Buf *o, Type *want);
 
-/* ---- built-in modules (mod.c): tnn, and open(path).read() ---- */
+/* ---- built-in and source modules (mod.c, umod.c) ---- */
+void mod_begin_unit(void);              /* reset the per-module import state */
 void mod_imports(Node *prog);           /* the imports at the top of the module */
-void mod_import_stmt(Node *n);          /* an import statement where gen meets it */
+void mod_import_stmt(Node *n, Buf *o);  /* an import statement where gen meets it */
 int mod_isname(char *s);                /* imported unqualified, or a module name */
 Type *mod_annot(Node *n);               /* Model / tnn.Model, or 0 */
 Type *mod_call(Node *n, Buf *o);        /* a call of a module function, or 0 */
@@ -222,12 +310,18 @@ extern Type t_hash;
 #define T_HASH (&t_hash)
 extern int uses_crypto;                 /* hashlib imported: link libtls.a */
 extern Type *call_want;                 /* the type a call's result should have (json.loads) */
-extern char *hashlib_names[], *json_names[], *tryton_names[];
+extern char *hashlib_names[], *json_names[], *tryton_names[], *zlib_names[];
 Type *hash_call(char *f, Node *n, Buf *o);
 Type *hash_method(Node *n, Op *ops, Buf *o);
 Type *hash_attr(Node *n, Op *ops, Buf *o);
 Type *tryton_call(char *f, Node *n, Buf *o);
 Type *json_call(char *f, Node *n, Buf *o);
+extern Type t_zobj;
+#define T_ZOBJ (&t_zobj)
+extern int uses_zlib;                   /* zlib imported: link libz.a */
+Type *z_call(char *f, Node *n, Buf *o);
+Type *z_method(Node *n, Op *ops, Buf *o);
+Type *z_attr(Node *n, Op *ops, Buf *o);
 
 /* ---- sqlite3 (sql.c) ---- */
 extern Type t_qcon, t_qcur;
@@ -279,7 +373,14 @@ void dict_aug(Node *n, char *op, Op *d, Buf *o);
 void dict_for(Node *n, Op *it, Buf *o);
 void del_stmt(Node *n, Buf *o);
 
+/* comp.c: comprehensions and the generator expressions v1 takes */
+extern Buf *compprotos, *compdefs;
+Type *comp_call(Node *n, Buf *o, Type *want, int agg);
+void comp_rest(Node *n, Buf *o);
+int genexp(Node *n);
+
 /* stmt.c and assign.c */
+void gen_module(UMod *m);
 void indent(Buf *o);
 void emit(Buf *o, char *a, char *b, char *c);
 char *settemp(Buf *o, char *code, Type *t);
@@ -290,3 +391,8 @@ void assign_stmt(Node *n, Buf *o);
 void aug_stmt(Node *n, Buf *o);
 void aug_value(Node *n, char *op, char *g, Type *e, Op *v, Buf *o);
 void for_stmt(Node *n, Buf *o);
+char *newloopend(void);
+
+Type *term_call(char *f, Node *n, Buf *o);
+Type *time_call(char *f, Node *n, Buf *o);
+Type *random_call(char *f, Node *n, Buf *o);

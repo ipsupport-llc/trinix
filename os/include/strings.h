@@ -8,4 +8,5 @@ char *rindex(const char *s, int c);
 int bcmp(const void *a, const void *b, size_t n);
 #define bzero(p, n) memset((p), 0, (n))
 #define bcopy(s, d, n) memmove((d), (s), (n))
+int ffs(int x);
 #endif

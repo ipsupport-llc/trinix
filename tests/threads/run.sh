@@ -6,9 +6,10 @@
 # and stdio from several threads, fork in a threaded process (three
 # rounds of these), detached threads, once, keys, a recursive mutex,
 # pthread_atfork, exit() from a thread ends the process, exec from a
-# thread, ^C, a stack overflow hits the guard page, and sbrk shrinking
+# thread, ^C, a stack overflow hits the guard page, sbrk shrinking
 # under a reading thread (TLB shootdown) faults instead of reading the
-# old page.
+# old page, and one TCP socket over lo shared by threads (tcpshare: two
+# readers, a close, a reset and an munmap while one copies).
 cd "$(dirname "$0")/../.."
 M=${1:-trivm}
 case $M in
@@ -28,6 +29,18 @@ thrtest create 300
 ?^nharts
 thrtest misc
 ?^nharts
+thrtest forkstdio
+?^nharts
+thrtest stdioblock
+?^nharts
+thrtest sigthread
+?^nharts
+thrtest cancel
+?^nharts
+thrtest tcpshare
+?^nharts
+thrtest exitblock; echo "exitblock status $?"
+?^exitblock status
 thrtest exit; echo "status $?"
 ?^status
 thrtest exec; echo "status $?"
@@ -61,7 +74,14 @@ for c in "create ok 40" "mutex ok 80000" "cond ok 250500" "barrier ok 50 rounds"
 done
 want 1 "create ok 300"
 want 1 "misc ok"
-want 3 "nharts 4"            # all, create, misc (stdio's goes to a file, spin never ends)
+want 1 "forkstdio ok"         # fork while a thread is in fopen and printf("%f")
+want 1 "tcpshare ok"         # two readers of one TCP socket; close, reset, munmap while one copies
+want 1 "cancel ok"           # read, cond_wait, sleep, disabled, asynchronous, cleanup handlers
+want 1 "sigthread ok"         # raise, pthread_kill and SIGPIPE go to the thread
+want 1 "stdioblock ok"        # output goes on while another stream's reader waits
+want 2 "printed while a reader waits"
+want 1 "exitblock status 3"   # exit() does not wait for a blocked reader
+want 8 "nharts 4"            # all, create, misc, forkstdio, stdioblock, sigthread, cancel, tcpshare (stdio's goes to a file, spin never ends)
 want 1 "status 7"
 want 1 "exec ok"
 want 1 "status 0"

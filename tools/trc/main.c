@@ -26,7 +26,11 @@ int main(int argc, char **argv)
         }
         else if (a[0] == '-' && a[1] == 'I') {
             char *d = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : 0);
-            if (d && nincdirs < 7) incdirs[nincdirs++] = d;
+            if (!d || nincdirs >= MAXINCDIRS - 1) {
+                fprintf(stderr, "trc: -I needs a directory (at most %d include paths)\n", MAXINCDIRS - 1);
+                return 2;
+            }
+            incdirs[nincdirs++] = d;
         } else if (a[0] == '-' && a[1] == 'D') {   /* -D NAME=VALUE: "#define NAME VALUE" */
             char *d = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : "");
             char *eq = strchr(d, '=');

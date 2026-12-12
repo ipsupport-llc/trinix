@@ -1,0 +1,15 @@
+# tcpdump 4.99.7 with libpcap 1.11.1 linked in statically (ports/tcpdump/TRINIX.md)
+name = tcpdump
+version = 4.99.7
+revision = 1
+summary = dump traffic on a network, print it or write pcap savefiles
+license = BSD-3-Clause
+homepage = https://www.tcpdump.org
+machines = trivm riscv64 x86_64
+depends =
+file = bin/tcpdump {build}/ports/tcpdump/tcpdump.{x}
+link = bin/tcpdump
+file = share/man/man1/tcpdump.md out/man/man1/tcpdump.md
+link = share/man/man1/tcpdump.md
+file = share/licenses/tcpdump licenses/tcpdump.txt
+link = share/licenses/tcpdump

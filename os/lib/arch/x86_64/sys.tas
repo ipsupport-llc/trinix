@@ -1,0 +1,504 @@
+; sys.tas - x86-64: system call stubs (the numbers are trivm's,
+; docs/OS.md), setjmp and longjmp, __sigtramp, __cas and the thread
+; entry. A call is INT 128 with the number in rax and the arguments
+; where the kernel reads them (rdi, rsi, rdx, r10: the first three
+; are already there, the fourth moves from rcx first); the kernel's
+; result comes back in rax, and a negative one becomes -1 with errno
+; set. Stubs generated from arch/riscv64/sys.tas's list.
+        .text
+        .global _exit, _fork, __thread_start, read, _write, _open, close
+        .global _wait, execve, getpid, sbrk, msleep, dup, pipe, chdir, mkdir
+        .global unlink, _fstat, kill, uptime, poweroff, lseek, _getcwd
+        .global procinfo, setpgid, _tcsetpgrp, dup2, getppid, rename, _ioctl
+        .global link, symlink, readlink, _lstat, _time, _sigaction
+        .global __sigtramp, alarm, pause, poll, getuid, geteuid, getgid
+        .global getegid, setuid, setgid, chmod, chown, umask, _access
+        .global _waitopt, getpgid, _atbase, ftruncate, truncate, _utime
+        .global _futimens, _fchmod, klogctl, _statfs, _mount60, setjmp
+        .global longjmp, modalloc, modload, modunload, _socketcall, _fcntl
+        .global _setsid, getsid, setresuid, setresgid, _corelimit, _rlimit
+        .global _thread_create, _thread_exit, _futex, gettid, _guard, __cas, __casi
+        .global _mmap, munmap, mprotect, _sigmask, _sigsuspend, _itimer, sched_yield
+        .global _waitpid, _sigaction2, jail, jail_attach, jail_get, jail_remove
+        .global chroot, _getpriority, _setpriority, mknod, flock, _fsync
+        .global _stat, _getrealtime, _setrealtime, _tkill, _thread_cancel, _cancel_ctl, _fchown, _kqueue, _kevent
+        .extern __sysfail, __pthread_main
+
+_exit:    MOVQ  r10, rcx
+        LI    rax, 1
+        INT   128
+        JMP   sysret
+_fork:    MOVQ  r10, rcx
+        LI    rax, 2
+        INT   128
+        JMP   sysret
+read:     MOVQ  r10, rcx
+        LI    rax, 3
+        INT   128
+        JMP   sysret
+_write:   MOVQ  r10, rcx
+        LI    rax, 4
+        INT   128
+        JMP   sysret
+_open:    MOVQ  r10, rcx
+        LI    rax, 5
+        INT   128
+        JMP   sysret
+close:    MOVQ  r10, rcx
+        LI    rax, 6
+        INT   128
+        JMP   sysret
+_wait:    MOVQ  r10, rcx
+        LI    rax, 7
+        INT   128
+        JMP   sysret
+execve:   MOVQ  r10, rcx
+        LI    rax, 8
+        INT   128
+        JMP   sysret
+getpid:   MOVQ  r10, rcx
+        LI    rax, 9
+        INT   128
+        JMP   sysret
+sbrk:     MOVQ  r10, rcx
+        LI    rax, 10
+        INT   128
+        JMP   sysret
+msleep:   MOVQ  r10, rcx
+        LI    rax, 11
+        INT   128
+        JMP   sysret
+dup:      MOVQ  r10, rcx
+        LI    rax, 12
+        INT   128
+        JMP   sysret
+pipe:     MOVQ  r10, rcx
+        LI    rax, 13
+        INT   128
+        JMP   sysret
+chdir:    MOVQ  r10, rcx
+        LI    rax, 14
+        INT   128
+        JMP   sysret
+mkdir:    MOVQ  r10, rcx
+        LI    rax, 15
+        INT   128
+        JMP   sysret
+unlink:   MOVQ  r10, rcx
+        LI    rax, 16
+        INT   128
+        JMP   sysret
+_fstat:   MOVQ  r10, rcx
+        LI    rax, 17
+        INT   128
+        JMP   sysret
+kill:     MOVQ  r10, rcx
+        LI    rax, 18
+        INT   128
+        JMP   sysret
+uptime:   MOVQ  r10, rcx
+        LI    rax, 19
+        INT   128
+        JMP   sysret
+poweroff: MOVQ  r10, rcx
+        LI    rax, 20
+        INT   128
+        JMP   sysret
+lseek:    MOVQ  r10, rcx
+        LI    rax, 21
+        INT   128
+        JMP   sysret
+_getcwd:  MOVQ  r10, rcx
+        LI    rax, 22
+        INT   128
+        JMP   sysret
+procinfo: MOVQ  r10, rcx
+        LI    rax, 23
+        INT   128
+        JMP   sysret
+setpgid:  MOVQ  r10, rcx
+        LI    rax, 24
+        INT   128
+        JMP   sysret
+_tcsetpgrp: MOVQ  r10, rcx
+        LI    rax, 25
+        INT   128
+        JMP   sysret
+dup2:     MOVQ  r10, rcx
+        LI    rax, 26
+        INT   128
+        JMP   sysret
+getppid:  MOVQ  r10, rcx
+        LI    rax, 27
+        INT   128
+        JMP   sysret
+rename:   MOVQ  r10, rcx
+        LI    rax, 28
+        INT   128
+        JMP   sysret
+_ioctl:   MOVQ  r10, rcx
+        LI    rax, 29
+        INT   128
+        JMP   sysret
+link:     MOVQ  r10, rcx
+        LI    rax, 30
+        INT   128
+        JMP   sysret
+symlink:  MOVQ  r10, rcx
+        LI    rax, 31
+        INT   128
+        JMP   sysret
+readlink: MOVQ  r10, rcx
+        LI    rax, 32
+        INT   128
+        JMP   sysret
+_lstat:   MOVQ  r10, rcx
+        LI    rax, 33
+        INT   128
+        JMP   sysret
+_time:    MOVQ  r10, rcx
+        LI    rax, 34
+        INT   128
+        JMP   sysret
+_sigaction: MOVQ  r10, rcx
+        LI    rax, 35
+        INT   128
+        JMP   sysret
+alarm:    MOVQ  r10, rcx
+        LI    rax, 37
+        INT   128
+        JMP   sysret
+pause:    MOVQ  r10, rcx
+        LI    rax, 38
+        INT   128
+        JMP   sysret
+poll:     MOVQ  r10, rcx
+        LI    rax, 39
+        INT   128
+        JMP   sysret
+getuid:   MOVQ  r10, rcx
+        LI    rax, 40
+        INT   128
+        JMP   sysret
+geteuid:  MOVQ  r10, rcx
+        LI    rax, 41
+        INT   128
+        JMP   sysret
+getgid:   MOVQ  r10, rcx
+        LI    rax, 42
+        INT   128
+        JMP   sysret
+getegid:  MOVQ  r10, rcx
+        LI    rax, 43
+        INT   128
+        JMP   sysret
+setuid:   MOVQ  r10, rcx
+        LI    rax, 44
+        INT   128
+        JMP   sysret
+setgid:   MOVQ  r10, rcx
+        LI    rax, 45
+        INT   128
+        JMP   sysret
+chmod:    MOVQ  r10, rcx
+        LI    rax, 46
+        INT   128
+        JMP   sysret
+chown:    MOVQ  r10, rcx
+        LI    rax, 47
+        INT   128
+        JMP   sysret
+umask:    MOVQ  r10, rcx
+        LI    rax, 48
+        INT   128
+        JMP   sysret
+_access:  MOVQ  r10, rcx
+        LI    rax, 49
+        INT   128
+        JMP   sysret
+ftruncate: MOVQ  r10, rcx
+        LI    rax, 50
+        INT   128
+        JMP   sysret
+truncate: MOVQ  r10, rcx
+        LI    rax, 51
+        INT   128
+        JMP   sysret
+_utime:   MOVQ  r10, rcx
+        LI    rax, 52
+        INT   128
+        JMP   sysret
+_futimens: MOVQ  r10, rcx
+        LI    rax, 53
+        INT   128
+        JMP   sysret
+_fchmod:  MOVQ  r10, rcx
+        LI    rax, 54
+        INT   128
+        JMP   sysret
+_waitopt: MOVQ  r10, rcx
+        LI    rax, 55
+        INT   128
+        JMP   sysret
+_waitpid: MOVQ  r10, rcx
+        LI    rax, 85
+        INT   128
+        JMP   sysret
+getpgid:  MOVQ  r10, rcx
+        LI    rax, 56
+        INT   128
+        JMP   sysret
+_atbase:  MOVQ  r10, rcx
+        LI    rax, 57
+        INT   128
+        JMP   sysret
+klogctl:  MOVQ  r10, rcx
+        LI    rax, 58
+        INT   128
+        JMP   sysret
+_mount60: MOVQ  r10, rcx
+        LI    rax, 60
+        INT   128
+        JMP   sysret
+_statfs:  MOVQ  r10, rcx
+        LI    rax, 59
+        INT   128
+        JMP   sysret
+modalloc: MOVQ  r10, rcx
+        LI    rax, 61
+        INT   128
+        JMP   sysret
+modload:  MOVQ  r10, rcx
+        LI    rax, 62
+        INT   128
+        JMP   sysret
+modunload: MOVQ  r10, rcx
+        LI    rax, 63
+        INT   128
+        JMP   sysret
+_socketcall: MOVQ  r10, rcx
+        LI    rax, 64
+        INT   128
+        JMP   sysret
+_fcntl:   MOVQ  r10, rcx
+        LI    rax, 65
+        INT   128
+        JMP   sysret
+_setsid:  MOVQ  r10, rcx
+        LI    rax, 66
+        INT   128
+        JMP   sysret
+getsid:   MOVQ  r10, rcx
+        LI    rax, 67
+        INT   128
+        JMP   sysret
+setresuid: MOVQ  r10, rcx
+        LI    rax, 68
+        INT   128
+        JMP   sysret
+setresgid: MOVQ  r10, rcx
+        LI    rax, 69
+        INT   128
+        JMP   sysret
+_corelimit: MOVQ  r10, rcx
+        LI    rax, 70
+        INT   128
+        JMP   sysret
+_rlimit:  MOVQ  r10, rcx
+        LI    rax, 76
+        INT   128
+        JMP   sysret
+_thread_create: MOVQ  r10, rcx
+        LI    rax, 71
+        INT   128
+        JMP   sysret
+gettid:   MOVQ  r10, rcx
+        LI    rax, 74
+        INT   128
+        JMP   sysret
+_guard:   MOVQ  r10, rcx
+        LI    rax, 75
+        INT   128
+        JMP   sysret
+_mmap:    MOVQ  r10, rcx
+        LI    rax, 90
+        INT   128
+        JMP   sysret
+munmap:   MOVQ  r10, rcx
+        LI    rax, 91
+        INT   128
+        JMP   sysret
+mprotect: MOVQ  r10, rcx
+        LI    rax, 92
+        INT   128
+        JMP   sysret
+_sigmask: MOVQ  r10, rcx
+        LI    rax, 93
+        INT   128
+        JMP   sysret
+_sigsuspend: MOVQ  r10, rcx
+        LI    rax, 94
+        INT   128
+        JMP   sysret
+_sigaction2: MOVQ  r10, rcx
+        LI    rax, 97
+        INT   128
+        JMP   sysret
+jail:     MOVQ  r10, rcx
+        LI    rax, 98
+        INT   128
+        JMP   sysret
+jail_attach: MOVQ  r10, rcx
+        LI    rax, 99
+        INT   128
+        JMP   sysret
+jail_get: MOVQ  r10, rcx
+        LI    rax, 100
+        INT   128
+        JMP   sysret
+jail_remove: MOVQ  r10, rcx
+        LI    rax, 101
+        INT   128
+        JMP   sysret
+_itimer:  MOVQ  r10, rcx
+        LI    rax, 95
+        INT   128
+        JMP   sysret
+sched_yield: MOVQ  r10, rcx
+        LI    rax, 96
+        INT   128
+        JMP   sysret
+chroot:   MOVQ  r10, rcx
+        LI    rax, 77
+        INT   128
+        JMP   sysret
+_getpriority: MOVQ  r10, rcx
+        LI    rax, 78
+        INT   128
+        JMP   sysret
+_setpriority: MOVQ  r10, rcx
+        LI    rax, 79
+        INT   128
+        JMP   sysret
+mknod:    MOVQ  r10, rcx
+        LI    rax, 80
+        INT   128
+        JMP   sysret
+flock:    MOVQ  r10, rcx
+        LI    rax, 81
+        INT   128
+        JMP   sysret
+_fsync:   MOVQ  r10, rcx
+        LI    rax, 82
+        INT   128
+        JMP   sysret
+_stat:    MOVQ  r10, rcx
+        LI    rax, 102
+        INT   128
+        JMP   sysret
+_getrealtime: MOVQ  r10, rcx
+        LI    rax, 103
+        INT   128
+        JMP   sysret
+_setrealtime: MOVQ  r10, rcx
+        LI    rax, 104
+        INT   128
+        JMP   sysret
+_fchown: MOVQ  r10, rcx
+        LI    rax, 108
+        INT   128
+        JMP   sysret
+_kqueue: MOVQ  r10, rcx
+        LI    rax, 109
+        INT   128
+        JMP   sysret
+_kevent: MOVQ  r10, rcx
+        LI    rax, 110
+        INT   128
+        JMP   sysret
+_tkill:   MOVQ  r10, rcx
+        LI    rax, 105
+        INT   128
+        JMP   sysret
+_thread_cancel: MOVQ  r10, rcx
+        LI    rax, 106
+        INT   128
+        JMP   sysret
+_cancel_ctl: MOVQ  r10, rcx
+        LI    rax, 107
+        INT   128
+        JMP   sysret
+
+; handlers return here, rsp at the frame the kernel saved (mtrap.c):
+; the handler's RET consumed the trampoline word below it
+__sigtramp:
+        LI    rax, 36
+        INT   128
+_thread_exit:
+        LI    rax, 72
+        INT   128
+.Lnever: JMP   .Lnever
+; a new thread starts here, rsp at the top of its stack (os/lib/pthread.c)
+__thread_start:
+        ANDQ  rsp, -16
+        LI    rbp, 0
+        CALL  __pthread_main
+        JMP   .Lnever
+; the futex call returns -errno as it is: libc's locks look at it
+_futex: MOVQ  r10, rcx
+        LI    rax, 73
+        INT   128
+        RET
+
+; setjmp(env): rsp past the return, rbp, the return address, rbx and
+; r12..r15 (jmp_buf has room); longjmp restores them and jumps back
+; with val (1 for 0)
+setjmp: LEA   rcx, 8(rsp)
+        MOVQ  0(rdi), rcx
+        MOVQ  8(rdi), rbp
+        MOVQ  rcx, 0(rsp)
+        MOVQ  16(rdi), rcx
+        MOVQ  24(rdi), rbx
+        MOVQ  32(rdi), r12
+        MOVQ  40(rdi), r13
+        MOVQ  48(rdi), r14
+        MOVQ  56(rdi), r15
+        LI    rax, 0
+        RET
+longjmp:
+        MOVQ  rbp, 8(rdi)
+        MOVQ  rbx, 24(rdi)
+        MOVQ  r12, 32(rdi)
+        MOVQ  r13, 40(rdi)
+        MOVQ  r14, 48(rdi)
+        MOVQ  r15, 56(rdi)
+        MOVQ  r10, 16(rdi)
+        MOVQ  rax, rsi
+        TESTQ rax, rax
+        JNE   .Lljok
+        LI    rax, 1
+.Lljok: MOVQ  rsp, 0(rdi)
+        JMP   r10
+
+; long __cas(long *p, long old, long new): the old value of *p; *p =
+; new if it was old (LOCK CMPXCHG: fully ordered, locks are built on it)
+__cas:  MOVQ  rax, rsi
+        LCMPXCHGQ 0(rdi), rdx
+        RET
+; int __casi(int *p, int old, int new): the same on a 4-byte int
+__casi: MOVL  rax, rsi
+        LCMPXCHGL 0(rdi), rdx
+        MOVSLQ rax, rax
+        RET
+
+; a negative result: __sysfail sets errno (per thread) and takes a
+; pending cancellation (os/lib/stdlib.c), then -1 back
+sysret: TESTQ rax, rax
+        JGE   .Lsysok
+        NEGQ  rax
+        MOVQ  rdi, rax
+        PUSH  rbx
+        CALL  __sysfail
+        POP   rbx
+        LI    rax, -1
+.Lsysok: RET

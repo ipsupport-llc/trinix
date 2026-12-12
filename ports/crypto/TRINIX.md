@@ -75,8 +75,14 @@ Upstream code stays in the `#else`.
 - sha512.c, sha384.c: trc reads no integer literal of 2^63 and above;
   the constants are 32-bit halves.
 - tommath_private.h: trc keeps the calls behind a false `MP_HAS()` (a
-  `sizeof` of a string), so the Karatsuba and Toom-Cook functions
-  dropbear leaves out are macros for MP_VAL.
+  `sizeof` of a string), so the Toom-Cook functions dropbear leaves
+  out are macros for MP_VAL. (Karatsuba's are in the tree now, "Speed"
+  below: bn_s_mp_karatsuba_mul.c and _sqr.c, unmodified from the same
+  verified tarball, kept by tommath_class.h under `__trinix__`.)
+- bn_mp_from_ubin.c, bn_mp_to_ubin.c (under `__trinix__`): one-pass
+  packing between bytes and digits in place of upstream's quadratic
+  shift-per-byte (6.5M instructions for one 2048-bit read before, 43k
+  after; "Speed" below says where that sits in an RSA verify).
 - rng_get_bytes.c: /dev/urandom gives trytes (-9841..9841), each folded
   to a byte.
 - tomcrypt_hash.h: a hash's bit count is a machine word (to 2^41 bits)
@@ -190,6 +196,19 @@ use, about half a million instructions.
   wrongly to 32 bits (`(ulong32)d0` with d0 near 2^53 is not the low 32
   bits of d0), which dropbear's own code will meet too.
 
+On x86-64 the CPU's own instructions do the work where it has them,
+behind libc's <cpuid.h> probe (the assembly is in os/lib/arch/x86_64,
+tomcrypt_x86.h): SHA-256's block on SHA256RNDS2/SHA256MSG1/MSG2
+(SHA-NI and SSSE3), AES on the AESENC/AESDEC rounds with the
+schedule also kept as round-key bytes in the key struct (AES-NI),
+and libtommath at 60-bit digits on MUL's 128-bit product and ADC on
+every x86-64 - trc has no 128-bit type for upstream's double digit,
+so it travels as a (hi, lo) pair through the helpers of
+tommath_x86.h, under MP_TRINIX_X86 in every file that computes with
+mp_word. The C code is the fallback on a bare qemu64 and the only
+code on the other machines. cryptotest kat passes in an x86-64
+guest on -cpu max and qemu64 alike, with the same binaries.
+
 The results are the same as upstream's: cryptotest checks the published
 vectors, and tests/os/crypto.sh fresh random inputs against the host.
 
@@ -219,6 +238,14 @@ billion instructions) and 6.1 (X25519), RFC 8032 7.1 tests 1-3 (Ed25519
 sign, verify, a damaged signature), RFC 5903 8.1 (ECDH P-256), a prime
 and the group 14 modulus for the bignums, ECDSA sign/verify on P-256,
 and the PRNG.
+
+`cryptotest hw [N]` checks crypto(4), where the machine has an engine
+(the VisionFive 2), against this port's AES: the GCM vector, then N
+random operations (ECB, CBC, CTR, GCM; 128, 192 and 256-bit keys;
+lengths from 1 byte to 64 KB, AAD up to 40 bytes), each decrypted back
+and, for GCM, refused with a changed tag; `cryptotest hwbench MODE KB`
+times it. On the board (2026-12-11) 300 random operations agreed and
+AES-128-GCM ran at 50 MB/s in 16 KB calls.
 
 tests/os/crypto.sh then makes random inputs on the host and compares:
 hashes of lengths around the block boundaries and HMAC with keys up to
@@ -280,8 +307,18 @@ chacha20-poly1305 or aes128-ctr with hmac-sha2-256 600 to 700 million.
 The bignum code (RSA, DH, the NIST curves) gains least: its inner loop
 was already native multiplication, and trc spends six instructions on
 each digit product (two loads, each through r1 and a MOV, the MUL and
-the add). Dropbear's RSA signs without the CRT, which would make a
-signature about four times faster. In all the code here, every
+the add). Since then (cryptotest bench, user instructions, trivm):
+dropbear's RSA signs by CRT (ports/dropbear/TRINIX.md) - one RSA-2048
+signature 468M to about 190M, RSA-4096 about 4900M to 1000M; and
+mp_from_ubin/mp_to_ubin are one pass, which took a full RSA-2048
+verify (cryptotest's, conversion included) from 17.7M to 6.4M, most
+of the old figure being byte conversion, not the s^e. Karatsuba
+(tommath_cutoffs.h, 200 digits from a bench sweep on all three
+machines) leaves every size up to 2048 bits on trivm (4096 on the
+binary machines) to the comba, as before, and wins above that
+(4096-bit exptmod 4.81G to 3.50G on trivm); at upstream's cutoff of
+80 digits it lost everywhere these sizes, its allocations and adds
+costing more than the digit products they save. In all the code here, every
 operation goes through r1 and then a MOV to its register, and a store
 to a computed address takes four or five instructions: a peephole in trc
 that writes the destination register directly would remove about a

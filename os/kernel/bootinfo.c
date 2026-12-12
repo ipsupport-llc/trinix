@@ -5,6 +5,13 @@
  * kernel slot on trial becomes good. */
 #include "kernel.h"
 #include <sys/boot.h>
+#ifdef arch_external_slot
+#include "version.h"
+#endif
+
+#ifndef arch_firmware
+#define arch_firmware() FIRMWARE
+#endif
 
 static struct bootinfo bi;
 static int have_bi;            /* the firmware left a valid structure */
@@ -48,11 +55,13 @@ static char *why[] = { "", "its checksum failed", "it never reached a good start
 void bootinfo_log(void)
 {
     if (!have_bi) { kprintf("  firmware: no boot information (an older BIOS)\n"); return; }
-    kprintf("  firmware: " FIRMWARE " %ld.%02ld, %ld " UNITS ", %ld hart(s), disk %ld blocks%s%s\n",
-            bi.firmware / 100, bi.firmware % 100, bi.memsz, bi.nharts, bi.disk_blocks,
+    kprintf("  firmware: %s %ld.%02ld, %ld " UNITS ", %ld hart(s), disk %ld blocks%s%s\n",
+            arch_firmware(), bi.firmware / 100, bi.firmware % 100, bi.memsz, bi.nharts, bi.disk_blocks,
             bi.nic ? ", nic" : "", bi.entropy ? ", entropy" : "");
-    if (bi.slot < 0)
-        kprintf("  boot: the only kernel (an old boot block; tfs upgrade makes slots A and B)\n");
+    if (bi.slot < 0) {
+        if (bi.bootfmt != BB_VERSION)
+            kprintf("  boot: the only kernel (an old boot block; tfs upgrade makes slots A and B)\n");
+    }
     else {
         kprintf("  boot: slot %c, generation %ld", (int)('A' + bi.slot), bi.gen);
         if (bi.build[0]) kprintf(", %s", bi.build);
@@ -73,6 +82,34 @@ void bootinfo_args(char *dst, long n)
 char *bootinfo_slot(void) { return !have_bi || bi.slot < 0 ? "-" : bi.slot ? "B" : "A"; }
 long bootinfo_slotnum(void) { return !have_bi || bi.slot < 0 ? -1 : bi.slot; }
 long bootinfo_ok(void) { return boot_ok; }
+
+/* On the board U-Boot selects the Image (from the SD's or the NVMe
+ * drive's FAT partition). Use the slot with the same build ID to select
+ * its base tree, preferring the active slot. */
+void bootinfo_match_external_slot(long *bb)
+{
+#ifdef arch_external_slot
+    if (!have_bi || bi.slot >= 0 || !arch_external_slot()) return;
+    static const char build[] = TRINIX_BUILD;
+    for (long i = 0; i < 2; i++) {
+        long s = i == 0 ? bb[BB_ACTIVE] == 1 : bb[BB_ACTIVE] != 1;
+        long *sl = bb + BB_SLOT + s * BB_SLOTW;
+        if (sl[SL_STATE] != SLOT_GOOD && sl[SL_STATE] != SLOT_TRIAL) continue;
+        long n = 0, spaces = 0;
+        while (n < SL_BUILDN - 1 && build[n] && !(build[n] == ' ' && ++spaces == 2) &&
+               sl[SL_BUILD + n] == build[n]) n++;
+        if (sl[SL_BUILD + n] || (n < SL_BUILDN - 1 && build[n] && spaces < 2)) continue;
+        bi.slot = s;
+        bi.active = bb[BB_ACTIVE];
+        bi.ksum = sl[SL_SUM];
+        bi.gen = sl[SL_GEN];
+        kprintf("  boot partition's Image matches slot %c\n", (int)('A' + s));
+        return;
+    }
+#else
+    (void)bb;
+#endif
+}
 
 /* kernel.bootok = 1 (init, once the system is up): when this boot was a
  * try of a newly installed kernel, that slot becomes good and the tries
@@ -127,7 +164,7 @@ long bootinfo_text(char *buf, long max)
     on = 0;
     omax = max;
     if (!have_bi) { o_s("none: the firmware left no boot information\n"); return on; }
-    o_k("firmware"); o_s(MACHINE_NAME " " FIRMWARE " "); o_n(bi.firmware / 100); o_s(".");
+    o_k("firmware"); o_s(MACHINE_NAME " "); o_s(arch_firmware()); o_s(" "); o_n(bi.firmware / 100); o_s(".");
     o_n(bi.firmware / 10 % 10); o_n(bi.firmware % 10); o_s("\n");
     o_k("memory"); o_n(bi.memsz); o_s(" " UNITS "\n");
     o_kn("harts", bi.nharts);

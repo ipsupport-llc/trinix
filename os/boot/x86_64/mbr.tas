@@ -1,0 +1,75 @@
+; mbr.tas - the x86-64 boot sector (docs/PORT-X86-64.md §1: the
+; Proxmox disk). SeaBIOS loads this sector at 0x7C00 with DL the
+; boot drive. It saves the drive and the TFS partition's first LBA
+; (partition entry 1, written by mkboot.py) in the mailbox at
+; 0x7000, loads the second stage (128 sectors from LBA 1, in the
+; reserved area before the partition) to 0x20000 through the BIOS
+; disk extensions (int 13h AH=42h, 32 sectors at a time so no
+; transfer crosses a 64 KiB boundary), and jumps to it in real
+; mode. Anything failing puts 'E' on COM1 and halts.
+;
+; tas has no 16-bit mode, so the code is hand-encoded bytes, each
+; line commented with its instruction, like entry.tas's AP
+; trampoline. The mailbox (stage2.tas and loader.c use it too):
+;   0x7000  the boot drive (1 byte)
+;   0x7004  the TFS partition's first LBA (4 bytes)
+;   0x7008  the disk address packet (16 bytes)
+;   0x7020  the E820 count (4 bytes), entries of 24 from 0x7024
+;   0x7300  the struct bootinfo the loader leaves for the kernel
+; Linked raw at 0x7C00 (os/kernel/arch/x86_64/Makefile.inc); the
+; image must come out at exactly 512 bytes (mkboot.py checks).
+        .text
+        .global _start
+_start:
+        .byte 250                       ; cli
+        .byte 49, 192                   ; xor ax, ax
+        .byte 142, 216                  ; mov ds, ax
+        .byte 142, 192                  ; mov es, ax
+        .byte 142, 208                  ; mov ss, ax
+        .byte 188, 0, 124               ; mov sp, 0x7C00
+        .byte 136, 22, 0, 112           ; mov [0x7000], dl
+        .byte 161, 198, 125             ; mov ax, [0x7DC6]  (entry 1's LBA, low)
+        .byte 163, 4, 112               ; mov [0x7004], ax
+        .byte 161, 200, 125             ; mov ax, [0x7DC8]  (high)
+        .byte 163, 6, 112               ; mov [0x7006], ax
+        .byte 180, 65                   ; mov ah, 0x41      (extensions?)
+        .byte 187, 170, 85              ; mov bx, 0x55AA
+        .byte 138, 22, 0, 112           ; mov dl, [0x7000]
+        .byte 205, 19                   ; int 13h
+        .byte 114, 87                   ; jc .Lfail (+87)
+; load 128 sectors from LBA 1 to 0x20000, 32 at a time:
+; cx = sectors left, bx = the buffer's segment, di = the LBA (low)
+        .byte 185, 128, 0               ; mov cx, 128
+        .byte 187, 0, 32                ; mov bx, 0x2000
+        .byte 191, 1, 0                 ; mov di, 1
+.Lload:
+        .byte 198, 6, 8, 112, 16        ; mov byte [0x7008], 16   (packet size)
+        .byte 198, 6, 9, 112, 0         ; mov byte [0x7009], 0
+        .byte 199, 6, 10, 112, 32, 0    ; mov word [0x700A], 32   (count)
+        .byte 199, 6, 12, 112, 0, 0     ; mov word [0x700C], 0    (offset)
+        .byte 137, 30, 14, 112          ; mov [0x700E], bx        (segment)
+        .byte 137, 62, 16, 112          ; mov [0x7010], di        (LBA low)
+        .byte 199, 6, 18, 112, 0, 0     ; mov word [0x7012], 0
+        .byte 199, 6, 20, 112, 0, 0     ; mov word [0x7014], 0
+        .byte 199, 6, 22, 112, 0, 0     ; mov word [0x7016], 0    (LBA high)
+        .byte 190, 8, 112               ; mov si, 0x7008
+        .byte 180, 66                   ; mov ah, 0x42
+        .byte 138, 22, 0, 112           ; mov dl, [0x7000]
+        .byte 205, 19                   ; int 13h
+        .byte 114, 17                   ; jc .Lfail (+17)
+        .byte 131, 199, 32              ; add di, 32
+        .byte 129, 195, 0, 4            ; add bx, 0x400
+        .byte 131, 233, 32              ; sub cx, 32
+        .byte 117, 183                  ; jnz .Lload (-73)
+        .byte 234, 0, 0, 0, 32          ; jmp 0x2000:0000
+.Lfail:
+        .byte 186, 248, 3               ; mov dx, 0x3F8
+        .byte 176, 69                   ; mov al, 'E'
+        .byte 238                       ; out dx, al
+        .byte 244                       ; hlt
+        .byte 235, 253                  ; jmp .Lfail+6 (the hlt)
+; up to the partition table at 446: zeros (mkboot.py writes the
+; one entry: bootable, type 0x9F, the TFS partition)
+        .zero 309
+        .zero 64                        ; the partition table
+        .byte 85, 170                   ; the boot signature

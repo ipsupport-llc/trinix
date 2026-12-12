@@ -15,8 +15,7 @@ long mod_init(void)
 
 long mod_exit(void)
 {
-    NIC(NET_RXCTL) = 0;                         /* disarm: rxbuf goes away */
     irq_register(IRQ_NET, 0);
-    netdev_unregister(&dev);
+    tnic_stop();
     return 0;
 }

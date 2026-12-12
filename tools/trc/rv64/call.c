@@ -38,7 +38,7 @@ void rv_call(struct node *n)
     }
     if (!direct) {                                  /* the function's address first */
         rv_expr(f);
-        rv_push(RA0);
+        rv_push_mem(RA0);
     }
     for (int i = nargs - 1; i >= 0; i--) {
         struct node *a = args[i];
@@ -48,7 +48,7 @@ void rv_call(struct node *n)
             rv_addi(RA1, RS0, tmp);
             rv_copy(a->ty->size, rv_align(a->ty));
         } else rv_expr(a);
-        rv_push(RA0);
+        rv_push_mem(RA0);
     }
     if (rsize > 16) {                               /* the hidden result pointer: slot 0 */
         sret = rv_temp(rsize);
@@ -66,6 +66,7 @@ void rv_call(struct node *n)
         k += slots_of(t);
     }
     if (k > 8) rv_note_out(8 * (k - 8));
+    rv_call_saves();                                /* the caller's waiting temporaries */
     if (direct) {
         f->sym->used = 1;
         emit("CALL %s", f->sym->asmname);
@@ -73,6 +74,7 @@ void rv_call(struct node *n)
         rv_mem("LD", RT2, rv_spill_slot(base), RS0);
         emit("JALR ra, 0(t2)");
     }
+    rv_call_restores();
     rv_depth = base;
     if (sret) rv_addi(RA0, RS0, sret);
     else if (rsize) {                               /* a0:a1 into a temporary */

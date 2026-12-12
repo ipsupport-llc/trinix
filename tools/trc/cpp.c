@@ -120,20 +120,25 @@ static void do_define(struct tok *t)
     /* function-like when '(' follows the name directly (directive()) */
     if (b && b->kind == T_PUNCT && !strcmp(b->s, "(") && b->line == t->line &&
         t->val == 0) {
+        char *params[MAXMPARAMS];
         m->funclike = 1;
         b = b->next;
         while (b && !(b->kind == T_PUNCT && !strcmp(b->s, ")"))) {
+            char *p = 0;
             if (b->kind == T_PUNCT && !strcmp(b->s, "...")) {
                 /* C99 "...", or GNU "name..." which names the rest */
                 struct tok *prev = t->next;
                 while (prev && prev->next != b) prev = prev->next;
-                int named = prev && prev->kind == T_ID;
-                if (!named && m->nparams < 16) m->params[m->nparams++] = intern("__VA_ARGS__");
+                if (!(prev && prev->kind == T_ID)) p = intern("__VA_ARGS__");
                 m->variadic = 1;
-            } else if (b->kind == T_ID && m->nparams < 16) m->params[m->nparams++] = b->s;
+            } else if (b->kind == T_ID) p = b->s;
+            if (p && m->nparams == MAXMPARAMS) fatal("too many macro parameters", m->name);
+            if (p) params[m->nparams++] = p;
             b = b->next;
         }
         if (b) b = b->next;
+        m->params = xalloc((m->nparams ? m->nparams : 1) * sizeof(char *));
+        memcpy(m->params, params, m->nparams * sizeof(char *));
     }
     m->body = b;
     undef(m->name);
@@ -218,7 +223,25 @@ static void directive(void)
     }
     if (!strcmp(name, "undef")) { if (rest && rest->kind == T_ID) undef(rest->s); return; }
     if (!strcmp(name, "include")) { do_include(rest); return; }
-    if (!strcmp(name, "error")) { fatal("#error", rest && rest->s ? rest->s : 0); return; }
+    if (!strcmp(name, "error") || !strcmp(name, "warning")) {
+        /* the directive's text, its tokens as written (C23 #warning) */
+        static char text[256];
+        int n = 0;
+        for (struct tok *t = rest; t && t->kind != T_EOF && n < (int)sizeof text - 2; t = t->next) {
+            if (n && t->space) text[n++] = ' ';
+            if (t->kind == T_STR) {             /* its characters, ASCII as written, others '?' */
+                text[n++] = '"';
+                for (int i = 0; i < t->slen && n < (int)sizeof text - 2; i++)
+                    text[n++] = t->str[i] >= 32 && t->str[i] < 127 ? (char)t->str[i] : '?';
+                if (n < (int)sizeof text - 1) text[n++] = '"';
+            } else if (t->kind == T_NUM && !t->s) n += snprintf(text + n, sizeof text - n, "%ld", t->val);
+            else for (char *c = t->s; c && *c && n < (int)sizeof text - 1; c++) text[n++] = *c;
+        }
+        text[n] = 0;
+        if (name[0] == 'e') fatal("#error", n ? text : 0);
+        else warning_at(d->file, d->line, "#warning", n ? text : 0);
+        return;
+    }
     if (!strcmp(name, "pragma")) {
         /* #pragma trc byte_char: unsigned char is a byte (0..255) for the
          * rest of the file, for ports that count on 8-bit wrap-around */
@@ -318,10 +341,10 @@ static void int_text(struct tok *t, char *a)
 
 static void expand(struct macro *m, struct tok *at)
 {
-    struct tok *args[16];
-    struct tok *argt[16];
+    struct tok *args[MAXMPARAMS];
+    struct tok *argt[MAXMPARAMS];
     int nargs = 0;
-    for (int i = 0; i < 16; i++) { args[i] = 0; argt[i] = 0; }
+    for (int i = 0; i < MAXMPARAMS; i++) { args[i] = 0; argt[i] = 0; }
     if (m->funclike) {
         struct tok *t = pp_raw();      /* '(' */
         int depth = 0;
@@ -345,7 +368,7 @@ static void expand(struct macro *m, struct tok *at)
                 continue;
             }
             if (nargs == 0) nargs = 1;
-            if (nargs > 16) fatal("too many macro arguments", m->name);
+            if (nargs > MAXMPARAMS) fatal("too many macro arguments", m->name);
             t->next = 0;
             if (argt[nargs - 1]) argt[nargs - 1]->next = t; else args[nargs - 1] = t;
             argt[nargs - 1] = t;

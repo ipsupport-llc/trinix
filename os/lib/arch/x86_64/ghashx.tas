@@ -1,0 +1,89 @@
+; ghashx.tas - x86-64: one GHASH multiply on PCLMULQDQ, for the TLS
+; port's gcm.c, which calls this only when <cpuid.h> says
+; CPUID_PCLMUL and CPUID_SSSE3 and keeps its table multiply
+; everywhere else. GHASH reads a block's first bit as the
+; coefficient of x^0 and its last as x^127 (modulo x^128 + x^7 +
+; x^2 + x + 1); PCLMULQDQ multiplies polynomials whose coefficient
+; of x^i is bit i of the register. Byte for byte the two agree once
+; each byte's bits are reversed (the byte order is the same), so y
+; is bit-reversed on the way in and back on the way out - one
+; PSHUFB a nibble with two tables - and H arrives bit-reversed
+; already (hr, made by gcm.c at key setup). The 256-bit product is
+; four PCLMULQDQ; the reduction folds the top half down with the
+; modulus' low terms (x^7 + x^2 + x + 1, the byte 135) twice, the
+; second fold for the seven bits the first can leave above x^127.
+; No table is indexed by the data, and the instructions are data
+; independent in time.
+        .text
+        .global ghashx_mult
+
+; the tables, loaded by ghashx_mult into xmm8..xmm11
+; xmm1 = its bytes' bits reversed (xmm12..xmm14 scratch). PSHUFB
+; takes the table as its destination and the indices as its source.
+.Lbitrev:
+        MOVDQA xmm12, xmm1
+        PAND   xmm12, xmm8              ; the low nibbles, as indices
+        MOVDQA xmm14, xmm9
+        PSHUFB xmm14, xmm12             ; each reversed, in the high place
+        MOVDQA xmm13, xmm1
+        PSRLD  xmm13, 4
+        PAND   xmm13, xmm8              ; the high nibbles, now low
+        MOVDQA xmm12, xmm10
+        PSHUFB xmm12, xmm13             ; each reversed
+        POR    xmm12, xmm14
+        MOVDQA xmm1, xmm12
+        RET
+
+; void ghashx_mult(unsigned char y[16], const unsigned char *hr)
+ghashx_mult:
+        LA     rax, ghashx_mask0f
+        MOVDQA xmm8, 0(rax)
+        MOVDQA xmm9, 16(rax)
+        MOVDQA xmm10, 32(rax)
+        MOVDQA xmm11, 48(rax)           ; the modulus' low byte, 135
+        MOVDQU xmm1, 0(rdi)
+        CALL   .Lbitrev
+        MOVDQU xmm2, 0(rsi)
+        ; the product: xmm3 its low 128 bits, xmm4 its high
+        MOVDQA xmm3, xmm1
+        PCLMULQDQ xmm3, xmm2, 0
+        MOVDQA xmm4, xmm1
+        PCLMULQDQ xmm4, xmm2, 17
+        MOVDQA xmm5, xmm1
+        PCLMULQDQ xmm5, xmm2, 16
+        MOVDQA xmm6, xmm1
+        PCLMULQDQ xmm6, xmm2, 1
+        PXOR   xmm5, xmm6
+        MOVDQA xmm6, xmm5
+        PSLLDQ xmm6, 8
+        PXOR   xmm3, xmm6
+        PSRLDQ xmm5, 8
+        PXOR   xmm4, xmm5
+        ; fold the high half down: xmm4 * 135, in its two halves.
+        ; PCLMULQDQ's immediate picks the destination's half with
+        ; bit 0 and the source's with bit 4, so 1 is "xmm6's high
+        ; half times 135" and 16 would take the source's empty high
+        MOVDQA xmm5, xmm4
+        PCLMULQDQ xmm5, xmm11, 0
+        PXOR   xmm3, xmm5
+        MOVDQA xmm6, xmm4
+        PCLMULQDQ xmm6, xmm11, 1        ; to stand at x^64
+        MOVDQA xmm7, xmm6
+        PSLLDQ xmm7, 8
+        PXOR   xmm3, xmm7
+        PSRLDQ xmm6, 8                  ; what is still above x^127
+        PCLMULQDQ xmm6, xmm11, 0
+        PXOR   xmm3, xmm6
+        MOVDQA xmm1, xmm3
+        CALL   .Lbitrev
+        MOVDQU 0(rdi), xmm1
+        RET
+
+        .data
+        .align 16
+ghashx_mask0f:
+        .byte 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15
+        ; a nibble reversed, in the high place; then in the low
+        .byte 0, 128, 64, 192, 32, 160, 96, 224, 16, 144, 80, 208, 48, 176, 112, 240
+        .byte 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15
+        .dword 135, 0

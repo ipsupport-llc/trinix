@@ -1,0 +1,58 @@
+# loop else: it runs when break did not leave the loop
+
+for i in range(3):
+    if i == 1:
+        break
+else:
+    print("for no")
+print("after")
+for i in range(3):
+    pass
+else:
+    print("for yes")
+
+n = 0
+while n < 3:
+    n += 1
+    if n == 2:
+        break
+else:
+    print("while no")
+while n < 5:
+    n += 1
+else:
+    print("while yes", n)
+
+# continue does not count as leaving the loop
+for i in range(4):
+    if i < 3:
+        continue
+    print("last", i)
+else:
+    print("continued")
+
+# a break in an inner loop is not one in the outer loop
+for i in range(2):
+    for j in range(2):
+        if j == 0:
+            break
+    else:
+        print("inner no")
+    print("outer body", i)
+else:
+    print("outer yes")
+
+# zero iterations and iterators take the same path
+while False:
+    print("never")
+else:
+    print("zero yes")
+for i, x in enumerate([7]):
+    print("iter", i, x)
+else:
+    print("iter yes")
+empty: list[int] = []
+for x in reversed(empty):
+    print("never", x)
+else:
+    print("empty reversed")

@@ -164,8 +164,12 @@ static struct param *param_list(int *variadic, int *oldstyle)
 static struct type *suffix(struct type *base)
 {
     if (accept("[")) {
-        long n = -1;
-        if (!is("]")) n = const_expr();
+        long n = -1;                    /* -1: no size given (int a[]) */
+        if (!is("]")) {
+            n = const_expr();
+            /* a static assertion's trick (char x[cond ? 1 : -1]) must stop the build */
+            if (n < 0) error("array size is negative", 0);
+        }
         expect("]");
         struct type *inner = suffix(base);
         return array_of(inner, n);
@@ -187,7 +191,7 @@ struct type *declarator(struct type *base, char **name)
 {
     while (accept("*")) {
         base = ptr_to(base);
-        while (iskw("const") || iskw("volatile")) next();
+        while (iskw("const") || iskw("volatile") || iskw("restrict") || iskw("__restrict")) next();
     }
     if (is("(")) {
         struct tok *p = peek();

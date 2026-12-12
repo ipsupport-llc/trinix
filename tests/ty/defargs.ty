@@ -1,0 +1,66 @@
+# default and keyword arguments, evaluation order, and nested functions
+
+order: list[int] = []
+
+
+def note(x: int) -> int:
+    order.append(x)
+    return x
+
+
+print("before")
+
+
+def f(a: int, b: int = 3, c: str = "x") -> int:
+    return a * 100 + b * 10 + len(c)
+
+
+def g(a: int = note(1), b: int = note(2)) -> int:
+    return a * 10 + b
+
+
+print("middle", order)
+print(f(1), f(1, b=4), f(b=4, a=1), f(1, c="xy"), f(a=2, c="zz", b=5))
+print(g(), g(), order)
+
+
+def three(a: int, b: int, c: int) -> int:
+    return a * 100 + b * 10 + c
+
+
+print(three(note(3), c=note(5), b=note(4)), order)
+
+
+def outer(x: int = 7) -> int:
+    def inner(a: int, b: int = x) -> int:
+        return a + b
+    return inner(1) + inner(1, b=2)
+
+
+def capture_at_def() -> list[int]:
+    x = 1
+    def inner(a: int = x) -> int:
+        return a
+    x = 2
+    return [inner(), x]
+
+
+def redefine(n: int) -> list[int]:
+    def inner(a: int = n) -> int:
+        return a
+    one = inner()
+    def inner2(a: int = n + 1) -> int:
+        return a
+    return [one, inner2()]
+
+
+print(outer(), outer(9))
+print(capture_at_def())
+print(redefine(4))
+
+
+def types(s: str = "ab", b: bool = True, t: tuple[int, str] = (1, "x")) -> str:
+    return s + str(b) + str(t)
+
+
+print(types(), types(s="q", t=(2, "y"), b=False))

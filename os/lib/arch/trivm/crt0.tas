@@ -1,10 +1,20 @@
 ; crt0.tas - process start: argc, argv, envp are on the stack (docs/OS.md).
         .text
         .global _start
-        .extern main, exit, environ
+        .extern main, exit, environ, __init_progname
 _start: LDW   r1, 0(sp)             ; argc
         LDW   r2, 3(sp)             ; argv
         LDW   r3, 6(sp)             ; envp
+        PUSH  r1                    ; keep main's arguments over the call
+        PUSH  r2
+        PUSH  r3
+        LDW   r4, 0(r2)             ; argv[0]
+        PUSH  r4
+        CALL  __init_progname
+        POP   r4                    ; the argument
+        POP   r3
+        POP   r2
+        POP   r1
         MOVI  r4, environ
         STW   r3, 0(r4)
         MOVI  fp, 0

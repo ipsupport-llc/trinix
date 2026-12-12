@@ -1,0 +1,111 @@
+#!/usr/bin/ty
+# snake - eat the food, grow, keep off the walls and yourself (games(6))
+# Arrow keys or hjkl steer, p pauses, q quits.
+import os
+import random
+import sys
+import term
+
+WIDTH = 40
+HEIGHT = 20
+START = 4                  # the snake's starting length
+TICK = 120                 # milliseconds per step at the start; faster as it grows
+
+STEPS = {"UP": (-1, 0), "DOWN": (1, 0), "LEFT": (0, -1), "RIGHT": (0, 1),
+         "k": (-1, 0), "j": (1, 0), "h": (0, -1), "l": (0, 1)}
+
+
+def seed_from_env() -> None:
+    s = os.getenv("GAMES_SEED", "")
+    if s.isdigit():
+        random.seed(int(s))
+
+
+def place_food(snake: list[tuple[int, int]]) -> tuple[int, int]:
+    free = [(r, c) for r in range(HEIGHT) for c in range(WIDTH) if (r, c) not in snake]
+    return random.choice(free)
+
+
+def draw(snake: list[tuple[int, int]], food: tuple[int, int], score: int, best: int, note: str) -> None:
+    body = set(snake)
+    out = term.clear() + term.move(0, 0) + "+" + "-" * WIDTH + "+"
+    for r in range(HEIGHT):
+        row = ""
+        for c in range(WIDTH):
+            p = (r, c)
+            row += "@" if p == snake[0] else "o" if p in body else "*" if p == food else " "
+        out += term.move(r + 1, 0) + "|" + row + "|"
+    out += term.move(HEIGHT + 1, 0) + "+" + "-" * WIDTH + "+"
+    out += term.move(HEIGHT + 2, 0) + f" score {score}   best {best}   arrows/hjkl, p pause, q quit"
+    if note:
+        out += term.move(HEIGHT // 2, (WIDTH + 2 - len(note)) // 2) + term.inverse() + note + term.style(-1, -1, False)
+    term.frame(out)
+
+
+def play(best: int) -> int:
+    """One game; returns its score, or -1 when the player quits."""
+    snake = [(HEIGHT // 2, WIDTH // 2 - i) for i in range(START)]
+    heading = (0, 1)
+    food = place_food(snake)
+    score = 0
+    paused = False
+    while True:
+        draw(snake, food, score, best, "paused: p goes on" if paused else "")
+        # one key per step: the wait is the step's time, a key ends it early
+        k = term.key(-1 if paused else max(50, TICK - 2 * (len(snake) - START)))
+        if k == "q" or k == "Q" or k == "EOF":
+            return -1
+        if k == "p" or k == "P":
+            paused = not paused
+            continue
+        if paused:
+            continue
+        if k in STEPS:
+            d = STEPS[k]
+            if (d[0] + heading[0], d[1] + heading[1]) != (0, 0):   # no reversing into yourself
+                heading = d
+        head = (snake[0][0] + heading[0], snake[0][1] + heading[1])
+        grows = head == food
+        body = snake if grows else snake[:-1]   # the tail moves away this step
+        if not (0 <= head[0] < HEIGHT and 0 <= head[1] < WIDTH) or head in body:
+            return score
+        snake.insert(0, head)
+        if grows:
+            score += 10
+            if len(snake) == WIDTH * HEIGHT:
+                return score
+            food = place_food(snake)
+        else:
+            snake.pop()
+
+
+def main() -> int:
+    if not term.start():
+        print("snake needs a terminal on both input and output.")
+        return 1
+    seed_from_env()
+    best = 0
+    try:
+        size = term.size()
+        if size[0] < HEIGHT + 3 or size[1] < WIDTH + 2:
+            term.stop()
+            print(f"snake needs a {WIDTH + 2}x{HEIGHT + 3} terminal; this one is {size[1]}x{size[0]}.")
+            return 1
+        while True:
+            score = play(best)
+            if score < 0:
+                return 0
+            best = max(best, score)
+            draw([(-1, -1)], (-1, -1), score, best, f"game over: {score}. r again, q quit")
+            while True:
+                k = term.key(-1)
+                if k == "r" or k == "R":
+                    break
+                if k == "q" or k == "Q" or k == "EOF":
+                    return 0
+    finally:
+        term.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+# m4: OpenBSD's macro processor, ports/m4 (ports/m4/TRINIX.md)
+name = m4
+version = 20261014
+revision = 1
+summary = the m4 macro language processor: m4 FILE...
+license = BSD-3-Clause AND ISC AND BSD-2-Clause
+homepage = https://www.openbsd.org
+machines = trivm riscv64 x86_64
+depends =
+file = bin/m4 {build}/ports/m4/m4.{x}
+link = bin/m4
+file = share/man/man1/m4.md out/man/man1/m4.md
+link = share/man/man1/m4.md
+file = share/licenses/m4 licenses/m4.txt
+link = share/licenses/m4

@@ -1,0 +1,11 @@
+preset 0 and CRC64 test passed
+preset 2 and CRC32 round trip passed
+test rejected a truncated stream
+xzcat decoded two streams
+listing reported two streams and two blocks with CRC32 and CRC64
+pipe round trip passed
+host SHA-256 archive matched
+xz: Adjusted LZMA2 dictionary size from 8 MiB to 2 MiB to not exceed the memory usage limit of 24 MiB
+tar -J round trip passed
+default level on 30 KB of words passed
+owner of owned.txt.xz: 1000

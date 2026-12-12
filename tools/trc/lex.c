@@ -21,7 +21,7 @@ struct tok *rawpeek;
 static struct tok *peektok;
 struct tok *tok;
 int byte_char, int32_conv;
-char *incdirs[8];
+char *incdirs[MAXINCDIRS];
 int nincdirs;
 int nerrors;
 
@@ -69,6 +69,14 @@ void error(char *msg, char *arg)
     if (nerrors > 20) exit(1);
 }
 
+/* a diagnostic that does not stop the compile (#warning) */
+void warning_at(char *file, int line, char *msg, char *arg)
+{
+    fprintf(stderr, "%s:%d: warning: %s%s%s\n", file, line, msg, arg ? " " : "", arg ? arg : "");
+}
+
+void warning(char *msg, char *arg) { warning_at(where_file(), where_line(), msg, arg); }
+
 void fatal(char *msg, char *arg)
 {
     error(msg, arg);
@@ -97,6 +105,11 @@ static int rawc(void)
     if (c == '\\') {
         int d = rd();
         if (d == '\n') { src->line++; return rawc(); }
+        if (d == '\r') {                  /* a CRLF file's splice (decNumber) */
+            int e = rd();
+            if (e == '\n') { src->line++; return rawc(); }
+            unrd(e);
+        }
         unrd(d);
     }
     return c;

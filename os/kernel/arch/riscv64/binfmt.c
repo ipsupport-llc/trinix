@@ -65,9 +65,13 @@ int binfmt_load(struct proc *p, struct inode *ip, long *entry)
         if (uvm_map_zero(p, ph.vaddr, ph.vaddr + ph.memsz) < 0 ||
             load_seg(p, ip, ph.vaddr, ph.offset, ph.filesz) < 0)
             return -ENOMEM;
-        if (!(ph.flags & PF_W))                         /* text: read-only */
+        if (!(ph.flags & PF_W)) {                       /* text: read-only */
             for (long pg = ph.vaddr / PAGE; pg * PAGE < ph.vaddr + ph.memsz; pg++)
                 pmap_enter(p->tg->pt, pg, pmap_lookup(p->tg->pt, pg, 0), PROT_R);
+            long lo = ph.vaddr / PAGE * PAGE, hi = pageup(ph.vaddr + ph.memsz);
+            if (!p->tg->text_hi || lo < p->tg->text_lo) p->tg->text_lo = lo;
+            if (hi > p->tg->text_hi) p->tg->text_hi = hi;
+        }
         if (ph.vaddr + ph.memsz > top) top = ph.vaddr + ph.memsz;
     }
     if (!top) return -ENOEXEC;

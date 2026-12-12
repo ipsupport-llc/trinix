@@ -1,0 +1,22 @@
+bc_PROGS = bc dc
+bc_LIBSRC = src/args.c src/bc.c src/bc_lex.c src/bc_parse.c \
+	src/data.c src/dc.c src/dc_lex.c src/dc_parse.c src/file.c src/lang.c \
+	src/lex.c src/num.c src/opt.c src/parse.c src/program.c src/rand.c \
+	src/read.c src/vector.c src/vm.c gen/bc_help.c gen/dc_help.c \
+	gen/lib.c gen/lib2.c
+bc_MAN = manuals/bc/HN.1 manuals/dc/HN.1
+
+bc_flags = -I ports/bc/include -DBC_ENABLED=1 -DDC_ENABLED=1 \
+	-DNDEBUG -DBC_ENABLE_LIBRARY=0 -DBC_LONG_BIT=32 -DBUILD_TYPE=HN -DEXECPREFIX= -DMAINEXEC=bc \
+	-DBC_ENABLE_EXTRA_MATH=1 -DBC_ENABLE_NLS=0 -DBC_ENABLE_HISTORY=0 \
+	-DBC_DEFAULT_BANNER=0 -DBC_DEFAULT_SIGINT_RESET=1 \
+	-DBC_DEFAULT_TTY_MODE=1 -DBC_DEFAULT_PROMPT=1 \
+	-DBC_DEFAULT_EXPR_EXIT=1 -DBC_DEFAULT_DIGIT_CLAMP=0 \
+	-DDC_DEFAULT_SIGINT_RESET=1 -DDC_DEFAULT_TTY_MODE=0 \
+	-DDC_DEFAULT_PROMPT=0 -DDC_DEFAULT_EXPR_EXIT=1 -DDC_DEFAULT_DIGIT_CLAMP=0
+
+$(OSO)/ports/bc/%.tas: TRC += $(bc_flags)
+$(addprefix $(OSO)/ports/bc/,$(bc_LIBSRC:.c=.tas) src/main.tas): ports/bc/Makefile.trinix
+# Both entry points link the same objects. Upstream dispatches by argv[0].
+$(OSO)/ports/bc/bc.o $(OSO)/ports/bc/dc.o: $(OSO)/ports/bc/src/main.o
+	cp $< $@
