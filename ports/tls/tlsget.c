@@ -1,7 +1,7 @@
 /* tlsget - a TLS 1.3 client from the shell, the TLS library's test and
  * measuring tool (TRINIX.md).
  *
- *   tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]
+ *   tlsget [-k] [-q] [-s chacha|aes|aes256] [-c CAFILE] [-n NAME] HOST PORT [PATH]
  *   tlsget -t                  known-answer tests (AES-GCM, HKDF, X.509 times)
  *
  * Connects, does the handshake (-k: without checking the certificate;
@@ -75,7 +75,7 @@ static void kat(void)
     unsigned char k[16], iv[12], p[64], a[20], h[16], zero[16], j[16], ej0[16], tag[16], out[64];
     struct ghash g;
     symmetric_key sk;
-    long y[4], i;
+    long y[GHASH_WORDS], i;
     tls_setup();
     /* the GCM specification's test case 4 (AES-128) */
     unhex("feffe9928665731c6d6a8f9467308308", k);
@@ -98,7 +98,7 @@ static void kat(void)
         for (m = 0; m < 16 && i + m < 60; m++) out[i + m] = (unsigned char)(p[i + m] ^ ks[m]);
     }
     check("aes-128-gcm case 4 ciphertext", out, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091");
-    y[0] = y[1] = y[2] = y[3] = 0;
+    ghash_zero(y);
     ghash_add(&g, y, a, 20);
     ghash_add(&g, y, out, 60);
     ghash_tag(&g, y, 20, 60, ej0, tag);
@@ -108,19 +108,38 @@ static void kat(void)
         unsigned char hs[32], th[32], out2[32], early[32], derived[32];
         unhex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac", hs);
         unhex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8", th);
-        tls_expand_label(hs, "c hs traffic", th, 32, out2, 32);
+        tls_expand_label(tls_sha256, hs, "c hs traffic", th, 32, out2, 32);
         check("rfc 8448 client handshake traffic secret", out2, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21");
-        tls_expand_label(out2, "key", 0, 0, out2, 16);
+        tls_expand_label(tls_sha256, out2, "key", 0, 0, out2, 16);
         check("rfc 8448 client handshake key", out2, "dbfaa693d1762c5b666af5d950258d01");
         memset(zero, 0, 16);
         memset(early, 0, 32);
-        tls_hkdf_extract(early, early, early);
+        tls_hkdf_extract(tls_sha256, early, early, 32, early);
         check("rfc 8448 early secret", early, "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a");
-        tls_derive(early, "derived", 0, derived);
+        tls_derive(tls_sha256, early, "derived", 0, derived);
         check("rfc 8448 derived", derived, "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba");
     }
     printf("%s\n", fails ? "kat FAIL" : "kat ok");
     exit(fails != 0);
+}
+
+/* tlsget -g KB: GHASH over KB kilobytes, its time and instructions */
+static void gbench(long kb)
+{
+    struct ghash g;
+    unsigned char h[16], buf[1024];
+    long y[8], i, t0, u0;
+    tls_setup();
+    memset(h, 7, 16);
+    memset(buf, 0x5a, sizeof buf);
+    ghash_init(&g, h);
+    ghash_zero(y);
+    t0 = ms();
+    u0 = uinstret();
+    for (i = 0; i < kb; i++) ghash_add(&g, y, buf, 1024);
+    printf("ghash %ld KB: %ld ms, %ld million user instructions (state %ld)\n",
+           kb, ms() - t0, u0 < 0 ? -1 : (uinstret() - u0) / 1000, y[0]);
+    exit(0);
 }
 
 int main(int argc, char **argv)
@@ -136,15 +155,16 @@ int main(int argc, char **argv)
     unsigned char buf[4096];
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "-t")) kat();
+        else if (!strcmp(argv[i], "-g") && i + 1 < argc) gbench(atol(argv[++i]));
         else if (!strcmp(argv[i], "-k")) verify = 0;
         else if (!strcmp(argv[i], "-q")) quiet = 1;
-        else if (!strcmp(argv[i], "-s") && i + 1 < argc) { i++; suite = !strcmp(argv[i], "aes") ? 0x1301 : 0x1303; }
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) { i++; suite = !strcmp(argv[i], "aes") ? 0x1301 : !strcmp(argv[i], "aes256") ? 0x1302 : 0x1303; }
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) cafile = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) name = argv[++i];
         else break;
     }
     if (argc - i < 2) {
-        fprintf(stderr, "usage: tlsget [-k] [-q] [-s chacha|aes] [-c CAFILE] [-n NAME] HOST PORT [PATH]\n       tlsget -t\n");
+        fprintf(stderr, "usage: tlsget [-k] [-q] [-s chacha|aes|aes256] [-c CAFILE] [-n NAME] HOST PORT [PATH]\n       tlsget -t\n       tlsget -g KB\n");
         return 2;
     }
     host = argv[i];

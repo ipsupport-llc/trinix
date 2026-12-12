@@ -6,4 +6,3 @@
 
 # functions used without their header: trc accepts the implicit
 # declaration, C99 does not (D1)
-os/bin/tnn.c | call to undeclared function 'uptime' | no <unistd.h> (D1)

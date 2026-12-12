@@ -1,0 +1,9 @@
+# Berkeley Yacc uses the standard LALR(1) skeleton, yaccpar.c.
+byacc_PROGS = yacc
+byacc_LIBSRC = closure.c error.c graph.c lalr.c lr0.c mkpar.c mstring.c \
+	output.c reader.c symtab.c verbose.c warshall.c yaccpar.c
+byacc_MAN = yacc.1
+
+$(OSO)/ports/byacc/%.tas: TRC += -DHAVE_CONFIG_H -DYYPATCH=$(shell cat ports/byacc/VERSION)
+$(OSO)/ports/byacc/yacc.tas: ports/byacc/main.c ports/byacc/VERSION
+$(OSO)/ports/byacc/yaccpar.tas: ports/byacc/VERSION

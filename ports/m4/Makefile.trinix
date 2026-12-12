@@ -1,0 +1,13 @@
+# trinix build of OpenBSD's m4 (TRINIX.md): the program is upstream's
+# main.c, the rest (including the parser and tokenizer generated on the
+# host, and the port's ohash compat.c) is libport.a. A package
+# (pkg/recipes/m4.recipe), not part of the base.
+m4_PROGS = m4
+m4_MAN = m4.1
+m4_LIBSRC = eval.c expr.c look.c misc.c gnum4.c trace.c parser.c tokenizer.c compat.c
+
+$(OSO)/ports/m4/%.tas: TRC += -DEXTENDED
+$(addprefix $(OSO)/ports/m4/,$(m4_LIBSRC:.c=.tas) main.tas): ports/m4/Makefile.trinix ports/m4/parser.h ports/m4/ohash.h
+# the program is main.c, not m4.c: an explicit link
+$(OSO)/ports/m4/m4.$(X): $(OSO)/ports/m4/main.o $(OSO)/ports/m4/libport.a $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
+	$(TLD) $(PROG_LDFLAGS) -o $@ $(OSO)/lib/crt0.o $< $(OSO)/ports/m4/libport.a $(OSO)/lib/libc.a

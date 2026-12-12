@@ -1,0 +1,2 @@
+There is a C program in src/hello.c. It must print a line that starts
+with "hello, trinix". Fix it if needed and build it to ./hello with cc.

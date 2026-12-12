@@ -4,11 +4,12 @@
 #include "net.h"
 
 #define NIC(k) MMIO(k)
-#define NIC_DMA(p) (RAM_BASE + V2P(p))
+#define NIC_DMA(p) ((long)(p))
 #include "../../tnic.h"
 
 long mod_init(void)
 {
+    if (rv_board) return -ENODEV;
     long r = tnic_init();
     if (r == -ENODEV) kprintf("tnic: no NIC (start trivm with -n)\n");
     return r;
@@ -16,8 +17,7 @@ long mod_init(void)
 
 long mod_exit(void)
 {
-    NIC(NET_RXCTL) = 0;                         /* disarm: rxbuf goes away */
     irq_register(IRQ_NET, 0);
-    netdev_unregister(&dev);
+    tnic_stop();
     return 0;
 }

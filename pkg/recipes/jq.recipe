@@ -1,0 +1,15 @@
+# jq 1.8.2, without oniguruma (ports/jq/TRINIX.md)
+name = jq
+version = 1.8.2
+revision = 1
+summary = the command-line JSON processor: jq FILTER FILE...
+license = MIT AND ICU AND LicenseRef-dtoa AND BSD-2-Clause
+homepage = https://jqlang.org
+machines = trivm riscv64 x86_64
+depends =
+file = bin/jq {build}/ports/jq/jq.{x}
+link = bin/jq
+file = share/man/man1/jq.md out/man/man1/jq.md
+link = share/man/man1/jq.md
+file = share/licenses/jq licenses/jq.txt
+link = share/licenses/jq

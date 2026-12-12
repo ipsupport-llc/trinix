@@ -11,18 +11,34 @@
 #define TLS_MAXPLAIN 16384
 #define TLS_MAXREC (TLS_MAXPLAIN + 256)
 
-/* GCM: the hash key H as four 32-bit words, and its multiples (gcm.c) */
-struct ghash { long h[16][4]; };
+/* GCM: the hash key H's multiples (gcm.c). On the binary machines a
+ * state is four 32-bit words; on trivm the same 128 bits are eight
+ * 16-bit chunks kept as trits (gcm.c), so y is GHASH_WORDS longs and
+ * is made the zero state with ghash_zero, not by writing zeros. */
+#ifdef __trivm__
+#define GHASH_WORDS 8
+#else
+#define GHASH_WORDS 4
+#endif
+struct ghash {
+    long h[16][GHASH_WORDS];
+#if defined(__x86_64__) && defined(__trinix__)
+    unsigned char hr[16];       /* H bit-reversed a byte, for PCLMULQDQ (gcm.c) */
+#endif
+};
+void ghash_zero(long *y);
+int tls_hw_aes(void);           /* record.c: /dev/crypto does AES-GCM (crypto(4)) */
 void ghash_init(struct ghash *g, const unsigned char *h);
-void ghash_add(struct ghash *g, long *y, const unsigned char *p, long n);   /* y: 4 words */
+void ghash_add(struct ghash *g, long *y, const unsigned char *p, long n);   /* y: GHASH_WORDS words */
 void ghash_tag(struct ghash *g, long *y, long alen, long clen, const unsigned char *ej0, unsigned char *tag);
 
 /* one direction's traffic keys */
 struct tls_key {
     int on;
-    unsigned char key[32], iv[12], secret[32];
+    unsigned char key[32], iv[12], secret[48];
+    int keylen;
     long seq;
-    symmetric_key aes;          /* AES-128-GCM */
+    symmetric_key aes;          /* AES-128-GCM, AES-256-GCM */
     struct ghash gcm;
 };
 
@@ -73,9 +89,10 @@ struct tls {
     unsigned char *hs;
     long hslen, hscap;
     struct tls_key rk, wk;
-    hash_state th;              /* the transcript hash */
+    hash_state th, th384;       /* the transcript hash: SHA-256 and SHA-384 until the suite says which */
+    int hash, hlen;             /* the suite's hash (a libtomcrypt index) and its length, 32 or 48 */
     unsigned char priv[32], pub[32], random[32], sid[32];
-    unsigned char hsecret[32], csecret[32], ssecret[32], master[32];
+    unsigned char hsecret[48], csecret[48], ssecret[48], master[48];
     unsigned char out[5 + TLS_MAXREC];
     /* the server's certificates */
     unsigned char *certmsg;
@@ -84,18 +101,19 @@ struct tls {
 };
 
 /* record.c */
-extern int tls_sha256;
+extern int tls_sha256, tls_sha384;
 void tls_setup(void);
 int tls_fail(struct tls *t, int kind, int alert, const char *reason, const char *msg);
 int tls_rec_read(struct tls *t);        /* 1 a record in plain/plen, 0 the end, -1 */
 int tls_rec_write(struct tls *t, int type, const unsigned char *p, long n);
 void tls_alert(struct tls *t, int desc);
-void tls_hkdf_extract(const unsigned char *salt, const unsigned char *ikm, unsigned char *out);
-void tls_expand_label(const unsigned char *secret, const char *label, const unsigned char *ctx, long ctxlen,
+/* the key schedule on hash h (tls_sha256, tls_sha384): secrets are its length */
+void tls_hkdf_extract(int h, const unsigned char *salt, const unsigned char *ikm, long ikmlen, unsigned char *out);
+void tls_expand_label(int h, const unsigned char *secret, const char *label, const unsigned char *ctx, long ctxlen,
                       unsigned char *out, long n);
-void tls_derive(const unsigned char *secret, const char *label, hash_state *th, unsigned char *out);
+void tls_derive(int h, const unsigned char *secret, const char *label, hash_state *th, unsigned char *out);
 void tls_set_key(struct tls *t, struct tls_key *k, const unsigned char *secret);
-void tls_hash_now(hash_state *th, unsigned char *out);
+void tls_hash_now(int h, hash_state *th, unsigned char *out);
 void tls_put16(unsigned char *p, long v);
 void tls_put24(unsigned char *p, long v);
 long tls_get16(const unsigned char *p);

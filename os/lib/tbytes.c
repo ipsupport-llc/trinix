@@ -28,8 +28,13 @@ int tb_encode(long t, unsigned char *b)
 
 /* the sequence at b (n bytes): its length and *t; 0 when it might
  * continue past n; -1 when b[0] starts no valid sequence */
-static int decode(const unsigned char *b, int n, long *t)
+int tb_decode(const unsigned char *b, int n, long *t)
 {
+    if (!n) return 0;
+#ifndef __trivm__
+    *t = b[0];
+    return 1;
+#endif
     int c = b[0], len, i;
     long v;
     if (c < 0x80) { *t = c; return 1; }
@@ -115,7 +120,7 @@ long tb_write(FILE *f, const unsigned char *buf, long n, struct tbstate *s)
             long t;
             memcpy(b, s->b, have);
             while (have < 4 && i < n) b[have++] = buf[i++];
-            int len = decode(b, have, &t);
+            int len = tb_decode(b, have, &t);
             if (len == 0) {                           /* wait for more bytes */
                 if (i < n) continue;
                 memcpy(s->b, b, have);
@@ -126,7 +131,7 @@ long tb_write(FILE *f, const unsigned char *buf, long n, struct tbstate *s)
             out[k++] = (char)t;
             s->n = have - len;
             memcpy(s->b, b + len, s->n);
-            if (i >= n && s->n && decode(s->b, s->n, &t) == 0) break;
+            if (i >= n && s->n && tb_decode(s->b, s->n, &t) == 0) break;
         }
     next:
         if (k == (long)sizeof out) {

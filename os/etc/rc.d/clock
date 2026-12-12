@@ -1,0 +1,41 @@
+# The machine's clock kept in local time (a Proxmox VM's RTC with
+# localtime on, a dual-boot PC): rc.conf's rtc_offset says how far it is
+# ahead of UTC, as ±HHMM or ±HH:MM (-0700, +03:00). The kernel then reads
+# the clock as UTC (kernel.rtc_offset moves the wall time by it) and
+# writes it back in that local time when the time is set and at
+# shutdown. Empty or 0: the clock keeps UTC (the default).
+. /etc/rc.subr
+
+name=clock
+start_cmd=clock_start
+stop_cmd=clock_stop
+
+clock_start()
+{
+    off=$rtc_offset
+    case "$off" in
+    ""|0|+0000|-0000|+00:00|-00:00) return 0 ;;
+    [+-][0-9][0-9][0-9][0-9]|[+-][0-9][0-9]:[0-9][0-9]) : ;;
+    *) /bin/logger -s -t clock "rtc_offset=$off: want ±HHMM or ±HH:MM"; return 1 ;;
+    esac
+    sign=${off%"${off#?}"}
+    digits=${off#?}
+    case $digits in *:*) digits=${digits%%:*}${digits#*:} ;; esac
+    h=${digits%??}
+    m=${digits#??}
+    secs=$(( (${h#0} * 3600 + ${m#0} * 60) ))
+    [ "$sign" = - ] && secs=$(( -secs ))
+    /bin/sysctl kernel.rtc_offset=$secs > /dev/null
+}
+
+clock_stop()
+{
+    return 0
+}
+
+load_rc_config
+if [ "$clock_enable" = AUTO ]; then
+    clock_enable=NO
+    [ -n "$rtc_offset" ] && clock_enable=YES
+fi
+run_rc_command "$1"

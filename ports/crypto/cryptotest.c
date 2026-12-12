@@ -23,8 +23,20 @@
  *   cryptotest ecdh BITS PRIV PEERPUB    (ANSI X9.63 public key)
  *   cryptotest ecdsasign BITS PRIV FILE  cryptotest ecdsaverify BITS PUB R S FILE
  *   cryptotest random N            N bytes from genrandom()
- *   cryptotest bench ALG N         N units of work, and the user-mode
- *                                  instructions they took (thousands)
+ *   cryptotest hw [N]              /dev/crypto (crypto(4)) against this
+ *                                  code: N random AES operations (200),
+ *                                  then N/4 hashes in random pieces
+ *   cryptotest hwbench MODE KB     /dev/crypto's AES-128 MODE (ctr gcm
+ *                                  cbc ecb) or hash (sha256 sha512) over
+ *                                  KB kilobytes, 16 KB a call
+ *   cryptotest bench ALG N         N units of work, the user-mode
+ *                                  instructions they took (thousands,
+ *                                  trivm only) and their wall time;
+ *                                  ALG bnOP@BITS benches one bignum op
+ *                                  (mul sqr mulmod mont mod expt exptd
+ *                                  fromubin toubin; bnOP@BITS#C sets
+ *                                  the Karatsuba cutoffs to C digits
+ *                                  for tuning)
  *
  * Hex arguments may also be given as @file. Byte files are files of
  * trytes 0..255 (tfs putb/getb).
@@ -34,8 +46,11 @@
 #include "curve25519.h"
 #include "dh_groups.h"
 #include "ltc_prng.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/crypto.h>
 
 void genrandom(unsigned char *buf, unsigned int len);
 mp_err trinix_mp_rand_source(void *out, size_t size);
@@ -590,29 +605,43 @@ static void rsa_pad(struct rsakey *k, const unsigned char *msg, unsigned long le
     mp_from_ubin(em, buf, n);
 }
 
-/* dropbear's buf_put_rsa_sign: base and exponent blinding, no CRT */
+/* dropbear's buf_put_rsa_sign as trinix builds it: base blinding,
+ * then CRT with per-prime exponent blinding and a verify of the
+ * result (ports/dropbear/src/rsa.c) */
 static void rsa_sign(struct rsakey *k, const unsigned char *msg, unsigned long len, unsigned char *sig)
 {
-    mp_int em, r, s, rinv, emb, phi, b, bmax, bd, t;
+    mp_int em, r, s, rinv, emb, pm1, b, bmax, bd, t, m2;
     size_t nsize = mp_ubin_size(&k->n), w;
-    mp_init_multi(&em, &r, &s, &rinv, &emb, &phi, &b, &bmax, &bd, &t, NULL);
+    mp_init_multi(&em, &r, &s, &rinv, &emb, &pm1, &b, &bmax, &bd, &t, &m2, NULL);
     rsa_pad(k, msg, len, &em);
     random_below(&k->n, &r);
     mp_exptmod(&r, &k->e, &k->n, &s);           /* r^e */
     mp_invmod(&r, &k->n, &rinv);
     mp_mulmod(&em, &s, &k->n, &emb);            /* em * r^e */
     mp_set_u64(&bmax, UINT64_MAX);
+    mp_sub_d(&k->p, 1, &pm1);
+    mp_mod(&k->d, &pm1, &bd);                   /* dp */
     random_below(&bmax, &b);                    /* 64-bit b */
-    mp_add_d(&k->n, 1, &phi);
-    mp_sub(&phi, &k->p, &t);
-    mp_sub(&t, &k->q, &phi);                    /* phi = n + 1 - p - q */
-    mp_mul(&b, &phi, &t);
-    mp_add(&k->d, &t, &bd);                     /* d + b*phi */
-    mp_exptmod(&emb, &bd, &k->n, &t);           /* (em r^e)^(d + b phi) */
+    mp_mul(&b, &pm1, &t);
+    mp_add(&bd, &t, &bd);                       /* dp + b*(p-1) */
+    mp_exptmod(&emb, &bd, &k->p, &s);           /* m1 */
+    mp_sub_d(&k->q, 1, &pm1);
+    mp_mod(&k->d, &pm1, &bd);                   /* dq */
+    random_below(&bmax, &b);
+    mp_mul(&b, &pm1, &t);
+    mp_add(&bd, &t, &bd);                       /* dq + b*(q-1) */
+    mp_exptmod(&emb, &bd, &k->q, &m2);          /* m2 */
+    mp_invmod(&k->q, &k->p, &t);                /* q^-1 mod p */
+    mp_sub(&s, &m2, &bd);
+    mp_mulmod(&bd, &t, &k->p, &bd);             /* h */
+    mp_mul(&bd, &k->q, &t);
+    mp_add(&m2, &t, &t);                        /* s' = m2 + h*q */
     mp_mulmod(&t, &rinv, &k->n, &s);            /* * r^-1 */
+    mp_exptmod(&s, &k->e, &k->n, &t);           /* must verify */
+    if (mp_cmp(&t, &em) != MP_EQ) { fprintf(stderr, "cryptotest: rsa CRT sign does not verify\n"); exit(1); }
     memset(sig, 0, nsize);
     mp_to_ubin(&s, sig + nsize - mp_ubin_size(&s), nsize, &w);
-    mp_clear_multi(&em, &r, &s, &rinv, &emb, &phi, &b, &bmax, &bd, &t, NULL);
+    mp_clear_multi(&em, &r, &s, &rinv, &emb, &pm1, &b, &bmax, &bd, &t, &m2, NULL);
 }
 
 /* dropbear's buf_rsa_verify: s^e mod n == em */
@@ -939,12 +968,228 @@ static long uinstret(void)
 /* n units of work; the verify benchmarks also make one signature */
 static void bench1(const char *alg, long n);
 
+/* milliseconds of wall time: the instruction counter is trivm's, the
+ * binary machines report 0 for it, so a bench line carries both */
+static long benchms(void)
+{
+#ifdef __trinix__
+    return uptime();
+#else
+    return 0;
+#endif
+}
+
 static void bench(const char *alg, long n)
 {
-    long u0 = uinstret(), u1;
+    long u0 = uinstret(), u1, t0 = benchms();
     bench1(alg, n);
     u1 = uinstret();
-    printf("bench %s %ld: %ld thousand instructions\n", alg, n, u1 - u0);
+    printf("bench %s %ld: %ld thousand instructions, %ld ms\n", alg, n, u1 - u0, benchms() - t0);
+}
+
+/* ---------------- /dev/crypto ---------------- */
+
+static int hwfd = -1;
+
+static int hwaes(long op, long mode, const unsigned char *key, long kl, unsigned char *iv,
+                 const unsigned char *aad, long al, const unsigned char *src, unsigned char *dst,
+                 long len, unsigned char *tag, long *verified)
+{
+    struct crypto_aes a;
+    a.op = op; a.mode = mode; a.keylen = kl; a.key = (long)key; a.iv = (long)iv;
+    a.aad = (long)aad; a.aadlen = al; a.src = (long)src; a.dst = (long)dst; a.len = len;
+    a.tag = (long)tag; a.verified = -1;
+    int r = ioctl(hwfd, CRYPTO_AES, &a);
+    if (verified) *verified = a.verified;
+    return r;
+}
+
+static unsigned long rnd(void)
+{
+    unsigned char b[8];
+    genrandom(b, 8);
+    unsigned long v = 0;
+    for (int i = 0; i < 8; i++) v = v << 8 | b[i];
+    return v;
+}
+
+/* AES of this port the slow way: ECB and CBC a block at a time, CTR
+ * from the counter iv (GCM's text: from nonce || 2) */
+static void swaes(long mode, int dec, const unsigned char *key, long kl, unsigned char *iv,
+                  const unsigned char *in, unsigned char *out, long len)
+{
+    symmetric_key sk;
+    aes_setup(key, (int)kl, 0, &sk);
+    if (mode == CRYPTO_CTR || mode == CRYPTO_GCM) {
+        unsigned char c[16];
+        symmetric_CTR ctr;
+        memcpy(c, iv, 16);
+        if (mode == CRYPTO_GCM) { memcpy(c, iv, 12); c[12] = c[13] = c[14] = 0; c[15] = 2; }
+        ctr_start(idx_aes, c, key, (int)kl, 0, CTR_COUNTER_BIG_ENDIAN, &ctr);
+        ctr_encrypt(in, out, (unsigned long)len, &ctr);
+        if (mode == CRYPTO_CTR) {           /* the next counter: one per block, a partial one too */
+            long blocks = (len + 15) / 16;
+            for (long b = 0; b < blocks; b++)
+                for (int i = 15; i >= 0 && ++iv[i] == 0; i--) ;
+        }
+        return;
+    }
+    for (long off = 0; off < len; off += 16) {
+        unsigned char x[16], save[16];
+        memcpy(save, in + off, 16);
+        if (!dec) {
+            for (int i = 0; i < 16; i++) x[i] = in[off + i] ^ (mode == CRYPTO_CBC ? iv[i] : 0);
+            aes_ecb_encrypt(x, out + off, &sk);
+            if (mode == CRYPTO_CBC) memcpy(iv, out + off, 16);
+        } else {
+            aes_ecb_decrypt(in + off, x, &sk);
+            for (int i = 0; i < 16; i++) out[off + i] = x[i] ^ (mode == CRYPTO_CBC ? iv[i] : 0);
+            if (mode == CRYPTO_CBC) memcpy(iv, save, 16);
+        }
+    }
+}
+
+static int hwcheck(long n)
+{
+    static unsigned char p[CRYPTO_MAX], h[CRYPTO_MAX], s[CRYPTO_MAX], back[CRYPTO_MAX], aad[CRYPTO_AAD_MAX];
+    static const long modes[4] = { CRYPTO_ECB, CRYPTO_CBC, CRYPTO_CTR, CRYPTO_GCM };
+    static const char *names[7] = { "ecb", "cbc", "?", "?", "ctr", "?", "gcm" };
+    unsigned char key[32], iv[16], iv2[16], iv3[16], tag[16];
+    long fails = 0, v;
+    hwfd = open("/dev/crypto", O_RDWR);
+    if (hwfd < 0) { perror("cryptotest: /dev/crypto"); return 1; }
+    /* SP 800-38D test case 4 */
+    hexbytes("feffe9928665731c6d6a8f9467308308", key);
+    hexbytes("cafebabefacedbaddecaf888", iv);
+    hexbytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", p);
+    hexbytes("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
+    if (hwaes(CRYPTO_ENCRYPT, CRYPTO_GCM, key, 16, iv, aad, 20, p, h, 60, tag, 0) < 0) { perror("cryptotest: CRYPTO_AES"); return 1; }
+    hexbytes("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091", s);
+    check("hw aes-128-gcm case 4 ciphertext", !memcmp(h, s, 60));
+    hexbytes("5bc94fbc3221a5db94fae95ae7121a47", s);
+    check("hw aes-128-gcm case 4 tag", !memcmp(tag, s, 16));
+    for (long t = 0; t < n; t++) {
+        long mode = modes[rnd() % 4], kl = 16 + 8 * (long)(rnd() % 3), len, al = 0;
+        unsigned long r = rnd();
+        len = r % 3 == 0 ? (long)(rnd() % 64) + 1 : r % 3 == 1 ? (long)(rnd() % 600) + 1 : (long)(rnd() % CRYPTO_MAX) + 1;
+        if (mode == CRYPTO_ECB || mode == CRYPTO_CBC) len = (len + 15) & ~15L;
+        if (len > CRYPTO_MAX) len = CRYPTO_MAX;
+        if (mode == CRYPTO_GCM) al = (long)(rnd() % 40);
+        genrandom(key, 32); genrandom(iv, 16); genrandom(p, (unsigned int)len); genrandom(aad, 64);
+        memcpy(iv2, iv, 16); memcpy(iv3, iv, 16);
+        int bad = 0;
+        if (hwaes(CRYPTO_ENCRYPT, mode, key, kl, iv2, aad, al, p, h, len, tag, 0) < 0) { perror("cryptotest: CRYPTO_AES"); bad = 1; }
+        swaes(mode, 0, key, kl, iv3, p, s, len);
+        if (!bad && memcmp(h, s, (size_t)len)) bad = 2;
+        if (!bad && mode != CRYPTO_ECB && mode != CRYPTO_GCM && memcmp(iv2, iv3, 16)) bad = 3;
+        memcpy(iv2, iv, 16);
+        if (!bad && hwaes(CRYPTO_DECRYPT, mode, key, kl, iv2, aad, al, h, back, len, tag, &v) < 0) bad = 4;
+        if (!bad && (memcmp(back, p, (size_t)len) || (mode == CRYPTO_GCM && v != 1))) bad = 5;
+        if (!bad && mode == CRYPTO_GCM) {          /* a changed tag: refused, dst untouched */
+            memset(back, 0xee, 16);
+            tag[rnd() % 16] ^= (unsigned char)(1 + rnd() % 255);
+            memcpy(iv2, iv, 16);
+            if (hwaes(CRYPTO_DECRYPT, mode, key, kl, iv2, aad, al, h, back, len, tag, &v) < 0 || v != 0 || back[0] != 0xee) bad = 6;
+        }
+        if (bad) {
+            fails++;
+            printf("FAIL hw %s key %ld len %ld aad %ld: %s\n", names[mode], kl * 8, len, al,
+                   bad == 1 ? "the call failed" : bad == 2 ? "text differs" : bad == 3 ? "next iv differs" :
+                   bad == 4 ? "decrypt failed" : bad == 5 ? "decrypt differs" : "a bad tag was not refused");
+        }
+    }
+    printf("%s   hw: %ld random AES operations against this port's AES%s\n", fails ? "FAIL" : "ok", n,
+           fails ? "" : ", each decrypted back");
+    /* hashes: random lengths in random pieces, against this port's */
+    static const long algs[3] = { CRYPTO_SHA256, CRYPTO_SHA384, CRYPTO_SHA512 };
+    static const char *hn[7] = { "", "", "", "sha224", "sha256", "sha384", "sha512" };
+    long hfails = 0;
+    for (long t = 0; t < n / 4 + 4; t++) {
+        long alg = algs[t < 3 ? t : (long)(rnd() % 3)], len = t < 3 ? 0 : (long)(rnd() % (3 * CRYPTO_MAX));
+        unsigned char want[64], got[64];
+        unsigned long wl = sizeof want;
+        static unsigned char data[3 * CRYPTO_MAX];
+        genrandom(data, (unsigned int)len);
+        hash_memory(find_hash(hn[alg]), data, (unsigned long)len, want, &wl);
+        struct crypto_hash h;
+        h.op = CRYPTO_HASH_INIT; h.alg = alg;
+        int bad = ioctl(hwfd, CRYPTO_HASH, &h) < 0;
+        for (long off = 0; !bad && off < len;) {
+            long k = (long)(rnd() % 3 == 0 ? rnd() % 7 + 1 : rnd() % CRYPTO_MAX + 1);
+            if (k > len - off) k = len - off;
+            h.op = CRYPTO_HASH_UPDATE; h.data = (long)(data + off); h.len = k;
+            bad = ioctl(hwfd, CRYPTO_HASH, &h) < 0;
+            off += k;
+        }
+        h.op = CRYPTO_HASH_FINAL; h.out = (long)got;
+        if (!bad) bad = ioctl(hwfd, CRYPTO_HASH, &h) < 0 || h.outlen != (long)wl || memcmp(got, want, wl);
+        if (bad) { hfails++; printf("FAIL hw %s of %ld bytes\n", hn[alg], len); }
+    }
+    {   /* SHA-224 (this port has none): FIPS 180-4's "abc" */
+        struct crypto_hash h;
+        unsigned char got[64], want[28];
+        h.op = CRYPTO_HASH_INIT; h.alg = CRYPTO_SHA224;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+        h.op = CRYPTO_HASH_UPDATE; h.data = (long)"abc"; h.len = 3;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+        h.op = CRYPTO_HASH_FINAL; h.out = (long)got;
+        hexbytes("23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7", want);
+        if (ioctl(hwfd, CRYPTO_HASH, &h) < 0 || h.outlen != 28 || memcmp(got, want, 28)) { hfails++; printf("FAIL hw sha224 of abc\n"); }
+    }
+    /* one hash at a time: a second file waits (EBUSY) until the first ends */
+    {
+        int fd2 = open("/dev/crypto", O_RDWR), busy, free2;
+        struct crypto_hash h, h2;
+        unsigned char got[64];
+        h.op = CRYPTO_HASH_INIT; h.alg = CRYPTO_SHA256;
+        h2 = h;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+        busy = ioctl(fd2, CRYPTO_HASH, &h2) < 0 && errno == EBUSY;
+        h.op = CRYPTO_HASH_FINAL; h.out = (long)got;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+        h2.op = CRYPTO_HASH_INIT;
+        free2 = ioctl(fd2, CRYPTO_HASH, &h2) == 0;
+        close(fd2);                                 /* its close frees it too */
+        h.op = CRYPTO_HASH_INIT;
+        if (!busy || !free2 || ioctl(hwfd, CRYPTO_HASH, &h) < 0) { hfails++; printf("FAIL hw: one hash at a time (busy %d, then free %d)\n", busy, free2); }
+        h.op = CRYPTO_HASH_FINAL;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+    }
+    printf("%s   hw: %ld hashes (SHA-256/384/512, up to 192 KB in random pieces; SHA-224 of abc) against this port's%s\n",
+           hfails ? "FAIL" : "ok", n / 4 + 4, hfails ? "" : "; a second hash waits for the first");
+    return fails != 0 || hfails != 0 || nfail != 0;
+}
+
+static void hwbench(const char *mode, long kb)
+{
+    static unsigned char in[16384], out[16384];
+    unsigned char key[16], iv[16], tag[16];
+    long m = !strcmp(mode, "gcm") ? CRYPTO_GCM : !strcmp(mode, "cbc") ? CRYPTO_CBC : !strcmp(mode, "ecb") ? CRYPTO_ECB : CRYPTO_CTR;
+    hwfd = open("/dev/crypto", O_RDWR);
+    if (hwfd < 0) { perror("cryptotest: /dev/crypto"); exit(1); }
+    if (!strcmp(mode, "sha256") || !strcmp(mode, "sha512")) {
+        struct crypto_hash h;
+        unsigned char d[64];
+        memset(in, 0x5a, sizeof in);
+        long t0 = benchms();
+        h.op = CRYPTO_HASH_INIT; h.alg = mode[3] == '2' ? CRYPTO_SHA256 : CRYPTO_SHA512;
+        if (ioctl(hwfd, CRYPTO_HASH, &h) < 0) { perror("cryptotest: CRYPTO_HASH"); exit(1); }
+        for (long done = 0; done < kb; done += 16) {
+            h.op = CRYPTO_HASH_UPDATE; h.data = (long)in; h.len = 16384;
+            if (ioctl(hwfd, CRYPTO_HASH, &h) < 0) { perror("cryptotest: CRYPTO_HASH"); exit(1); }
+        }
+        h.op = CRYPTO_HASH_FINAL; h.out = (long)d;
+        ioctl(hwfd, CRYPTO_HASH, &h);
+        long ms = benchms() - t0;
+        printf("hwbench %s %ld KB: %ld ms, %ld KB/s\n", mode, kb, ms, ms ? kb * 1000 / ms : 0);
+        return;
+    }
+    memset(key, 7, 16); memset(iv, 9, 16); memset(in, 0x5a, sizeof in);
+    long t0 = benchms();
+    for (long done = 0; done < kb; done += 16)
+        if (hwaes(CRYPTO_ENCRYPT, m, key, 16, iv, in, m == CRYPTO_GCM ? 13 : 0, in, out, 16384, tag, 0) < 0) { perror("cryptotest: CRYPTO_AES"); exit(1); }
+    long ms = benchms() - t0;
+    printf("hwbench %s %ld KB: %ld ms, %ld KB/s\n", mode, kb, ms, ms ? kb * 1000 / ms : 0);
 }
 
 static void bench1(const char *alg, long n)
@@ -997,6 +1242,16 @@ static void bench1(const char *alg, long n)
             if (alg[2] == 's') dropbear_ed25519_sign(buf, 64, h, &sl, sk, pk);
             else dropbear_ed25519_verify(buf, 64, h, 64, pk);
         }
+    } else if (!strncmp(alg, "rsaexp", 6)) {  /* rsaexp@KEYFILE: n raw s^e mod n */
+        struct rsakey k;
+        unsigned char sig[512];
+        mp_int s, m;
+        rsa_load(&k, strchr(alg, '@') + 1);
+        rsa_sign(&k, buf, 64, sig);
+        mp_init_multi(&s, &m, NULL);
+        mp_from_ubin(&s, sig, mp_ubin_size(&k.n));
+        for (i = 0; i < n; i++) mp_exptmod(&s, &k.e, &k.n, &m);
+        mp_clear_multi(&s, &m, NULL);
     } else if (!strncmp(alg, "rsa", 3)) {     /* rsasign@KEYFILE, rsaverify@KEYFILE */
         struct rsakey k;
         unsigned char sig[512];
@@ -1006,6 +1261,51 @@ static void bench1(const char *alg, long n)
             if (alg[3] == 's') rsa_sign(&k, buf, 64, sig);
             else rsa_verify(&k, buf, 64, sig, mp_ubin_size(&k.n));
         }
+    } else if (!strncmp(alg, "bn", 2)) {      /* bnOP@BITS: n bignum ops */
+        /* op: mul sqr mulmod mont (mul+montgomery_reduce) mod expt
+         * (exponent 65537) exptd (full-size exponent); operands are
+         * fixed patterns of BITS bits, the modulus odd */
+        mp_int a, b, m, r, r2;
+        mp_digit rho;
+        const char *at = strchr(alg, '@'), *hash = strchr(alg, '#');
+        long bits = at ? atol(at + 1) : 2048, nb = bits / 8, j;
+        /* bnOP@BITS#CUTOFF: run with both Karatsuba cutoffs at CUTOFF
+         * digits (a huge CUTOFF is comba only), for tuning them */
+        if (hash) { KARATSUBA_MUL_CUTOFF = KARATSUBA_SQR_CUTOFF = (int)atol(hash + 1); }
+        unsigned char ba[1040], bb[1040], bm[1040];
+        if (nb < 4 || nb > (long)sizeof ba) { fprintf(stderr, "cryptotest: bn size\n"); exit(2); }
+        for (j = 0; j < nb; j++) { ba[j] = (unsigned char)(0xa5 ^ j * 37); bb[j] = (unsigned char)(0x3c ^ j * 91); bm[j] = (unsigned char)(0xc7 ^ j * 53); }
+        ba[0] |= 0xc0; bb[0] |= 0xc0; bm[0] |= 0xc0; bm[nb - 1] |= 1;
+        mp_init_multi(&a, &b, &m, &r, &r2, NULL);
+        mp_from_ubin(&a, ba, nb); mp_from_ubin(&b, bb, nb); mp_from_ubin(&m, bm, nb);
+        mp_mod(&a, &m, &a); mp_mod(&b, &m, &b);
+        mp_montgomery_setup(&m, &rho);
+        if (!strncmp(alg, "bnfromubin", 10)) {
+            for (i = 0; i < n; i++) mp_from_ubin(&r, ba, nb);
+        } else if (!strncmp(alg, "bntoubin", 8)) {
+            size_t w2;
+            for (i = 0; i < n; i++) mp_to_ubin(&a, bb, sizeof bb, &w2);
+        } else if (!strncmp(alg, "bnmulmod", 8)) {
+            for (i = 0; i < n; i++) mp_mulmod(&a, &b, &m, &r);
+        } else if (!strncmp(alg, "bnmul", 5)) {
+            for (i = 0; i < n; i++) mp_mul(&a, &b, &r);
+        } else if (!strncmp(alg, "bnsqr", 5)) {
+            for (i = 0; i < n; i++) mp_sqr(&a, &r);
+        } else if (!strncmp(alg, "bnmont", 6)) {
+            for (i = 0; i < n; i++) { mp_mul(&a, &b, &r); mp_montgomery_reduce(&r, &m, rho); }
+        } else if (!strncmp(alg, "bnmod", 5)) {
+            mp_mul(&a, &b, &r2);
+            for (i = 0; i < n; i++) mp_mod(&r2, &m, &r);
+        } else if (!strncmp(alg, "bnexptd", 7)) {
+            for (i = 0; i < n; i++) mp_exptmod(&a, &b, &m, &r);
+        } else if (!strncmp(alg, "bnexpt", 6)) {
+            mp_set(&b, 65537);
+            for (i = 0; i < n; i++) mp_exptmod(&a, &b, &m, &r);
+        } else {
+            fprintf(stderr, "cryptotest: no benchmark %s\n", alg); exit(2);
+        }
+        (void)r;
+        mp_clear_multi(&a, &b, &m, &r, &r2, NULL);
     } else if (!strcmp(alg, "prime1024")) {   /* n 1024-bit primes, as dropbear's genrsa.c */
         mp_int p;
         unsigned char b[128];
@@ -1044,7 +1344,7 @@ static void bench1(const char *alg, long n)
 static void usage(void)
 {
     fprintf(stderr, "usage: cryptotest [kat | hash | hmac | aesctr | chacha | poly1305 | bn | dh14 | rsasign |"
-            " rsaverify | x25519 | edkey | edsign | edverify | ecdh | ecdsasign | ecdsaverify | random | bench] ...\n");
+            " rsaverify | x25519 | edkey | edsign | edverify | ecdh | ecdsasign | ecdsaverify | random | hw | hwbench | bench] ...\n");
     exit(2);
 }
 
@@ -1212,6 +1512,11 @@ int main(int argc, char **argv)
         data = malloc(n + 1);
         genrandom(data, n);
         puthex(data, n);
+    } else if (!strcmp(cmd, "hw") && argc <= 3) {
+        return hwcheck(argc == 3 ? atol(argv[2]) : 200);
+    } else if (!strcmp(cmd, "hwbench") && argc == 4) {
+        hwbench(argv[2], atol(argv[3]));
+        return 0;
     } else if (!strcmp(cmd, "bench") && argc == 4) {
         bench(argv[2], atol(argv[3]));
         return 0;

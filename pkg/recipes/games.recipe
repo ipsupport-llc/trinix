@@ -1,0 +1,24 @@
+# games: small terminal games in Tryton (pkg/src/games/*.ty)
+name = games
+version = 1.0
+revision = 1
+summary = terminal games: snake, mines, 2048, tictactoe, hangman and guess
+license = Apache-2.0
+machines = trivm riscv64 x86_64
+depends =
+file = bin/snake {build}/pkg/games/snake.{x}
+link = bin/snake
+file = bin/mines {build}/pkg/games/mines.{x}
+link = bin/mines
+file = bin/2048 {build}/pkg/games/2048.{x}
+link = bin/2048
+file = bin/tictactoe {build}/pkg/games/tictactoe.{x}
+link = bin/tictactoe
+file = bin/hangman {build}/pkg/games/hangman.{x}
+link = bin/hangman
+file = bin/guess {build}/pkg/games/guess.{x}
+link = bin/guess
+file = share/man/man1/games.md man/man1/games.md
+link = share/man/man1/games.md
+file = share/licenses/games LICENSE
+link = share/licenses/games

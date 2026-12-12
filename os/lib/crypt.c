@@ -11,17 +11,25 @@
  * (TRINIX.md there): C's & | ^ are helper calls under trc, so the bits
  * of a 64-bit word are kept as trits in four words (TMUL is xor, TMAX
  * and, TMIN or) and added in two binary 32-bit halves. The trit
- * operations come from <tern.h>. RV64 uses native 64-bit compression. */
+ * operations come from <tern.h>. That is trivm's form only: a binary
+ * machine (riscv64, x86_64) compresses with native 64-bit words
+ * (arch/MACHINE/sha512.h). x86_64 once took the trit form too, the
+ * header beside it never included: 5000 rounds of SHA-512 emulated in
+ * trits made passwd and login take some ten seconds on a 3.5 GHz CPU. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
-#ifndef __riscv
+#if defined(__riscv) || defined(__x86_64__)
+#define SHA_NATIVE 1                    /* a binary machine: 64-bit words */
+#endif
+
+#ifndef SHA_NATIVE
 #include <tern.h>
 #endif
 
-#ifndef __riscv
+#ifndef SHA_NATIVE
 #define ONES 21523360L                  /* sixteen +1 trits: 16 zero bits */
 #define M32 4294967296L
 
@@ -92,8 +100,10 @@ static const long K2[160] = {                /* the round constants, (hi, lo) */
 
 struct sha { long st[16], len; int nbuf; int buf[128]; };
 
-#ifdef __riscv
+#if defined(__riscv)
 #include "arch/riscv64/sha512.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/sha512.h"
 #else
 #define RL(lo, hi, r) t_ins(t_shl(lo, -(r)), hi, 16 - (r), r)
 #define CONS2(x, y, z) z = t_mul(x, y); z = t_max(z, 0); x = t_mul(x, z);
@@ -274,7 +284,7 @@ static char *sha512_crypt(const char *key, const char *setting)
     }
     while (s[sl] && s[sl] != '$' && sl < 16) { salt[sl] = s[sl]; sl++; }
     salt[sl] = 0;
-#ifndef __riscv
+#ifndef SHA_NATIVE
     if (tables() < 0) return 0;
 #endif
     pp = malloc(kl + 1);

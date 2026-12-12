@@ -25,6 +25,8 @@ struct tls *tls_new(struct tls_io *io, struct tls_ca *ca, const char *host, int 
     t->verify = verify;
     strncpy(t->host, host ? host : "", sizeof t->host - 1);
     sha256_init(&t->th);
+    sha384_init(&t->th384);
+    t->hash = -1;                               /* both until the ServerHello */
     return t;
 }
 
@@ -33,10 +35,17 @@ struct tls_err *tls_error(struct tls *t) { return &t->err; }
 
 const char *tls_suite(struct tls *t)
 {
-    return t->suite == 0x1303 ? "TLS_CHACHA20_POLY1305_SHA256" : t->suite == 0x1301 ? "TLS_AES_128_GCM_SHA256" : "";
+    return t->suite == 0x1303 ? "TLS_CHACHA20_POLY1305_SHA256" : t->suite == 0x1301 ? "TLS_AES_128_GCM_SHA256" :
+           t->suite == 0x1302 ? "TLS_AES_256_GCM_SHA384" : "";
 }
 
-static void add(struct tls *t, const unsigned char *m, long n) { sha256_process(&t->th, m, n); }
+/* the transcript: into both hashes until the suite picks one */
+static void add(struct tls *t, const unsigned char *m, long n)
+{
+    if (t->hash < 0 || t->hash == tls_sha256) sha256_process(&t->th, m, n);
+    if (t->hash < 0) sha384_process(&t->th384, m, n);
+    else if (t->hash != tls_sha256) sha384_process(&t->th, m, n);
+}
 
 /* the next handshake message (type, body, length): reads records as
  * needed. The message stays at the start of t->hs until drop(). */
@@ -97,10 +106,16 @@ static int client_hello(struct tls *t)
     m[38] = 32;
     memcpy(m + 39, t->sid, 32);
     n = 71;
-    tls_put16(m + n, t->offer ? 2 : 4);
+    tls_put16(m + n, t->offer ? 2 : 6);
     n += 2;
-    if (!t->offer || t->offer == 0x1303) { m[n] = 0x13; m[n + 1] = 0x03; n += 2; }
-    if (!t->offer || t->offer == 0x1301) { m[n] = 0x13; m[n + 1] = 0x01; n += 2; }
+    /* ChaCha20-Poly1305 first (this code's faster one), then AES-128-GCM
+     * and AES-256-GCM; the AES ones first when the machine's crypto
+     * engine does them. A server that keeps its own order takes what
+     * it likes best of the three. */
+    static const int soft[3] = { 0x1303, 0x1301, 0x1302 }, hard[3] = { 0x1301, 0x1302, 0x1303 };
+    const int *order = !t->offer && tls_hw_aes() ? hard : soft;
+    for (int i = 0; i < 3; i++)
+        if (!t->offer || t->offer == order[i]) { m[n] = 0x13; m[n + 1] = (unsigned char)order[i]; n += 2; }
     m[n++] = 1;
     m[n++] = 0;
     e = n;
@@ -149,7 +164,7 @@ static int bad(struct tls *t, const char *what) { return tls_fail(t, TLS_EPROTO,
 
 static int server_hello(struct tls *t, unsigned char *b, long n)
 {
-    unsigned char shared[32], early[32], derived[32], zero[32];
+    unsigned char shared[32], early[48], derived[48], zero[48];
     long p, end, i, version = 0, keyok = 0, z = 0;
     if (n < 38 + 1) return bad(t, "a short ServerHello");
     if (!memcmp(b + 2, hrr_random, 32))
@@ -159,9 +174,17 @@ static int server_hello(struct tls *t, unsigned char *b, long n)
     p += 33;
     if (p + 5 > n) return bad(t, "a short ServerHello");
     t->suite = (int)tls_get16(b + p);
-    if ((t->suite != 0x1303 && t->suite != 0x1301) || (t->offer && t->suite != t->offer) || b[p + 2])
+    if ((t->suite != 0x1303 && t->suite != 0x1301 && t->suite != 0x1302) || (t->offer && t->suite != t->offer) || b[p + 2])
         return tls_fail(t, TLS_EPROTO, 47, "WRONG_CIPHER_RETURNED", "the server chose a cipher suite not offered");
-    t->keylen = t->suite == 0x1303 ? 32 : 16;
+    t->keylen = t->suite == 0x1301 ? 16 : 32;
+    if (t->suite == 0x1302) {                   /* SHA-384: its transcript from here on */
+        t->th = t->th384;
+        t->hash = tls_sha384;
+        t->hlen = 48;
+    } else {
+        t->hash = tls_sha256;
+        t->hlen = 32;
+    }
     end = p + 5 + tls_get16(b + p + 3);
     if (end > n) return bad(t, "a bad ServerHello");
     for (p += 5; p + 4 <= end; p += 4 + tls_get16(b + p + 2)) {
@@ -180,13 +203,13 @@ static int server_hello(struct tls *t, unsigned char *b, long n)
     if (!keyok) return tls_fail(t, TLS_EPROTO, 109, "MISSING_KEY_SHARE", "no key share");
     for (i = 0; i < 32; i++) z += shared[i];
     if (!z) return tls_fail(t, TLS_EPROTO, 47, "BAD_KEY_SHARE", "a degenerate X25519 key");
-    memset(zero, 0, 32);
-    tls_hkdf_extract(zero, zero, early);
-    tls_derive(early, "derived", 0, derived);
-    tls_hkdf_extract(derived, shared, t->hsecret);
+    memset(zero, 0, sizeof zero);
+    tls_hkdf_extract(t->hash, zero, zero, t->hlen, early);
+    tls_derive(t->hash, early, "derived", 0, derived);
+    tls_hkdf_extract(t->hash, derived, shared, 32, t->hsecret);
     drop(t, 1);
-    tls_derive(t->hsecret, "c hs traffic", &t->th, t->csecret);
-    tls_derive(t->hsecret, "s hs traffic", &t->th, t->ssecret);
+    tls_derive(t->hash, t->hsecret, "c hs traffic", &t->th, t->csecret);
+    tls_derive(t->hash, t->hsecret, "s hs traffic", &t->th, t->ssecret);
     tls_set_key(t, &t->rk, t->ssecret);
     return 0;
 }
@@ -219,14 +242,14 @@ static int certificate(struct tls *t, unsigned char *b, long n)
 static int cert_verify(struct tls *t, unsigned char *b, long n)
 {
     static const char *ctx = "TLS 1.3, server CertificateVerify";
-    unsigned char m[64 + 34 + 32];
+    unsigned char m[64 + 34 + 48];
     long sl;
     if (n < 4 || 4 + (sl = tls_get16(b + 2)) != n) return bad(t, "a bad CertificateVerify");
     memset(m, 0x20, 64);
     memcpy(m + 64, ctx, 33);
     m[97] = 0;
-    tls_hash_now(&t->th, m + 98);
-    if (!sig_verify(&t->chain[0], 0, (int)tls_get16(b), m, sizeof m, b + 4, sl))
+    tls_hash_now(t->hash, &t->th, m + 98);
+    if (!sig_verify(&t->chain[0], 0, (int)tls_get16(b), m, 98 + t->hlen, b + 4, sl))
         return tls_fail(t, TLS_EPROTO, 51, "BAD_SIGNATURE", "the server's CertificateVerify signature does not verify");
     return 0;
 }
@@ -234,16 +257,16 @@ static int cert_verify(struct tls *t, unsigned char *b, long n)
 /* HMAC(finished key of secret, the transcript so far) */
 static void finished(struct tls *t, const unsigned char *secret, unsigned char *out)
 {
-    unsigned char fk[32], h[32];
-    unsigned long n = 32;
-    tls_expand_label(secret, "finished", 0, 0, fk, 32);
-    tls_hash_now(&t->th, h);
-    hmac_memory(tls_sha256, fk, 32, h, 32, out, &n);
+    unsigned char fk[48], h[48];
+    unsigned long n = (unsigned long)t->hlen;
+    tls_expand_label(t->hash, secret, "finished", 0, 0, fk, t->hlen);
+    tls_hash_now(t->hash, &t->th, h);
+    hmac_memory(t->hash, fk, (unsigned long)t->hlen, h, (unsigned long)t->hlen, out, &n);
 }
 
 int tls_handshake(struct tls *t)
 {
-    unsigned char *b, fin[36], zero[32], derived[32], cap[32], sap[32];
+    unsigned char *b, fin[4 + 48], zero[48], derived[48], cap[48], sap[48];
     static const unsigned char ccs[1] = { 1 };
     long n;
     int type, want = 8, certreq = 0;
@@ -261,18 +284,18 @@ int tls_handshake(struct tls *t)
         else if (type == 15) { if (cert_verify(t, b, n)) return -1; want = 20; }
         else {
             finished(t, t->ssecret, fin);
-            if (n != 32 || mem_neq(fin, b, 32))
+            if (n != t->hlen || mem_neq(fin, b, t->hlen))
                 return tls_fail(t, TLS_EPROTO, 51, "DIGEST_CHECK_FAILED", "the server's Finished does not verify");
             drop(t, 1);
             break;
         }
         drop(t, 1);
     }
-    memset(zero, 0, 32);
-    tls_derive(t->hsecret, "derived", 0, derived);
-    tls_hkdf_extract(derived, zero, t->master);
-    tls_derive(t->master, "c ap traffic", &t->th, cap);
-    tls_derive(t->master, "s ap traffic", &t->th, sap);
+    memset(zero, 0, sizeof zero);
+    tls_derive(t->hash, t->hsecret, "derived", 0, derived);
+    tls_hkdf_extract(t->hash, derived, zero, t->hlen, t->master);
+    tls_derive(t->hash, t->master, "c ap traffic", &t->th, cap);
+    tls_derive(t->hash, t->master, "s ap traffic", &t->th, sap);
     if (tls_rec_write(t, 20, ccs, 1)) return -1;
     tls_set_key(t, &t->wk, t->csecret);
     if (certreq) {                              /* no client certificate */
@@ -281,10 +304,10 @@ int tls_handshake(struct tls *t)
         if (tls_rec_write(t, 22, c, 8)) return -1;
     }
     fin[0] = 20;
-    tls_put24(fin + 1, 32);
+    tls_put24(fin + 1, t->hlen);
     finished(t, t->csecret, fin + 4);
-    add(t, fin, 36);
-    if (tls_rec_write(t, 22, fin, 36)) return -1;
+    add(t, fin, 4 + t->hlen);
+    if (tls_rec_write(t, 22, fin, 4 + t->hlen)) return -1;
     tls_set_key(t, &t->rk, sap);
     tls_set_key(t, &t->wk, cap);
     t->state = 1;
@@ -294,19 +317,19 @@ int tls_handshake(struct tls *t)
 /* messages after the handshake: tickets are ignored, KeyUpdate obeyed */
 static int post_handshake(struct tls *t)
 {
-    unsigned char *b, nk[32];
+    unsigned char *b, nk[48];
     long n;
     int type;
     while (t->hslen >= 4 && t->hslen >= 4 + tls_get24(t->hs + 1)) {
         next_msg(t, &type, &b, &n);
         if (type == 24) {
             int request = n == 1 && b[0] == 1;
-            tls_expand_label(t->rk.secret, "traffic upd", 0, 0, nk, 32);
+            tls_expand_label(t->hash, t->rk.secret, "traffic upd", 0, 0, nk, t->hlen);
             tls_set_key(t, &t->rk, nk);
             if (request) {
                 unsigned char m[5] = { 24, 0, 0, 1, 0 };
                 if (tls_rec_write(t, 22, m, 5)) return -1;
-                tls_expand_label(t->wk.secret, "traffic upd", 0, 0, nk, 32);
+                tls_expand_label(t->hash, t->wk.secret, "traffic upd", 0, 0, nk, t->hlen);
                 tls_set_key(t, &t->wk, nk);
             }
         } else if (type != 4) return tls_fail(t, TLS_EPROTO, 10, "UNEXPECTED_MESSAGE", "unexpected message");

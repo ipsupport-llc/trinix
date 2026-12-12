@@ -168,6 +168,9 @@ typedef private_mp_word mp_word;
 #ifdef __trivm__
 /* products of two digits summed in one word: 2^41 / 2^32 */
 #define MP_MAXFAST              512
+#elif defined(MP_TRINIX_X86)
+/* products of two 60-bit digits summed in a (hi, lo) pair: 2^128 / 2^120 */
+#define MP_MAXFAST              256
 #else
 #define MP_MAXFAST              (int)(1uL << (MP_SIZEOF_BITS(mp_word) - (2u * (size_t)MP_DIGIT_BIT)))
 #endif

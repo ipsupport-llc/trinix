@@ -1,0 +1,19 @@
+# Gavin Howard's bc and dc, ports/bc (ports/bc/TRINIX.md)
+name = bc
+version = 7.0.3
+revision = 1
+summary = bc and dc arbitrary-precision calculators
+license = BSD-2-Clause AND MIT
+homepage = https://github.com/gavinhoward/bc
+machines = trivm riscv64 x86_64
+depends =
+file = bin/bc {build}/ports/bc/bc.{x}
+link = bin/bc
+file = bin/dc {build}/ports/bc/dc.{x}
+link = bin/dc
+file = share/man/man1/bc.md out/man/man1/bc.md
+link = share/man/man1/bc.md
+file = share/man/man1/dc.md out/man/man1/dc.md
+link = share/man/man1/dc.md
+file = share/licenses/bc licenses/bc.txt
+link = share/licenses/bc

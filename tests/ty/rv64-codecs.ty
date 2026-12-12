@@ -1,0 +1,5 @@
+# errors="replace" decoding gives U+FFFD, above a tryte: riscv64 only
+bad = b"ab\xffc\xe2\x82(\xe2\x28\xa1"
+print(repr(bad.decode("utf-8", "replace")), len(bad.decode("utf-8", "replace")))
+print(repr(b"\xffok\x80".decode("ascii", "replace")))
+print(repr(b"\xf0\x9f\x98\x80!".decode("utf-8", "replace")), repr(b"\xf0\x9f\x98".decode("utf-8", "replace")))

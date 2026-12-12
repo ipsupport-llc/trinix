@@ -1,0 +1,66 @@
+{
+  "name": "Привет, мир",
+  "esc": "Жук é ☺",
+  "tags": [
+    "a",
+    "б",
+    "в"
+  ],
+  "n": [
+    3,
+    1,
+    2
+  ],
+  "people": [
+    {
+      "name": "Анна",
+      "age": 31
+    },
+    {
+      "name": "Борис",
+      "age": 17
+    },
+    {
+      "name": "Вера",
+      "age": 45
+    }
+  ]
+}
+{"name":"Привет, мир","esc":"Жук é ☺","tags":["a","б","в"],"n":[3,1,2],"people":[{"name":"Анна","age":31},{"name":"Борис","age":17},{"name":"Вера","age":45}]}
+Привет, мир
+Жук é ☺
+a-б-в
+["Анна","Вера"]
+93
+[1,2,3]
+[30,10,20]
+3
+["esc","n","name","people","tags"]
+5
+11
+[4,5,4]
+[0,1,2]
+"\u0416\u0443\u043a \u00e9 \u263a"
+"\ud83d\ude00 \u0448"
+3
+7
+{"b":3,"а":2,"я":1}
+ёлка
+[9007199254740993,100000000000000000001,0.1,1.5E+300,3.0,-0]
+[9007199254740992,1e+20,0.1,1.5e+300,3,0]
+[0.30000000000000004,0.25,2E+3,1]
+{"who":"Ёжик","len":4,"k":[1,2],"ok":true}
+"Ёжик"
+0J/RgNC40LLQtdGC
+Привет
+["Казань","Тверь","Омск"]
+6
+3
+jq: parse error: Expected another key-value pair at line 1, column 16
+bad document: status 5
+jq: error (at <unknown>): string ("Привет") and number (1) cannot be added
+runtime error: status 5
+jq: error: Could not open file nosuch.json: No such file or directory
+missing file: status 2
+jq: error (at <unknown>): jq was compiled without ONIGURUMA regex library. match/test/sub and related functions are not available.
+regex: status 5

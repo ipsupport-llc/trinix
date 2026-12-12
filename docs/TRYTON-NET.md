@@ -102,9 +102,12 @@ read and run in trinix: /usr/share/doc/examples/sockets.ty
   SOCK_DGRAM)` too) gives two connected unix sockets.
 - Everything else is as for any socket: send, sendall, recv, listen,
   settimeout, shutdown, close, `with`, makefile(), select.
-- A unix socket's type cannot be named in an annotation in v1
-  (`socket.socket` is an AF_INET socket's, and passing a unix socket
-  for it is a compile-time error), as with a CompletedProcess.
+- A `socket.socket` annotation takes either family (fcgi.listen
+  returns one of each). The calls through such a name are the AF_INET
+  forms: send, recv, listen, close and the rest work alike; accept()
+  on a unix socket gives `(socket, ("", 0))`; bind and connect with a
+  path need the unix socket's own name (its type from the literal), a
+  tuple on a unix socket is an OSError.
 - Data: a unix socket carries trytes in trinix, as a pipe does; recv()
   into a bytes stops the program (ValueError) if a tryte outside
   0..255 comes, which only a C program can send.
@@ -148,7 +151,8 @@ b'220 ready\r\n'
   length and buffers until `flush()`, `close()` or 8 KB, as CPython's
   buffered writers do. `close()`; `with s.makefile("rb") as f:`.
 - Text files read with universal newlines: `"\r\n"` and `"\r"` come in
-  as `"\n"`, as CPython's TextIOWrapper does.
+  as `"\n"`, as CPython's TextIOWrapper does. Text reads and write
+  counts measure code points. Invalid UTF-8 raises UnicodeDecodeError.
 - Reading a file opened for writing raises UnsupportedOperation
   (`read`; `not readable` for text), a closed file ValueError (`read of
   closed file`; `I/O operation on closed file.` for text).

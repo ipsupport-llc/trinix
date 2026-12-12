@@ -187,7 +187,7 @@ struct type *declarator(struct type *base, char **name)
 {
     while (accept("*")) {
         base = ptr_to(base);
-        while (iskw("const") || iskw("volatile")) next();
+        while (iskw("const") || iskw("volatile") || iskw("restrict") || iskw("__restrict")) next();
     }
     if (is("(")) {
         struct tok *p = peek();

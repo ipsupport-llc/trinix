@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tryton.h>
+#include <tytext.h>
 
 #define WORDMAX 3812798742493L
 
@@ -37,12 +38,20 @@ static void addc(Sb *b, long c) { char t[1]; t[0] = (char)c; add(b, t, 1); }
 /* ---- dumps ---- */
 typedef struct Fmt { long indent, sort, ascii; char *isep, *ksep; } Fmt;
 
-static void jstr(Sb *b, char *s, long ascii)
+static void jescape(Sb *b, long c)
 {
     static char hex[] = "0123456789abcdef";
+    char u[6];
+    u[0] = '\\'; u[1] = 'u';
+    for (int i = 5; i >= 2; i--, c /= 16) u[i] = hex[c % 16];
+    add(b, u, 6);
+}
+
+static void jstr(Sb *b, char *s, long ascii)
+{
     addc(b, '"');
-    for (; *s; s++) {
-        long c = (unsigned char)*s;
+    for (; *s; s += ty_textwidth(s)) {
+        long c = ty_textpoint(s);
         if (c == '"') adds(b, "\\\"");
         else if (c == '\\') adds(b, "\\\\");
         else if (c == '\n') adds(b, "\\n");
@@ -51,12 +60,15 @@ static void jstr(Sb *b, char *s, long ascii)
         else if (c == 8) adds(b, "\\b");
         else if (c == 12) adds(b, "\\f");
         else if (c < 32 || (ascii && c > 126)) {
-            char u[7];
-            u[0] = '\\'; u[1] = 'u';
-            u[2] = hex[c / 4096 % 16]; u[3] = hex[c / 256 % 16]; u[4] = hex[c / 16 % 16]; u[5] = hex[c % 16];
-            u[6] = 0;
-            adds(b, u);
-        } else addc(b, c);
+#ifndef __trivm__
+            if (c >= 0x10000) {
+                c -= 0x10000;
+                jescape(b, 0xd800 + c / 1024);
+                c = 0xdc00 + c % 1024;
+            }
+#endif
+            jescape(b, c);
+        } else add(b, s, ty_textwidth(s));
     }
     addc(b, '"');
 }
@@ -154,10 +166,12 @@ static void ws(P *p)
 /* JSONDecodeError(msg: line L column C (char P)) */
 static void fail(P *p, char *msg, long pos)
 {
-    long line = 1, col = pos + 1;
+    long line = 1, start = 0;
     for (long i = 0; i < pos; i++)
-        if (p->s[i] == '\n') { line++; col = pos - i; }
-    char *m = ty_scatn(7, msg, ": line ", ty_str(line, "i"), " column ", ty_str(col, "i"), " (char ", ty_str(pos, "i"));
+        if (p->s[i] == '\n') { line++; start = i + 1; }
+    long col = ty_textcount(p->s + start, pos - start) + 1;
+    long offset = ty_textcount(p->s, pos);
+    char *m = ty_scatn(7, msg, ": line ", ty_str(line, "i"), " column ", ty_str(col, "i"), " (char ", ty_str(offset, "i"));
     ty_raise(ty_exarg("JSONDecodeError", (long)ty_scat(m, ")"), "s"));
 }
 
@@ -198,8 +212,8 @@ static char *jstring(P *p, int build)
                 long w = 0, ok = 1;
                 for (int i = 2; i < 6; i++) {
                     long h = (unsigned char)p->s[p->pos + i];
-                    if (!ishex(h)) ok = 0;
-                    else w = w * 16 + hexv(h);
+                    if (!ishex(h)) { ok = 0; break; }
+                    w = w * 16 + hexv(h);
                 }
                 if (ok && w >= 0xdc00 && w < 0xe000) { v = 0x10000 + (v - 0xd800) * 1024 + (w - 0xdc00); p->pos += 6; }
             }
@@ -208,10 +222,13 @@ static char *jstring(P *p, int build)
             p->pos += 2;
         }
         if (build) {
-            if (v < 1 || v > 9841)
-                ty_fatal("ValueError", v ? "json.loads(): a character above 9841, which a Tryton str cannot hold" :
-                                           "json.loads(): \\u0000 (NUL), which a Tryton str cannot hold");
-            out[k++] = (char)v;
+            if (!v) ty_fatal("ValueError", "json.loads(): \\u0000 (NUL), which a Tryton str cannot hold");
+#ifdef __trivm__
+            if (v > 9841) ty_fatal("ValueError", "json.loads(): a character above 9841, which a Tryton str cannot hold");
+#else
+            if (v >= 0xd800 && v < 0xe000) ty_fatal("ValueError", "json.loads(): an unpaired surrogate, which a Tryton str cannot hold");
+#endif
+            k += ty_textput(out + k, v);
         }
     }
     if (build) out[k] = 0;

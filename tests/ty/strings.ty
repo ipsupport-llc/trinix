@@ -64,3 +64,6 @@ def greet(who: str, times: int) -> str:
 print(greet("you", 3))
 if __name__ == "__main__":
     print("main", __name__)
+# split(sep, maxsplit): at most that many cuts, the rest whole
+print("a,b,,c".split(",", 1), "a,b,,c".split(",", 0), "a,b,,c".split(",", 2), "a,b,,c".split(",", 9))
+print("/ai  prof name".split(" ", 1), "привет мир и все".split(" ", 2), "x".split(",", 1))

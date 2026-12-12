@@ -1,0 +1,22 @@
+; crt0.tas - x86-64 process start: argc, argv, envp are the three
+; words at rsp (exec.c); main(argc, argv, envp), then exit. exec
+; leaves rsp 8-aligned; our calls want 16 at a call.
+        .text
+        .global _start
+        .extern main, exit, environ, __init_progname
+_start: MOVQ  r12, 0(rsp)
+        MOVQ  r13, 8(rsp)
+        MOVQ  r14, 16(rsp)
+        MOVQ  rdi, 0(r13)           ; argv[0]
+        ANDQ  rsp, -16
+        CALL  __init_progname
+        MOVQ  rdi, r12
+        MOVQ  rsi, r13
+        MOVQ  rdx, r14
+        LA    rax, environ
+        MOVQ  0(rax), rdx
+        LI    rbp, 0
+        CALL  main
+        MOVQ  rdi, rax
+        CALL  exit
+.Lhang: JMP   .Lhang

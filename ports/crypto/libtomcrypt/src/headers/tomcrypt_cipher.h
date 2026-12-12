@@ -45,6 +45,9 @@ struct rijndael_key {
 #ifdef __trivm__
    long eKt[120];      /* eK as trits (lo, hi): aes.c, tomcrypt_trivm.h */
 #endif
+#if defined(__x86_64__) && defined(__trinix__)
+   unsigned char xk[240], xdk[240];   /* both schedules as round-key bytes, for AES-NI: aes.c, tomcrypt_x86.h */
+#endif
    int Nr;
 };
 #endif

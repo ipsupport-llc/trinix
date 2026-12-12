@@ -1,0 +1,15 @@
+# Berkeley Yacc, ports/byacc (ports/byacc/TRINIX.md)
+name = byacc
+version = 20260126
+revision = 1
+summary = generate a C parser from a yacc grammar
+license = LicenseRef-public-domain
+homepage = https://invisible-island.net/byacc/
+machines = trivm riscv64 x86_64
+depends =
+file = bin/yacc {build}/ports/byacc/yacc.{x}
+link = bin/yacc
+file = share/man/man1/yacc.md out/man/man1/yacc.md
+link = share/man/man1/yacc.md
+file = share/licenses/byacc ports/byacc/LICENSE
+link = share/licenses/byacc

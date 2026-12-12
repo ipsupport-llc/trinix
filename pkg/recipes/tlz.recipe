@@ -1,0 +1,17 @@
+# tlz: lossless text compression with TriLM and an arithmetic coder
+# (pkg/src/tlz/tlz.ty); both machines: the TLM1 loader reads the
+# model's byte form on riscv64 with the same logits (<tnn.h>), so a
+# file packed on one machine unpacks on the other
+name = tlz
+version = 1.0
+revision = 2
+summary = lossless text compression with TriLM 99M and an arithmetic coder
+license = Apache-2.0
+machines = trivm riscv64 x86_64
+depends =
+file = bin/tlz {build}/pkg/tlz/tlz.{x}
+link = bin/tlz
+file = share/man/man1/tlz.md man/man1/tlz.md
+link = share/man/man1/tlz.md
+file = share/licenses/tlz LICENSE
+link = share/licenses/tlz

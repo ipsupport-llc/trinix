@@ -1,0 +1,17 @@
+args:one/two
+ifelse-yes
+define-test:defined
+yes
+no
+include:inside/file
+main line
+diverted line
+eval:14
+len:6
+index:2
+substr:ивет
+translit:ПрИВет
+quote:quoted, text
+mainrc:0
+m4: division by zero in expr 1/0
+badrc:1

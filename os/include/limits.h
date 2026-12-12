@@ -8,14 +8,20 @@
 #include "arch/null/limits.h"
 #elif defined(__riscv)
 #include "arch/riscv64/limits.h"
+#elif defined(__x86_64__)
+#include "arch/x86_64/limits.h"
 #else
 #error "trinix: unknown machine"
 #endif
 /* trinix's own limits */
-#define PATH_MAX 256
-#define NAME_MAX 23
+#define PATH_MAX 1024
+#define NAME_MAX 255
 #define LINE_MAX 2048
-#define ARG_MAX 19683
+#ifdef __trivm__
+#define ARG_MAX 177147                  /* exec's arguments and environment: trytes (3^11) */
+#else
+#define ARG_MAX 262144                  /* bytes (256 KiB) */
+#endif
 #define PIPE_BUF 2187
 #define HOST_NAME_MAX 63
 #define LOGIN_NAME_MAX 32

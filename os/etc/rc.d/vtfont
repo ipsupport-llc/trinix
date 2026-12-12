@@ -1,0 +1,37 @@
+# The screen's font (vtfont(8)): the kernel has only ASCII and line
+# drawing of its own; this loads $vtfont_font, a name in
+# /usr/share/vtfont or a file, before the logins start.
+. /etc/rc.subr
+
+name=vtfont
+start_cmd=vtfont_start
+stop_cmd=vtfont_stop
+
+vtfont_start()
+{
+    /sbin/vtfont "$vtfont_font"
+}
+
+vtfont_stop()
+{
+    /sbin/vtfont -d
+}
+
+# a screen is attached: /proc/vt starts "vt N cursor ..." (vt.c). Here,
+# not in rc.subr: /etc/rc.subr is the system's own copy, which sysupdate
+# leaves as it was, while this script comes with the base.
+screen_attached()
+{
+    _vt=
+    read _vt _rest < /proc/vt 2>/dev/null
+    [ "$_vt" = vt ]
+}
+
+load_rc_config
+if [ "$vtfont_enable" = AUTO ]; then
+    vtfont_enable=NO
+    if screen_attached; then
+        vtfont_enable=YES
+    fi
+fi
+run_rc_command "$1"

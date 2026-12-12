@@ -68,7 +68,7 @@ the bottleneck.
   so it builds and runs inside trinix, and on the host with the system
   `cc` for the tests.
 - The runtime is os/include/tryton.h and os/lib/ty*.c, part of libc:
-  tyrt.c (ints, strs, printing), tylist.c, tybytes.c, tyexc.c
+  tyrt.c (ints, strs, printing), tylist.c, tystr.c, tybytes.c, tyexc.c
   (exceptions, sys), tylib.c (open().read(), tnn), tynet.c (socket,
   select), tyio.c (makefile, files), tyhttp.c (urlopen), tygc.c (the
   collector), tydict.c (dict, set), tyfile.c (open), tyos.c (os,
@@ -91,7 +91,7 @@ Typing is static. The types are:
 |-----------|------------|-------|
 | `int`     | `long`     | one 27-trit word: ±(3^27−1)/2 = ±3 812 798 742 493 |
 | `bool`    | `long`     | `True`/`False`; prints as Python does; `True + 1` is an int |
-| `str`     | `char *`   | immutable, one code point (0..9841) per tryte |
+| `str`     | `char *`   | immutable, one code point per tryte on trivm, UTF-8 on riscv64 |
 | `list[T]` | `TyList *` | T is any of these types, nested lists too |
 | `bytes`   | `TyBytes *`| immutable, one byte (0..255) per element, NULs too |
 | `tuple[A, B, ...]` | `TyList *` | a fixed shape: `tuple[str, int]`; a TyList of that length |
@@ -108,7 +108,17 @@ Typing is static. The types are:
 
 - Parameters and results of `def` need annotations:
   `def f(a: int, s: str) -> int:`, and `-> None` for a function that
-  returns nothing.
+  returns nothing. Trailing parameters may have defaults
+  (`def f(a: int, b: int = 3) -> int`). A default is evaluated once
+  each time the `def` statement runs, in the scope that encloses it, as
+  in CPython. A mutable default (a list, dict or set, also inside a
+  tuple) is a compile-time error: CPython would share that one object
+  between calls. `*args` and `**kwargs` are compile-time errors.
+  Calls take positional and keyword arguments in either order by name
+  (`f(1, b=4)`, `f(b=4, a=1)`); argument expressions are evaluated
+  left to right in the source. A missing argument, a repeated or
+  doubly-bound one, an unknown keyword or too many positional arguments
+  is a compile-time error with CPython's message.
 - A local variable takes the type of its first assignment (in the
   order of the source text). Assigning a value of another type later is
   an error.
@@ -164,9 +174,10 @@ Typing is static. The types are:
 
 ### Statements
 
-`def`, `return`, `if`/`elif`/`else`, `while`, `for x in range(...)`,
+`def`, `return`, `if`/`elif`/`else`, `while` (with `else`), `for x in range(...)`,
 `for x in list`, `for c in str`, `for b in bytes`, `for k, v in pairs`,
-`break`, `continue`, `pass`, assignment, annotated assignment
+`for ... in ... else` (the `else` runs when `break` did not leave the
+loop), `break`, `continue`, `pass`, assignment, annotated assignment
 (`x: int = 0`), augmented assignment (`+= -= *= //= %= **= &= |= ^= <<=
 >>=`), parallel assignment of names and items (`a, b = b, a + b`),
 unpacking (`q, r = divmod2(a, b)`, `(a, b), c = ...`), `global`,
@@ -175,12 +186,69 @@ and `del xs[i]`,
 `class E(Exception): pass`, `import`, expression statements, and
 `if __name__ == "__main__":`.
 
+### Modules and imports
+
+A program can split over files. Imports still come first in each file
+(after its docstring); an import anywhere else, including inside a
+function, is a compile-time error.
+
+```python
+import board as b
+from board import WIDTH, Piece as PieceT, make
+from board import *
+```
+
+- `import name` first looks for one of Tryton's built-in modules (they
+  keep their names, so a file cannot shadow `sys`, `json` or `term`).
+  Otherwise it looks for `name.ty`, then `name.py`, in each of: the
+  importing file's directory, the main program's directory, each
+  colon-separated directory of `TRYTONPATH` (like Python's
+  `PYTHONPATH`), and the system directory `/usr/share/tryton`, where
+  the base install puts the shared modules (`fcgi`, `web`; see
+  docs/TRYTON-WEB.md). The first hit wins, so a module of your own
+  shadows a system one. A missing module is a compile-time error
+  beginning with CPython's `No module named 'name'` and listing the
+  paths searched. Dotted
+  module names and packages (directories with `__init__.ty` or
+  `__init__.py`) are not in v1; importing one is a compile-time error
+  naming it.
+- `import name as alias` works for the program's modules and the
+  built-in ones. `from name import a, b as c` imports functions,
+  globals, exception classes and constants. `from name import *`
+  imports the public names (those not starting with `_`), or the names
+  of `__all__` when it is a module-level list of string literals. A
+  missing name is a compile-time error with CPython's `cannot import
+  name ...` wording.
+- A module is compiled once into the same binary. Its top-level code
+  runs once, at its first import, in CPython's order (a diamond import
+  does not run it again). In that code `__name__` is the module's name;
+  in the main program it is `"__main__"`, so the usual
+  `if __name__ == "__main__":` works.
+- A circular import is a compile-time error naming the cycle. CPython
+  allows some cycles by exposing a partially initialized module; the
+  static compiler does not.
+- `from m import x` copies the binding when the import runs, as in
+  CPython: if `m.x` is rebound later, `x` still refers to the old
+  object or value. Mutating an object referred to by either name is of
+  course visible through both. `m.x` reads the module's current global;
+  `m.x = ...` (and `m.x += ...`) assigns that global, with the static
+  type it already has. Tryton cannot add a new attribute to a module or
+  rebind a function or class through one.
+- Exception classes can be raised in one module and caught in another,
+  directly or under an alias. As elsewhere in v1, their names form one
+  program-wide namespace: two modules cannot define unrelated classes
+  of the same name.
+
+`ty main.ty` and `ty -c main.ty` both put every module in the one
+generated program; there is no module loading at run time.
+
 ### Expressions
 
 - Literals: integers (decimal, `0x`, `0o`, `0b`, `_` separators),
   `True`, `False`, strings in single, double or triple quotes with the
   usual escapes, adjacent literals concatenated, and f-strings with
-  `{expr}` fields (`{{` and `}}` for braces; no format specs in v1).
+  `{expr}` fields (`{{` and `}}` for braces, `!s` and `!r` for conversions,
+  and literal text format specs).
 - Lists: `[a, b, c]`, `xs[i]`, `xs[a:b:c]`, `xs + ys`, `xs * n`,
   `x in xs`, `==`/`!=` (element-wise).
 - bytes: `b"..."` (also `rb`, adjacent literals, `\x`, octal and the
@@ -199,23 +267,56 @@ and `del xs[i]`,
 
 - `print(*args, sep=" ", end="\n")`
 - `len`, `str`, `int` (of a str, int or bool), `bool`, `repr`, `abs`,
-  `min`, `max` (two or more arguments, or one list), `sum`, `sorted`,
-  `ord`, `chr`, `list` (of a str, bytes or list), `bytes` (`bytes()`,
+  `min`, `max` (two or more arguments, or one iterable), `sum`, `sorted`,
+  `any` and `all` (of a generator expression),
+  `ord`, `chr`, `list` (of a str, bytes, list or iterator), `bytes` (`bytes()`,
   `bytes(n)`, `bytes(list[int])`, `bytes(s, "utf-8")`), `isinstance` and
   `type(e).__name__` (for exceptions).
+- `enumerate(xs)`, `enumerate(xs, start)`, `zip(a, b)`, `zip(a, b, c)`
+  and `reversed(seq)` return one-shot iterators, as CPython does; `start`
+  may also be the keyword `start=`. Their inputs are lists, strings,
+  bytes, `range(...)` and these iterators themselves (`zip` stops at the
+  shortest input; `reversed` takes a list, str, bytes or range). A `for`
+  loop consumes them one element at a time, without building a list;
+  `list`, `sorted`, `sum`, `min` and `max` consume the rest of one.
+  They have no `len()`.
 - List methods: `append`, `extend`, `pop()`, `pop(i)`, `insert`,
   `index`, `reverse`, `sort`, `copy`.
-- Str methods: `join`, `split()`, `split(sep)`, `strip`, `lstrip`,
+- Str methods: `join`, `split()`, `split(sep)`, `split(sep, maxsplit)`, `strip`, `lstrip`,
   `rstrip`, `upper`, `lower`, `startswith`, `endswith`, `find`,
-  `replace`, `isdigit`, `isalpha`, `isspace`, `index`, `encode`.
+  `replace`, `isdigit`, `isalpha`, `isspace`, `index`, `count`, `encode`
+  and `format`. `find`, `index` and `count` accept optional positional
+  start and end bounds in code points.
   `upper`, `lower`,
   `isdigit` and `isalpha` know only ASCII; given other letters they stop
   with NotImplementedError instead of answering differently from
   Python. White space is Python's (`split()`, `strip()`, `isspace`).
-  Text beyond ASCII is otherwise handled as Python does (length,
-  indexing, comparison by code point), up to code point 9841, the
-  largest a tryte holds. A string cannot contain NUL (C strings end
-  there): `"\0"` is a compile-time error and `chr(0)` a runtime one.
+- Text format specs support a one-character fill, `<`, `>` or `^`
+  alignment, width, precision and optional `s`. Use these with
+  `format(s, spec)`, positional string fields in `str.format()` or
+  f-strings, including fields converted by `!s` or `!r`. The `%`
+  operator supports `%s`, `%r`, `%c` and `%%`, with positional operands,
+  widths, and string precisions. Width and precision count code points.
+
+### String representation
+
+A str is a NUL-terminated `char *`. On trivm each character occupies
+one tryte (code points 1 through 9841), so length and offsets use the
+native representation directly. On riscv64 a str holds UTF-8 and can
+represent all nonzero Unicode scalar values. Keeping UTF-8 lets the
+runtime pass text directly to libc, the filesystem and SQLite and keeps
+ASCII strings one byte per character. Length and search positions count
+UTF-8 leading bytes. Iteration and slicing use sequential cursors
+with a single-byte path for ASCII. No per-string index or extra
+allocation is needed for literals, comparisons or dict keys. A
+well-formed UTF-8 byte sequence sorts in code point order and uniquely
+identifies the string.
+
+A string cannot contain NUL. `"\0"` is a compile-time error and
+`chr(0)` stops with ValueError. On riscv64, malformed UTF-8 from a
+text file, stdin or a socket raises UnicodeDecodeError. Buffered files
+and sockets report a malformed sequence when the read reaches it, with
+offsets relative to that sequence. Use binary mode to work with the original bytes.
 
 ### bytes
 
@@ -226,12 +327,23 @@ cannot hold NUL). Methods: `decode`, `hex`, `find`, `index`, `count`,
 `isalpha`, `isspace`, and `bytes.fromhex(s)`. Arguments are bytes
 (Python also takes a byte value in some of them; v1 does not).
 
-`s.encode()` and `b.decode()` convert between a str, one code point per
-tryte, and UTF-8 (or `"ascii"`). Decoding checks the bytes as CPython
-does and raises UnicodeDecodeError with its message. A decoded
-character above 9841 (or NUL) cannot be held by a str: that stops the
-program (ValueError) where Python would succeed. `print(b)`, `str(b)`
-and f-strings show `b'...'` as Python does.
+`s.encode(encoding, errors)` and `b.decode(encoding, errors)` convert
+between str and bytes; both arguments are optional and positional (no
+keywords in v1). The encodings are UTF-8 (the default), ASCII and
+Latin-1, under CPython's names and the usual aliases in any case
+(`utf8`, `us-ascii`, `latin1`, `iso-8859-1`, `l1`, ...); another name
+raises LookupError. Errors are `strict` (the default: UnicodeDecodeError
+or UnicodeEncodeError, CPython's messages), `ignore` (the bad bytes or
+characters left out) or `replace` (U+FFFD for each bad run when
+decoding, `?` for each character when encoding); another handler name
+raises LookupError when an error needs it, as in CPython. Latin-1 maps
+bytes 0..255 to the same code points (the HTTP header's encoding).
+On trivm decoding a scalar above 9841 raises ValueError, U+FFFD
+included: `replace` decoding works on riscv64 only.
+Decoding NUL stops with ValueError on both machines. On riscv64 UTF-8
+encoding copies the existing bytes and UTF-8 decoding keeps the
+validated bytes. `print(b)`, `str(b)` and f-strings show `b'...'` as
+Python does.
 
 ### Tuples
 
@@ -242,6 +354,9 @@ Tuples have a fixed shape that is part of the type:
   `(a, b), c = ...`; the counts must match when compiling.
 - `t[0]`, `t[-1]`: the index must be a constant, since the elements'
   types differ. No slices, `+`, or `in` on tuples in v1.
+- A tuple whose elements are all of one type iterates as a list does:
+  `for f in ("a", "b"):`, and in a comprehension. One with mixed types
+  is a compile-time error.
 - They print as Python's (`('a', 1)`, `(7,)`), compare element by
   element, can be list elements (`list[tuple[str, int]]`, sorted as in
   Python) and contain lists (the list stays mutable).
@@ -297,13 +412,98 @@ print(sorted({"pear", "fig"} | {"kiwi"}))
   ... (in place), `sorted(s)`. CPython shows a set's elements in hash
   order (random for str), so printing a set, iterating over it,
   `list(s)` and `s.pop()` are compile-time errors: use `sorted(s)`.
-- Comprehensions (`{k: v for ...}`) are not in v1, nor list ones.
 - **How it works.** A TyDict (os/lib/tydict.c) is CPython's compact
   dict: an array of entries (live flag, hash, key, value) in insertion
   order and an open-addressed index into it. Keys hash and compare by
   the table's type code (`"Dsi"` is dict[str, int]); views are the same
   TyDict typed as a view. The entry array is scanned by the collector,
   the index (numbers only) is not.
+
+### Comprehensions
+
+```python
+empty = [(r, c) for r in range(h) for c in range(w) if grid[r][c] == 0]
+squares = {x: x * x for x in range(5)}
+parities = {x % 2 for x in nums}
+nested = [[0 for _ in range(w)] for _ in range(h)]
+total = sum(x * x for x in nums)
+```
+
+- List, dict and set comprehensions have CPython's clauses: any number
+  of `for` clauses and `if` filters, tuple unpacking in a `for` target
+  (`for k, v in d.items()`), and nesting. The element expression gives
+  the result its static type (`list[T]`, `dict[K, V]`, `set[T]`).
+- As in Python 3, the loop variables are local to the comprehension:
+  they shadow an enclosing name but never write it. A comprehension can
+  read the enclosing function's locals and the module's globals. The
+  outermost iterable is evaluated before the first target is bound, as
+  CPython does.
+- A generator expression is in v1 only as the sole argument of `sum`,
+  `any`, `all`, `min`, `max`, `sorted`, `list`, `set` or `str.join`.
+  `any` and `all` compile to a loop that returns at the first decisive
+  element. The other calls consume the whole iterator at once, so it
+  is lowered to a list comprehension. A generator expression anywhere
+  else (including assignment to a name) is a compile-time error naming
+  it; `yield` and generators remain out of v1.
+- **How it works.** Each comprehension becomes one generated C function
+  `tycompN` before the program's functions. A list comprehension's
+  function builds `_out` with `ty_lnew`, a dict or set comprehension's
+  with `ty_dnew`; the `for` clauses use the same code as a `for`
+  statement and the filters are C `if`s. An `any`/`all` generator has
+  no `_out`: its helper returns at the first decisive element. Loop
+  targets are locals with a per-comprehension `cN_` prefix, so they
+  cannot overwrite an enclosing variable. Enclosing locals the
+  comprehension reads are passed as parameters; globals are read
+  directly. If the enclosing function has a closure environment, the
+  helper receives it (and the environment above it) as hidden
+  parameters, so a captured variable is read in its cell rather than
+  copied. A nested comprehension is a second helper called by the
+  first, with the outer target passed the same way. The result and its
+  temporaries stay in C locals and arguments while the collector runs,
+  including under `TY_GCSTRESS=1`.
+
+### Nested functions and nonlocal
+
+```python
+def counter() -> int:
+    x = 0
+    def inc() -> int:
+        nonlocal x
+        x += 1
+        return x
+    inc()
+    return inc()
+```
+
+A `def` inside a function (including in one of its blocks) introduces a
+nested function. It can be called by name in the enclosing function and
+inside itself, so recursion works, and nesting may be several levels
+deep. It reads enclosing locals as CPython closures do: the value in
+the cell at call time, not a copy made at the `def`. `nonlocal x` makes
+an assignment write the nearest enclosing binding, with CPython's
+compile-time errors for a parameter or global of the same name, a name
+with no enclosing binding, a declaration after an assignment, and a
+declaration at module level.
+
+Tryton still has no function values: a nested function cannot be passed
+as an argument, stored in a variable or list, or returned. Using one as
+a value is the same compile-time error as using any other function as a
+value. Its lifetime question is therefore simple: the only calls are
+made while an enclosing call is active, so the captured frame cannot be
+outlived by a closure value.
+
+**How it works.** C has no closures, so a function with nested functions
+builds a `TyEnv` (os/lib/tyenv.c): a heap object holding one word cell for each of its
+parameters and locals (conservatively, whether or not a nested function
+reads them) and a link to the enclosing environment. A nested function
+takes the environment of its parent as a hidden first parameter. A use
+of a captured variable is a typed lvalue in that chain (`_pe->v[i]` or
+`ty_envup(_pe, n)->v[i]`), so reads see the current value and `nonlocal`
+writes the same cell. The environment is scanned by the collector, so
+captured lists, strings and other references stay alive under
+`TY_GCSTRESS=1`. Comprehension helpers receive the same environment
+pointers, so comprehensions can read captured variables and call nested
+functions too.
 
 ### Exceptions
 
@@ -423,7 +623,7 @@ docs/TRYTON-LIB.md: `open()` in text and byte modes (and what text
 and byte files are on a machine of trytes), `sys` (argv, exit, stdin,
 stdout, stderr), `os` and `os.path` (files, directories, links, stat,
 the environment), `shutil.rmtree`, `copyfile` and `disk_usage`, `input()`, `subprocess.run`,
-`hashlib`, `json` (typed by the program), `sqlite3` (rows typed by the program), and our own module `tryton`
+`hashlib`, `json` (typed by the program), `sqlite3` (rows typed by the program), `random` (CPython's seeded MT19937), and our own module `tryton`
 (base-27 names, the byte view). `sys.argv[0]` is the
 .ty file under `ty FILE.ty args`, the program under `ty -c`; a test's
 input is tests/ty/NAME.stdin (else /dev/null).
@@ -516,21 +716,19 @@ They are worked around in the generated C; trc itself is unchanged.
 2. **Code points in sources inside trinix.** trc reads a source
    character from 128 to 247 as the lead byte of a UTF-8 sequence. On
    the host that is right; inside trinix a file holds whole code
-   points, so `"é"` (233) turned into a tab. ty writes every non-ASCII
-   character in a string as an escape (`\351`, `\x436`).
+   points, so `"é"` (233) turned into a tab. ty on trivm writes
+   non-ASCII characters as C escapes (`\351`, `\x436`). On a byte
+   machine ty emits UTF-8 for non-ASCII text so trc can translate that
+   text to the target's representation.
 3. **Argument order.** Arguments are evaluated right to left, which
    C allows but Python does not; see the temporaries above.
 
 ### Not in v1
 
-Floats, classes other than exception classes, `import` of
-other modules, default and
-keyword arguments (except `sep` and `end` of `print` and the
-keywords of the network calls), nested
-functions, lambdas, generators, comprehensions, `while ... else`/`for
-... else`, `del` of a name, `input()`, `bytearray` and format specs in
-f-strings. Each
-one is a compile-time error naming the construct.
+Floats, classes other than exception classes, dotted module names and
+packages, `*args` and `**kwargs`, lambdas, generators,
+`del` of a name and `bytearray`. Each one is a compile-time
+error naming the construct.
 
 ## Decided (2026-11-27)
 

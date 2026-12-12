@@ -1,0 +1,147 @@
+"""web.ty - the FastCGI codec and the web framework, over a unix socket
+pair so no listener is needed. The client side sends records as
+httpd(8) would; the same output must come from CPython and ty."""
+
+import fcgi
+import socket
+import web
+
+# the codec: records round-trip, streams split at MAXCONTENT
+r = fcgi.record(fcgi.BEGIN_REQUEST, 1, b"\x00\x01\x00\x00\x00\x00\x00")
+print(len(r), r[1], r[6])
+t, rid, content, rest = fcgi.scan(r)
+print(t, rid, len(content), len(rest))
+big = b"x" * (fcgi.MAXCONTENT + 10)
+s = fcgi.stream(fcgi.STDOUT, 7, big)
+t, rid, c1, rest = fcgi.scan(s)
+print(t, rid, len(c1))
+t, rid, c2, rest = fcgi.scan(rest)
+print(len(c2), t == fcgi.STDOUT)
+t, rid, c3, rest = fcgi.scan(rest)
+print(len(c3), len(rest))
+print((c1 + c2) == big)
+
+# name-value pairs, short and long lengths
+d = {"REQUEST_METHOD": "GET", "q": "a b"}
+p = fcgi.pairs(d)
+d2: dict[str, str] = {}
+fcgi.unpairs(p, d2)
+print(d2 == d)
+d3 = {"n" * 200: "v" * 300}
+d4: dict[str, str] = {}
+fcgi.unpairs(fcgi.pairs(d3), d4)
+print(d4 == d3)
+try:
+    fcgi.unpairs(b"\x85\x01", {})
+except ValueError as e:
+    print("unpairs:", e)
+
+# a bad record and an incomplete one
+try:
+    fcgi.scan(b"\x02\x01")
+except ValueError as e:
+    print("scan:", e)
+try:
+    fcgi.scan(r[:5])
+except ValueError as e:
+    print("scan:", e)
+
+# escaping and the template helper
+print(web.escape("<a href='x'>&\"y\"</a>"))
+print(web.tpl("hi {who}, {tag!}", {"who": "<b>", "tag": "<i>x</i>"}))
+print(web.urldec("a+b%21%zz%41"))
+
+# routes and a request exchange: the client end of a socketpair is
+# driven like httpd, the server end by web.begin/finish
+web.route("GET", "/notes/<id>", "note")
+web.route("POST", "/notes", "add")
+web.route("GET", "/redir", "redir")
+web.route("GET", "/boom", "boom")
+web.route("*", "/any", "any")
+
+
+def send_request(a: socket.socket, method: str, path: str, query: str = "", ctype: str = "", body: bytes = b"", cookie: str = "") -> None:
+    params = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "QUERY_STRING": query,
+        "CONTENT_TYPE": ctype,
+        "CONTENT_LENGTH": str(len(body)),
+        "HTTP_COOKIE": cookie,
+    }
+    a.sendall(fcgi.record(fcgi.BEGIN_REQUEST, 1, b"\x00\x01\x00\x00\x00\x00\x00"))
+    a.sendall(fcgi.stream(fcgi.PARAMS, 1, fcgi.pairs(params)))
+    a.sendall(fcgi.stream(fcgi.STDIN, 1, body))
+
+
+def read_reply(a: socket.socket) -> tuple[bytes, bytes, str]:
+    """the records until END_REQUEST as (stdout, stderr)"""
+    raw = b""
+    out = b""
+    err = b""
+    while True:
+        try:
+            t, rid, content, raw = fcgi.scan(raw)
+        except ValueError:
+            got = a.recv(4096)
+            if not got:
+                return out, err, "closed"
+            raw += got
+            continue
+        if t == fcgi.STDOUT:
+            out += content
+        elif t == fcgi.STDERR:
+            err += content
+        elif t == fcgi.END_REQUEST:
+            return out, err, "end"
+
+
+def exchange(method: str, path: str, query: str = "", ctype: str = "", body: bytes = b"", cookie: str = "") -> str:
+    """one request through web.begin/finish; the reply head and body"""
+    a, b = socket.socketpair()
+    send_request(a, method, path, query, ctype, body, cookie)
+    if not web.begin(b):
+        b.close()
+        a.close()
+        return "no request"
+    name = web.dispatch()
+    if name == "note":
+        web.html("<h1>note " + web.escape(web.arg("id")) + " " + web.q("hl") + "</h1>")
+    elif name == "add":
+        web.redirect("/notes/" + web.form("id"))
+    elif name == "redir":
+        web.redirect("/notes")
+    elif name == "boom":
+        web.fail(Exception("kaput"))
+    elif name == "any":
+        web.text("any " + web.method())
+    else:
+        web.notfound()
+    web.finish(b)
+    out, err, how = read_reply(a)
+    a.close()
+    i = out.find(b"\r\n\r\n")
+    head = out[:i] if i >= 0 else out
+    rep = out[i + 4:] if i >= 0 else b""
+    return name + " | " + head.decode().replace("\r\n", "; ") + " | " + rep.decode() + " | err:" + err.decode().strip()
+
+
+print(exchange("GET", "/notes/42", "hl=a+b"))
+print(exchange("POST", "/notes", "", "application/x-www-form-urlencoded", b"id=7&who=a+b"))
+print(exchange("GET", "/redir"))
+print(exchange("GET", "/boom"))
+print(exchange("DELETE", "/any"))
+print(exchange("POST", "/notes/3"))          # path ok, method not: 405
+print(exchange("GET", "/nope"))
+print(exchange("GET", "/notes/x", "ck=1", "", b"", "session=abc%20d; other=1"))
+print("cookie:", web.cookie("session"), web.cookie("other"), web.cookie("none"))
+print("header:", web.header("Cookie")[:7])
+
+# a client that goes away: begin says 0
+a, b = socket.socketpair()
+a.sendall(fcgi.record(fcgi.BEGIN_REQUEST, 1, b"\x00\x01\x00\x00\x00\x00\x00"))
+a.close()
+print("begin:", web.begin(b))
+b.close()
+
+print("done")

@@ -1,7 +1,7 @@
 ; entry.tas - kernel entry, trap entry/exit and the few things C cannot do.
 ; Trap frame layout (docs/OS.md): tf[i] = r_i at 3*i, EPC at 81, ESTAT at 84.
         .text
-        .global _start, trap_entry, trap_return, wfi, halt_machine, cas, ap_entry, kstack_tops
+        .global _start, trap_entry, trap_return, wfi, halt_machine, cas, ap_entry, kstack_tops, arch_switch
         .extern kmain, trap, smp_exit, ap_main
 
 _start: MOVI  r1, kstack_top        ; hart 0's stack; smp_start adds the others'
@@ -115,12 +115,57 @@ ap_entry:
         MOVI  fp, 0
         MOVI  r1, trap_entry
         STW   r1, -40(r0)           ; TVEC is per hart
-        CALL  ap_main
-        J     trap_return
+        CALL  ap_main               ; its scheduler: never returns
+        MOVI  r1, 71
+        HALT
 
 halt_machine:
         LDW   r1, 0(sp)
         HALT
+
+; arch_switch(from, to): this thread's kernel context into from, then
+; the context in to resumed (docs/OS.md "Kernel stacks"). A context is
+; what trc's calls preserve: sp, fp, lr and r9..r14, r16..r23 (as in
+; setjmp, 17 words). A new thread's context has sp at its stack top,
+; fp 0 and lr thread_start, which RET enters.
+arch_switch:
+        LDW   r1, 0(sp)
+        LDW   r2, 3(sp)
+        STW   sp, 0(r1)
+        STW   fp, 3(r1)
+        STW   lr, 6(r1)
+        STW   r9, 9(r1)
+        STW   r10, 12(r1)
+        STW   r11, 15(r1)
+        STW   r12, 18(r1)
+        STW   r13, 21(r1)
+        STW   r14, 24(r1)
+        STW   r16, 27(r1)
+        STW   r17, 30(r1)
+        STW   r18, 33(r1)
+        STW   r19, 36(r1)
+        STW   r20, 39(r1)
+        STW   r21, 42(r1)
+        STW   r22, 45(r1)
+        STW   r23, 48(r1)
+        LDW   sp, 0(r2)
+        LDW   fp, 3(r2)
+        LDW   lr, 6(r2)
+        LDW   r9, 9(r2)
+        LDW   r10, 12(r2)
+        LDW   r11, 15(r2)
+        LDW   r12, 18(r2)
+        LDW   r13, 21(r2)
+        LDW   r14, 24(r2)
+        LDW   r16, 27(r2)
+        LDW   r17, 30(r2)
+        LDW   r18, 33(r2)
+        LDW   r19, 36(r2)
+        LDW   r20, 39(r2)
+        LDW   r21, 42(r2)
+        LDW   r22, 45(r2)
+        LDW   r23, 48(r2)
+        RET
 
         .bss
 kstack: .zero 34992                 ; hart 0: 16 pages (the others: frames)

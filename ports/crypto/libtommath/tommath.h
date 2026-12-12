@@ -35,6 +35,19 @@
 extern "C" {
 #endif
 
+#if defined(__x86_64__) && defined(__trinix__)
+/* trinix on x86-64: 60-bit digits in a uint64_t, like MP_64BIT, but
+ * trc has no 128-bit type for the double digit. private_mp_word is
+ * a plain uint64_t and is only used where its value stays a word;
+ * every place that needs a digit product's high half goes through
+ * the assembly helpers of tommath_x86.h (MUL's rdx:rax, ADC), under
+ * the same tests in the files that use mp_word. MP_64BIT is defined
+ * so the code that asks for the digit size gets the same answer as
+ * on a GCC build. */
+#   define MP_64BIT
+#   define MP_TRINIX_X86 1
+#endif
+
 /* MS Visual C++ doesn't have a 128bit type for words, so fall back to 32bit MPI's (where words are 64bit) */
 #if (defined(_MSC_VER) || defined(__LLP64__) || defined(__e2k__) || defined(__LCC__)) && !defined(MP_64BIT)
 #   define MP_32BIT
@@ -96,7 +109,9 @@ typedef uint32_t             private_mp_word;
 #elif defined(MP_64BIT)
 /* for GCC only on supported platforms */
 typedef uint64_t mp_digit;
-#if defined(__GNUC__)
+#if defined(MP_TRINIX_X86)
+typedef uint64_t             private_mp_word;
+#elif defined(__GNUC__)
 typedef unsigned long        private_mp_word __attribute__((mode(TI)));
 #endif
 #   define MP_DIGIT_BIT 60
@@ -223,6 +238,11 @@ TOOM_SQR_CUTOFF;
 #ifdef __trivm__
 /* columns of the comba product: a 16384-bit result */
 #define PRIVATE_MP_WARRAY 1024
+#elif defined(MP_TRINIX_X86)
+/* as the formula below gives for a 128-bit word: the (hi, lo) pair
+ * of tommath_x86.h is one, and a column of 256 products of 60-bit
+ * digits stays under 2^128 */
+#define PRIVATE_MP_WARRAY 512
 #else
 #define PRIVATE_MP_WARRAY (int)(1uLL << (((CHAR_BIT * sizeof(private_mp_word)) - (2 * MP_DIGIT_BIT)) + 1))
 #endif

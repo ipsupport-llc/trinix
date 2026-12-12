@@ -1,0 +1,9 @@
+gzip 0
+a.txt is gone
+a.txt.gz is there
+gunzip 0
+round trip
+line one
+строка два
+line three
+bad file status 1

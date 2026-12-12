@@ -1,0 +1,151 @@
+#!/usr/bin/ty
+# 2048 - slide the tiles, join equal ones, reach 2048 (games(6))
+# Arrow keys or hjkl slide, u undoes one move, r restarts, q quits.
+import os
+import random
+import sys
+import term
+
+SIZE = 4
+GOAL = 2048
+
+
+def seed_from_env() -> None:
+    s = os.getenv("GAMES_SEED", "")
+    if s.isdigit():
+        random.seed(int(s))
+
+
+def empty_board() -> list[list[int]]:
+    return [[0 for _ in range(SIZE)] for _ in range(SIZE)]
+
+
+def add_tile(board: list[list[int]]) -> None:
+    free = [(r, c) for r in range(SIZE) for c in range(SIZE) if board[r][c] == 0]
+    if free:
+        r, c = random.choice(free)
+        board[r][c] = 4 if random.randrange(10) == 0 else 2
+
+
+def slide_left(row: list[int]) -> tuple[list[int], int]:
+    """One row to the left: tiles close up and equal neighbours join once."""
+    tiles = [v for v in row if v != 0]
+    out: list[int] = []
+    gained = 0
+    i = 0
+    while i < len(tiles):
+        if i + 1 < len(tiles) and tiles[i] == tiles[i + 1]:
+            out.append(tiles[i] * 2)
+            gained += tiles[i] * 2
+            i += 2
+        else:
+            out.append(tiles[i])
+            i += 1
+    return out + [0] * (SIZE - len(out)), gained
+
+
+def turn(board: list[list[int]]) -> list[list[int]]:
+    """Rotated a quarter clockwise."""
+    return [[board[SIZE - 1 - c][r] for c in range(SIZE)] for r in range(SIZE)]
+
+
+# how many quarter turns bring each direction to "left"
+TURNS = {"LEFT": 0, "h": 0, "DOWN": 1, "j": 1, "RIGHT": 2, "l": 2, "UP": 3, "k": 3}
+
+
+def move(board: list[list[int]], key: str) -> tuple[list[list[int]], int]:
+    b = board
+    for _ in range(TURNS[key]):
+        b = turn(b)
+    rows: list[list[int]] = []
+    gained = 0
+    for row in b:
+        moved, g = slide_left(row)
+        rows.append(moved)
+        gained += g
+    for _ in range((4 - TURNS[key]) % 4):
+        rows = turn(rows)
+    return rows, gained
+
+
+def can_move(board: list[list[int]]) -> bool:
+    for key in ["LEFT", "RIGHT", "UP", "DOWN"]:
+        moved, _ = move(board, key)
+        if moved != board:
+            return True
+    return False
+
+
+def draw(board: list[list[int]], score: int, best: int, note: str) -> None:
+    rule = "+" + "+".join(["------" for _ in range(SIZE)]) + "+"
+    out = term.clear() + term.move(0, 0) + f"2048   score {score}   best {best}"
+    out += term.move(1, 0) + "arrows/hjkl slide, u undo, r restart, q quit"
+    row = 3
+    out += term.move(row, 0) + rule
+    for r in range(SIZE):
+        cells = "|".join([str(v).center(6) if v else "      " for v in board[r]])
+        out += term.move(row + 1, 0) + "|" + cells + "|"
+        out += term.move(row + 2, 0) + rule
+        row += 2
+    if note:
+        out += term.move(row + 2, 0) + term.inverse() + " " + note + " " + term.style(-1, -1, False)
+    term.frame(out)
+
+
+def main() -> int:
+    if not term.start():
+        print("2048 needs a terminal on both input and output.")
+        return 1
+    seed_from_env()
+    try:
+        best = 0
+        while True:                       # one game per pass
+            board = empty_board()
+            add_tile(board)
+            add_tile(board)
+            score = 0
+            undo: list[tuple[list[list[int]], int]] = []
+            won = False
+            note = ""
+            while True:
+                best = max(best, score)
+                draw(board, score, best, note)
+                note = ""
+                k = term.key(-1)
+                if k == "q" or k == "Q" or k == "EOF":
+                    return 0
+                if k == "r" or k == "R":
+                    break
+                if (k == "u" or k == "U") and undo:
+                    board, score = undo.pop()
+                    continue
+                if k not in TURNS:
+                    continue
+                moved, gained = move(board, k)
+                if moved == board:
+                    continue
+                undo.append((board, score))
+                if len(undo) > 20:
+                    undo.pop(0)
+                board, score = moved, score + gained
+                add_tile(board)
+                if not won and any(GOAL in row for row in board):
+                    won = True
+                    note = f"{GOAL}! Keep going, or r for a new game."
+                elif not can_move(board):
+                    best = max(best, score)
+                    draw(board, score, best, f"no moves left: {score}. r again, u undo, q quit")
+                    k = term.key(-1)
+                    while k not in ["r", "R", "q", "Q", "u", "U", "EOF"]:
+                        k = term.key(-1)
+                    if k == "q" or k == "Q" or k == "EOF":
+                        return 0
+                    if k == "r" or k == "R":
+                        break
+                    board, score = undo.pop()
+    finally:
+        term.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

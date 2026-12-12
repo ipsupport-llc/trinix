@@ -1,0 +1,31 @@
+# One-shot SNTP clock setup, after /etc/rc.net has brought up IPv4.
+. /etc/rc.subr
+
+name=ntpdate
+start_cmd=ntpdate_start
+stop_cmd=ntpdate_stop
+
+ntpdate_start()
+{
+    if output=$(/bin/ntpdate $ntpdate_flags $ntpdate_servers 2>&1); then
+        /bin/logger -t ntpdate -p daemon.notice "$output"
+    else
+        /bin/logger -s -t ntpdate -p daemon.warning "$output"
+        return 1
+    fi
+}
+
+ntpdate_stop()
+{
+    # No process survives a start.
+    return 0
+}
+
+load_rc_config
+if [ "$ntpdate_enable" = AUTO ]; then
+    ntpdate_enable=NO
+    if [ "$(cat /proc/sys/kernel/wallclock)" = 0 ]; then
+        ntpdate_enable=YES
+    fi
+fi
+run_rc_command "$1"

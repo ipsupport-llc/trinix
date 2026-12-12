@@ -11,8 +11,8 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <time.h>
-#include <trinix.h>
 #include <limits.h>
+#include <trinix.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/utsname.h>
@@ -29,6 +29,7 @@ int _statfs(char *path, long *v);
 /* ---- stat: the kernel returns dev ino type nlink size mtime mode uid gid ---- */
 int _fstat(int fd, long *k);
 int _lstat(char *path, long *k);
+int _stat(char *path, long *k);
 int _utime(char *path, long mtime);
 int _futimens(int fd, long mtime);
 int _fchmod(int fd, long mode);
@@ -46,7 +47,8 @@ static void conv(long *k, struct stat *st)
     st->st_ino = k[1];
     st->st_type = k[2];
     st->st_nlink = k[3];
-    st->st_size = k[4];
+    st->st_size = k[2] == T_DEV ? 0 : k[4];
+    st->st_rdev = k[2] == T_DEV ? k[4] : 0;   /* makedev(major, minor): the kernel puts it there */
     st->st_mtim.tv_sec = k[5];
     st->st_atim.tv_sec = k[5];
     st->st_ctim.tv_sec = k[5];
@@ -54,7 +56,7 @@ static void conv(long *k, struct stat *st)
     st->st_uid = k[7];
     st->st_gid = k[8];
     st->st_blksize = 2187;
-    st->st_blocks = (k[4] + 2186) / 2187;
+    st->st_blocks = (st->st_size + 2186) / 2187;
 }
 
 int fstat(int fd, struct stat *st)
@@ -73,9 +75,19 @@ int lstat(char *path, struct stat *st)
     return 0;
 }
 
+/* the kernel follows the links (one lookup: fstatat's base holds for
+ * all of it), and no read permission is needed, as for lstat */
+int stat(char *path, struct stat *st)
+{
+    long k[9];
+    if (_stat(path, k) < 0) return -1;
+    conv(k, st);
+    return 0;
+}
+
 int fchmod(int fd, long mode) { return _fchmod(fd, mode); }
-int mkfifo(char *path, long mode) { errno = ENOSYS; return -1; }
-int mknod(char *path, long mode, long dev) { errno = ENOSYS; return -1; }
+/* mknod is a system call (os/kernel/fifo.c): FIFOs, and devices for root */
+int mkfifo(char *path, long mode) { return mknod(path, S_IFIFO + mode % 4096, 0); }
 
 int utime(char *path, struct utimbuf *t) { return _utime(path, t ? t->modtime : -1); }
 
@@ -163,6 +175,8 @@ int uname(struct utsname *u)
     strcpy(u->machine, "trivm");
 #elif defined(__riscv) && __riscv_xlen == 64
     strcpy(u->machine, "riscv64");
+#elif defined(__x86_64__)
+    strcpy(u->machine, "x86_64");
 #else
     strcpy(u->machine, "unknown");
 #endif
@@ -217,16 +231,27 @@ clock_t times(struct tms *t)
     return uptime() / 10;
 }
 
-int getpriority(int which, int who) { return 0; }
-int setpriority(int which, int who, int prio) { return 0; }
-int flock(int fd, int op) { return 0; }
+/* nice values (the kernel's sysproc.c): its getpriority answers
+ * 20 - nice, so that no value reads as an error */
+int _getpriority(int which, int who);
+int _setpriority(int which, int who, int prio);
+int getpriority(int which, int who)
+{
+    int r = _getpriority(which, who);
+    return r < 0 ? -1 : 20 - r;
+}
+int setpriority(int which, int who, int prio) { return _setpriority(which, who, prio); }
 long __nharts(void);
 
 long sysconf(int name)
 {
     switch (name) {
-    case 30: return 2187;               /* _SC_PAGESIZE */
-    case 0: return 19683;               /* _SC_ARG_MAX */
+#ifdef __trivm__
+    case 30: return 2187;               /* _SC_PAGESIZE: the MMU's page (mmap) */
+#else
+    case 30: return 4096;
+#endif
+    case 0: return ARG_MAX;             /* _SC_ARG_MAX */
     case 2: return 100;                 /* _SC_CLK_TCK */
     case 4: return getdtablesize();     /* _SC_OPEN_MAX: the soft RLIMIT_NOFILE */
     case 71: return 32;                 /* _SC_LOGIN_NAME_MAX */
@@ -246,7 +271,7 @@ int statvfs(char *path, struct statvfs *st)
     st->f_bfree = st->f_bavail = v[2];
     st->f_files = v[3];
     st->f_ffree = st->f_favail = v[4];
-    st->f_namemax = 26;
+    st->f_namemax = NAME_MAX;
     return 0;
 }
 
@@ -355,18 +380,30 @@ int pclose(FILE *f)
     return st;
 }
 
+/* the trailing X's become letters from /dev/urandom (the pid and the
+ * clock when it cannot be read), and the file is made with O_EXCL: a
+ * name that exists, a symbolic link included, is never opened, only
+ * tried again with other letters */
 int mkstemp(char *tmpl)
 {
-    long n = (long)strlen(tmpl);
+    long n = (long)strlen(tmpl), x = 0;
     static long seq;
+    while (x < n && tmpl[n - 1 - x] == 'X') x++;
+    if (x < 6) { errno = EINVAL; return -1; }
     for (int tries = 0; tries < 100; tries++) {
+        unsigned char r[16];
+        int rfd = open("/dev/urandom", O_RDONLY), got = rfd >= 0 ? (int)read(rfd, r, sizeof r) : 0;
+        if (rfd >= 0) close(rfd);
         long v = getpid() * 7919 + uptime() + seq++ * 104729;
-        for (long i = n - 1; i >= 0 && tmpl[i] == 'X'; i--) { tmpl[i] = 'a' + v % 26; v /= 26; }
-        int fd = open(tmpl, O_RDWR | O_CREAT, 0600);
-        struct stat st;
-        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0) return fd;
-        if (fd >= 0) close(fd);
-        for (long i = n - 1; i >= 0 && tmpl[i] >= 'a' && tmpl[i] <= 'z' && n - i <= 6; i--) tmpl[i] = 'X';
+        for (long k = 0; k < x; k++) {
+            long c = k < got ? (r[k] & 255) + v % 26 : v % 26;
+            tmpl[n - 1 - k] = 'a' + c % 26;
+            v /= 26;
+            if (!v) v = getpid() * 31 + seq * 17 + k;
+        }
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
     }
     errno = EEXIST;
     return -1;
@@ -503,7 +540,8 @@ int renameat(int ofd, char *o, int nfd, char *n)
     return rename(o, n);
 }
 int lchown(char *path, int uid, int gid) { return chown(path, uid, gid); }
-int fchown(int fd, int uid, int gid) { errno = ENOSYS; return -1; }
+int _fchown(int fd, long uid, long gid);
+int fchown(int fd, int uid, int gid) { return _fchown(fd, uid, gid); }
 int fchdir(int fd) { errno = ENOSYS; return -1; }
 int _fcntl(int fd, int cmd, long arg);
 int fcntl(int fd, int cmd, ...)
@@ -515,13 +553,40 @@ int fcntl(int fd, int cmd, ...)
     va_end(ap);
     return _fcntl(fd, cmd, arg);
 }
-int chroot(char *path) { errno = EPERM; return -1; }
-int nice(int inc) { return 0; }
+
+int closefrom(int first) { return fcntl(first, F_CLOSEM); }
+/* nice(inc): the new nice value; -1 is one too, so errno tells (POSIX) */
+int nice(int inc)
+{
+    int e = errno;
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, 0);
+    if (n == -1 && errno) return -1;
+    errno = e;
+    n += inc;
+    if (n < -20) n = -20;
+    if (n > 19) n = 19;
+    if (setpriority(PRIO_PROCESS, 0, n) < 0) {
+        if (errno == EACCES) errno = EPERM;
+        return -1;
+    }
+    return n;
+}
 int _setsid(void);
 int setsid(void) { return _setsid(); }
-void sync(void) { }                      /* the cache is write-through */
-int fsync(int fd) { return 0; }
-long pathconf(char *path, int name) { return name == _PC_NAME_MAX ? 23 : 256; }
+/* The kernel's buffer cache is write-through (os/kernel/bio.c): every
+ * block is with the disk when it is written. sync and fsync make the
+ * emulator put the disk image on the host's disk (system call 82, the
+ * whole disk for one file too) */
+int _fsync(int fd);
+void sync(void) { _fsync(-1); }
+int fsync(int fd)
+{
+    if (fd < 0) { errno = EBADF; return -1; }
+    return _fsync(fd);
+}
+int fdatasync(int fd) { return fsync(fd); }
+long pathconf(char *path, int name) { return name == _PC_NAME_MAX ? NAME_MAX : PATH_MAX; }
 char *ctermid(char *s) { return "/dev/tty"; }
 
 char *getlogin(void)
@@ -537,14 +602,6 @@ char *getlogin(void)
 }
 
 
-
-int clock_gettime(clockid_t id, struct timespec *ts)
-{
-    long ms = uptime();
-    if (id == CLOCK_REALTIME) { ts->tv_sec = time(0); ts->tv_nsec = ms % 1000 * 1000000; }
-    else { ts->tv_sec = ms / 1000; ts->tv_nsec = ms % 1000 * 1000000; }
-    return 0;
-}
 
 long timezone;
 char *tzname[2] = { "UTC", "UTC" };
@@ -591,10 +648,16 @@ char *stpcpy(char *d, const char *s) { while ((*d = *s)) { d++; s++; } return d;
 /* getopt (POSIX) */
 char *optarg;
 int optind = 1, opterr = 1, optopt;
+int optreset;                           /* the BSDs': set to 1 (with optind) to parse again */
 static int optpos = 1;
 
 int getopt(int argc, char **argv, char *opts)
 {
+    if (optreset || optind == 0) {     /* a new parse (optind = 0 is glibc's way to ask) */
+        optreset = 0;
+        if (optind == 0) optind = 1;
+        optpos = 1;
+    }
     if (optind >= argc || !argv[optind] || argv[optind][0] != '-' || !argv[optind][1]) return -1;
     if (!strcmp(argv[optind], "--")) { optind++; return -1; }
     int c = argv[optind][optpos];
@@ -622,6 +685,76 @@ int getopt(int argc, char **argv, char *opts)
     if (!argv[optind][++optpos]) { optind++; optpos = 1; }
     return c;
 }
+
+/* getopt_long and getopt_long_only (<getopt.h>): a long option at
+ * argv[optind] ("--name" or, for _only, "-name" that is not a short
+ * option), else the short ones through getopt */
+#include <getopt.h>
+static int long_opt(int argc, char **argv, const char *opts, const struct option *lo, int *idx, char *arg)
+{
+    char *eq = strchr(arg, '=');
+    size_t n = eq ? (size_t)(eq - arg) : strlen(arg);
+    int match = -1, exact = 0, ambiguous = 0;
+    for (int i = 0; lo[i].name; i++) {
+        if (strncmp(lo[i].name, arg, n)) continue;
+        if (strlen(lo[i].name) == n) { match = i; exact = 1; break; }
+        if (match < 0) match = i;
+        else if (lo[i].has_arg != lo[match].has_arg || lo[i].flag != lo[match].flag || lo[i].val != lo[match].val) ambiguous = 1;
+    }
+    int colon = opts[0] == ':' || (opts[0] && (opts[0] == '+' || opts[0] == '-') && opts[1] == ':');
+    optind++;
+    if (match < 0 || (ambiguous && !exact)) {
+        optopt = 0;
+        if (opterr && !colon) fprintf(stderr, "%s: %s option `%.*s'\n", argv[0], match < 0 ? "unrecognized" : "ambiguous", (int)n, arg);
+        return '?';
+    }
+    const struct option *o = &lo[match];
+    optarg = 0;
+    if (eq) {
+        if (o->has_arg == no_argument) {
+            optopt = o->flag ? 0 : o->val;
+            if (opterr && !colon) fprintf(stderr, "%s: option `--%s' doesn't allow an argument\n", argv[0], o->name);
+            return '?';
+        }
+        optarg = eq + 1;
+    } else if (o->has_arg == required_argument) {
+        if (optind < argc) optarg = argv[optind++];
+        else {
+            optopt = o->flag ? 0 : o->val;
+            if (opterr && !colon) fprintf(stderr, "%s: option `--%s' requires an argument\n", argv[0], o->name);
+            return colon ? ':' : '?';
+        }
+    }
+    if (idx) *idx = match;
+    if (o->flag) { *o->flag = o->val; return 0; }
+    return o->val;
+}
+
+static int getopt_l(int argc, char **argv, const char *opts, const struct option *lo, int *idx, int only)
+{
+    if (optind >= argc || !argv[optind] || argv[optind][0] != '-' || !argv[optind][1]) return -1;
+    char *a = argv[optind];
+    if (optpos == 1) {                           /* at the start of an argument: a long option? */
+        if (a[1] == '-') {
+            if (!a[2]) { optind++; return -1; }  /* "--" ends the options */
+            return long_opt(argc, argv, opts, lo, idx, a + 2);
+        }
+        /* getopt_long_only: "-name" is long unless it is one short option
+         * (or a run of them) that opts knows */
+        if (only && (a[2] || !strchr(opts, a[1]))) {
+            char *eq = strchr(a + 1, '=');
+            size_t n = eq ? (size_t)(eq - a - 1) : strlen(a + 1);
+            for (int i = 0; lo[i].name; i++)
+                if (!strncmp(lo[i].name, a + 1, n)) return long_opt(argc, argv, opts, lo, idx, a + 1);
+        }
+    }
+    return getopt(argc, argv, (char *)opts);
+}
+
+int getopt_long(int argc, char **argv, const char *opts, const struct option *lo, int *idx)
+{ return getopt_l(argc, argv, opts, lo, idx, 0); }
+int getopt_long_only(int argc, char **argv, const char *opts, const struct option *lo, int *idx)
+{ return getopt_l(argc, argv, opts, lo, idx, 1); }
 
 /* ---- more for ported programs ---- */
 #include <dirent.h>
@@ -714,7 +847,6 @@ int sethostname(char *name, long len)
 }
 
 int fchmodat(int dirfd, char *path, long mode, int flags) { return at_ok(dirfd, path) ? chmod(path, mode) : -1; }
-int clock_settime(clockid_t id, struct timespec *ts) { errno = EPERM; return -1; }
 
 int daemon(int nochdir, int noclose)
 {
@@ -730,10 +862,6 @@ int daemon(int nochdir, int noclose)
     return 0;
 }
 
-int sigfillset(sigset_t *s) { *s = -1; return 0; }
-int sigdelset(sigset_t *s, int sig) { return 0; }
-int sigismember(sigset_t *s, int sig) { return 0; }
-int sigprocmask(int how, sigset_t *set, sigset_t *old) { if (old) *old = 0; return 0; }
 
 /* fmemopen for reading: the bytes go through a temporary file */
 FILE *fmemopen(void *buf, size_t size, char *mode)

@@ -10,6 +10,9 @@ start_precmd=httpd_prestart
 httpd_prestart()
 {
     mkdir -p /var/www
+    # sysweb enabled: /sys goes to its FastCGI responder
+    checkyesno sysweb_enable && command_args="$command_args -F /sys=unix:/var/run/sysweb.sock"
+    true
 }
 
 load_rc_config

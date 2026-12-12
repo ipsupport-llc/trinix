@@ -1,0 +1,81 @@
+# A kernel update on a board's boot partition (bootfat(8)): sysupdate
+# wrote a file TRIALn naming the new kernel slot, then the new Image
+# (the old one kept as Image.old). U-Boot boots the new Image once and,
+# if that boot did not get here, Image.old. This boot decides, by the
+# slot the kernel matched the loaded Image to (kernel.bootslot): the new
+# slot keeps the update, and TRIALn goes once init sees the system up
+# (kernel.bootok), so that a new kernel failing later in this boot is not
+# tried again; any other slot means the new kernel did not start, so the
+# running kernel becomes Image again, its slot the active one (kinstall
+# -r), and TRIALn goes. Scratch files go in /var/db/bootfat, which only
+# root can reach (not /tmp, where another user could swap a path).
+. /etc/rc.subr
+
+name=bootfat
+start_cmd=bootfat_start
+stop_cmd=bootfat_stop
+
+bootfat_start()
+{
+    tmp=/var/db/bootfat
+    /bin/rm -rf $tmp
+    (umask 077; /bin/mkdir -p $tmp) || return 1
+    bootfat_settle
+    st=$?
+    /bin/rm -rf $tmp
+    return $st
+}
+
+# bootfat_confirm MARKER SLOT: remove the marker once the system is up;
+# if it does not come up within 30 minutes the marker stays, and the
+# next boot loads Image.old
+bootfat_confirm()
+{
+    ok=${BOOTFAT_BOOTOK:-/proc/sys/kernel/bootok}
+    n=0
+    while [ "$(cat $ok)" != 1 ] && [ $n -lt 900 ]; do sleep 2; n=$((n + 1)); done
+    if [ "$(cat $ok)" = 1 ]; then
+        /sbin/bootfat rm $1 && /bin/logger -t bootfat -p daemon.notice "the new kernel started in slot $2: it stays"
+    else
+        /bin/logger -s -t bootfat -p daemon.err "the system did not come up with the new kernel (slot $2): the next boot goes back to Image.old"
+    fi
+}
+
+bootfat_settle()
+{
+    marker=
+    for g in 1 2 3 4 5 6 7 8 9 0; do
+        if /sbin/bootfat get TRIAL$g "$tmp/trial" 2>/dev/null; then marker=TRIAL$g; break; fi
+    done
+    [ -n "$marker" ] || return 0
+    want=$(cat "$tmp/trial")
+    slot=$(cat /proc/sys/kernel/bootslot)
+    if [ "$want" = "$slot" ]; then
+        bootfat_confirm $marker $slot < /dev/null > /dev/null 2>&1 &
+        return 0
+    fi
+    # the running kernel back as Image: the running tree's copy, else Image.old
+    kernel=/usr/lib/visionfive2.Image
+    if [ ! -f $kernel ]; then
+        /sbin/bootfat get Image.old "$tmp/old" && kernel="$tmp/old"
+    fi
+    if [ -f "$kernel" ] && /sbin/bootfat put Image "$kernel" && /sbin/kinstall -r > /dev/null && /sbin/bootfat rm $marker; then
+        /bin/logger -s -t bootfat -p daemon.warning "the new kernel (slot $want) did not start; slot $slot and its kernel are back"
+    else
+        /bin/logger -s -t bootfat -p daemon.err "the new kernel (slot $want) did not start, and the previous one could not be put back fully"
+    fi
+}
+
+bootfat_stop()
+{
+    return 0
+}
+
+load_rc_config
+if [ "$bootfat_enable" = AUTO ]; then
+    bootfat_enable=NO
+    if /sbin/bootfat ls > /dev/null 2>&1; then
+        bootfat_enable=YES
+    fi
+fi
+run_rc_command "$1"

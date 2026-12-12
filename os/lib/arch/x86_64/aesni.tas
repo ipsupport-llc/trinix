@@ -1,0 +1,79 @@
+; aesni.tas - x86-64: AES on the CPU's own instructions (AES-NI),
+; for the crypto port (ports/crypto/.../ciphers/aes/aes.c), which
+; calls these only when <cpuid.h> says CPUID_AES and keeps its C
+; cipher everywhere else. A round key is 16 bytes in the key's byte
+; order; aes.c makes them from its ulong32 schedule with STORE32H,
+; so one layout serves 128, 192 and 256 and no AESKEYGENASSIST
+; expansion is needed here (key setup already ran to fill the C
+; schedule this key may fall back to). The instructions are data
+; independent in time, so this path is constant time where the
+; table cipher is not. Round keys are loaded with MOVDQU first:
+; the AES instructions' memory form wants 16-aligned memory and
+; the schedule in struct rijndael_key is not.
+        .text
+        .global aesni_encrypt, aesni_decrypt, aesni_imc
+
+; void aesni_encrypt(const unsigned char *pt, unsigned char *ct,
+;                    const unsigned char *rk, long nr)
+aesni_encrypt:
+        MOVDQU xmm0, 0(rdi)
+        MOVDQU xmm1, 0(rdx)
+        PXOR   xmm0, xmm1
+        MOVQ   rax, rcx
+        SUBQ   rax, 1                   ; the plain rounds, nr - 1 of them
+.Le:    ADDQ   rdx, 16
+        MOVDQU xmm1, 0(rdx)
+        AESENC xmm0, xmm1
+        SUBQ   rax, 1
+        JNE    .Le
+        ADDQ   rdx, 16
+        MOVDQU xmm1, 0(rdx)
+        AESENCLAST xmm0, xmm1
+        MOVDQU 0(rsi), xmm0
+        RET
+
+; void aesni_decrypt(const unsigned char *ct, unsigned char *pt,
+;                    const unsigned char *drk, long nr): drk is the
+; encryption schedule reversed, its middle keys through AESIMC
+; (aesni_imc below), the order AESDEC wants.
+aesni_decrypt:
+        MOVDQU xmm0, 0(rdi)
+        MOVDQU xmm1, 0(rdx)
+        PXOR   xmm0, xmm1
+        MOVQ   rax, rcx
+        SUBQ   rax, 1
+.Ld:    ADDQ   rdx, 16
+        MOVDQU xmm1, 0(rdx)
+        AESDEC xmm0, xmm1
+        SUBQ   rax, 1
+        JNE    .Ld
+        ADDQ   rdx, 16
+        MOVDQU xmm1, 0(rdx)
+        AESDECLAST xmm0, xmm1
+        MOVDQU 0(rsi), xmm0
+        RET
+
+; void aesni_imc(const unsigned char *rk, long nr,
+;                unsigned char *drk): drk[0] = rk[nr], drk[nr] =
+; rk[0], and between them AESIMC of the encryption keys taken
+; backwards - the equivalent inverse cipher's schedule.
+aesni_imc:
+        MOVQ   rax, rsi
+        SHLQ   rax, 4                   ; the last key's offset
+        MOVQ   rcx, rdi
+        ADDQ   rcx, rax                 ; rcx walks the keys down
+        MOVDQU xmm0, 0(rcx)
+        MOVDQU 0(rdx), xmm0
+        MOVQ   rax, rsi
+        SUBQ   rax, 1                   ; the middle keys, nr - 1
+.Lm:    SUBQ   rcx, 16
+        ADDQ   rdx, 16
+        MOVDQU xmm0, 0(rcx)
+        AESIMC xmm0, xmm0
+        MOVDQU 0(rdx), xmm0
+        SUBQ   rax, 1
+        JNE    .Lm
+        ADDQ   rdx, 16
+        MOVDQU xmm0, 0(rdi)
+        MOVDQU 0(rdx), xmm0
+        RET

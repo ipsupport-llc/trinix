@@ -1,0 +1,4 @@
+define cube(x) {
+    return (x*x*x)
+}
+print "café: ", cube(5), "\n"
