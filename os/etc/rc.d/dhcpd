@@ -1,0 +1,30 @@
+# The DHCP server (dhcpd(8), dhcpd.conf(5)) on $dhcpd_ifaces. Runs after
+# /etc/rc.net, so the interfaces have their addresses. With dnsfwd
+# enabled it gives the clients the router's own address as their name
+# server (-r).
+. /etc/rc.subr
+
+name=dhcpd
+command=/sbin/dhcpd
+start_precmd=dhcpd_prestart
+
+dhcpd_prestart()
+{
+    if [ -z "$dhcpd_ifaces" ]; then
+        echo "dhcpd: set dhcpd_ifaces (sysrc dhcpd_ifaces=eth1)" >&2
+        return 1
+    fi
+    if [ ! -r /etc/dhcpd.conf ]; then
+        echo "dhcpd: no /etc/dhcpd.conf (an example: /usr/share/doc/examples/dhcpd.conf)" >&2
+        return 1
+    fi
+    mkdir -p /var/db
+    _r=
+    case "$dnsfwd_enable" in [Yy][Ee][Ss]) _r=-r ;; esac
+    # the options before the interfaces (getopt stops at the first of them)
+    command_args="$dhcpd_flags $_r $dhcpd_ifaces"
+    dhcpd_flags=
+}
+
+load_rc_config
+run_rc_command "$1"

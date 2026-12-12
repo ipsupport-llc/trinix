@@ -119,13 +119,14 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 srv.daemon_threads = True
 line = LineServer(("127.0.0.1", 0), Line)
 threading.Thread(target=line.serve_forever, daemon=True).start()
-tls = [0, 0, 0, 0]
+tls = [0, 0, 0, 0, 0]                  # no test CA: no TLS servers (five of them below)
 if os.path.exists(os.path.join(out, "pki", "d.pem")):
     tls = [tls_server("a.pem", "a.key", "TLS_CHACHA20_POLY1305_SHA256"),
            tls_server("b.pem", "b.key", "TLS_AES_128_GCM_SHA256"),
            tls_server("c.pem", "a.key", "TLS_CHACHA20_POLY1305_SHA256"),
-           tls_server("d.pem", "a.key", "TLS_CHACHA20_POLY1305_SHA256")]
+           tls_server("d.pem", "a.key", "TLS_CHACHA20_POLY1305_SHA256"),
+           tls_server("a.pem", "a.key", "TLS_AES_256_GCM_SHA384")]
 with open(os.path.join(out, "port.tmp"), "w") as f:
-    f.write("%d %d %d %d %d %d\n" % tuple([srv.server_address[1], line.server_address[1]] + tls))
+    f.write("%d %d %d %d %d %d %d\n" % tuple([srv.server_address[1], line.server_address[1]] + tls))
 os.rename(os.path.join(out, "port.tmp"), os.path.join(out, "port"))
 srv.serve_forever()

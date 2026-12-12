@@ -3,30 +3,67 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/time.h>
 
-long _time(void);
+long _getrealtime(struct timespec *ts);
+long _setrealtime(const void *ts, long usec);
 
 time_t time(time_t *t)
 {
-    time_t v = _time();
-    if (t) *t = v;
-    return v;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) < 0) return -1;
+    if (t) *t = ts.tv_sec;
+    return ts.tv_sec;
 }
 
 clock_t clock(void) { return uptime(); }
 
-int gettimeofday(struct timeval *tv, void *tz)
+int clock_gettime(clockid_t id, struct timespec *ts)
 {
-    tv->tv_sec = _time();
-    tv->tv_usec = uptime() % 1000 * 1000;
+    if (id == CLOCK_REALTIME) return _getrealtime(ts);
+    if (id != CLOCK_MONOTONIC && id != CLOCK_BOOTTIME) { errno = EINVAL; return -1; }
+    if (!ts) { errno = EFAULT; return -1; }
+    long ms = uptime();
+    ts->tv_sec = ms / 1000;
+    ts->tv_nsec = ms % 1000 * 1000000;
     return 0;
 }
 
+int clock_settime(clockid_t id, const struct timespec *ts)
+{
+    if (id != CLOCK_REALTIME) { errno = EINVAL; return -1; }
+    return _setrealtime(ts, 0);
+}
+
+int gettimeofday(struct timeval *tv, void *tz)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) < 0) return -1;
+    if (tv) {
+        tv->tv_sec = ts.tv_sec;
+        tv->tv_usec = ts.tv_nsec / 1000;
+    }
+    return 0;
+}
+
+int settimeofday(const struct timeval *tv, const void *tz)
+{
+    if (tz) { errno = EINVAL; return -1; }
+    return _setrealtime(tv, 1);
+}
+
+/* a caught signal ends the sleep early: -1, EINTR, and rem gets what
+ * was left when it came (msleep's result, in ms) */
 int nanosleep(struct timespec *req, struct timespec *rem)
 {
-    msleep(req->tv_sec * 1000 + req->tv_nsec / 1000000);
-    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
-    return 0;
+    if (req->tv_nsec < 0 || req->tv_nsec >= 1000000000 || req->tv_sec < 0) { errno = EINVAL; return -1; }
+    long left = msleep(req->tv_sec * 1000 + (req->tv_nsec + 999999) / 1000000);
+    if (left < 0) return -1;
+    if (rem) { rem->tv_sec = left / 1000; rem->tv_nsec = left % 1000 * 1000000; }
+    if (left == 0) return 0;
+    errno = EINTR;
+    return -1;
 }
 
 static long days_from_civil(long y, long m, long d)
@@ -130,3 +167,38 @@ char *asctime(struct tm *tm)
 }
 
 char *ctime(time_t *t) { return asctime(gmtime(t)); }
+
+/* interval timers over the kernel's itimer (os/kernel/sigctl.c), in ms:
+ * a nonzero time below 1 ms counts as 1 ms; the timer fires at the
+ * kernel's ticks (10 ms) */
+long _itimer(long which, long *nv, long *ov);
+
+static long tv_ms(struct timeval *t) { return t->tv_sec * 1000 + (t->tv_usec + 999) / 1000; }
+
+static void ms_tv(long ms, struct timeval *t)
+{
+    t->tv_sec = ms / 1000;
+    t->tv_usec = ms % 1000 * 1000;
+}
+
+int setitimer(int which, struct itimerval *nv, struct itimerval *ov)
+{
+    long n[2], o[2];
+    if (nv && (nv->it_value.tv_sec < 0 || nv->it_value.tv_usec < 0 || nv->it_value.tv_usec >= 1000000 ||
+               nv->it_interval.tv_sec < 0 || nv->it_interval.tv_usec < 0 || nv->it_interval.tv_usec >= 1000000)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (nv) {
+        n[0] = tv_ms(&nv->it_value);
+        n[1] = tv_ms(&nv->it_interval);
+    }
+    if (_itimer(which, nv ? n : 0, o) < 0) return -1;
+    if (ov) {
+        ms_tv(o[0], &ov->it_value);
+        ms_tv(o[1], &ov->it_interval);
+    }
+    return 0;
+}
+
+int getitimer(int which, struct itimerval *v) { return setitimer(which, 0, v); }

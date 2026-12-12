@@ -14,141 +14,21 @@
 #include "kernel.h"
 #include "net.h"
 
-static struct netdev *devs[NNETDEV + 1];             /* by ifindex, 1.. */
-static struct proto { long type; void (*rx)(int, u8 *, long); } protos[NPROTO];
 static struct family { int family; struct sockops *ops; } fams[NFAMILY];
-static struct ktab socks = { sizeof(struct socket), 1 };   /* grows (ktab.c); a file holds each */
-long somaxconn = 128;                                 /* net.core.somaxconn: listen()'s backlog at most */
-long tcp_max_conns = 256;                             /* net.inet4.tcp.max_conns: inet4.ko reads it */
+/* One directory frame holds 512 chunks on byte machines. Four pages
+ * per chunk cover the full descriptor limit even with 96-byte sockets. */
+static struct ktab socks = { sizeof(struct socket), 4 };   /* grows (ktab.c); a file holds each */
+/* A burst of 512 connects before the first accept otherwise leaves
+ * 384 clients waiting for SYN retransmission. No slots are preallocated. */
+long somaxconn = 512;                                 /* net.core.somaxconn */
+long tcp_max_conns = TCP_DEFAULT_CONNS;               /* net.inet4.tcp.max_conns: inet4.ko reads it */
 long tcp_conns;                                       /* net.inet4.tcp.conns: inet4.ko keeps it */
-static u8 sbuf[PAGE];                                 /* data in transit (the big lock holds it) */
-static u8 ebuf[ETH_MAXFRAME];
-
-/* ---- lo, the loopback device ----
- * A frame sent on lo waits in a queue and comes back in through net_rx
- * at the end of the socket call that sent it (or on the timer), never
- * inside the protocol code that sent it. */
-#define NLOOP 16
-static struct netdev lo;
-static struct loframe { long len; u8 data[ETH_MAXFRAME]; } loq[NLOOP];
-static int loh, lon;
-static u8 lbuf[ETH_MAXFRAME];
-
-static long lo_xmit(struct netdev *d, u8 *frame, long len)
-{
-    if (lon == NLOOP) return -ENOBUFS;
-    struct loframe *f = &loq[(loh + lon++) % NLOOP];
-    f->len = len;
-    kmemcpy(f->data, frame, len);
-    return len;
-}
-
-static void lo_drain(void)
-{
-    while (lon > 0) {
-        long n = loq[loh].len;
-        kmemcpy(lbuf, loq[loh].data, n);
-        loh = (loh + 1) % NLOOP;
-        lon--;
-        net_rx(&lo, lbuf, n);                     /* may queue more: the loop takes them too */
-    }
-}
-
-void net_init(void)
-{
-    safestrcpy(lo.name, "lo", 8);
-    lo.mtu = 1500;
-    lo.up = 1;
-    lo.flags = IFF_LOOPBACK;
-    lo.xmit = lo_xmit;
-    netdev_register(&lo);
-    unix_init();                                      /* AF_UNIX: usock.c */
-}
-
-/* ---- devices ---- */
-
-int netdev_register(struct netdev *d)
-{
-    for (int i = 1; i <= NNETDEV; i++)
-        if (!devs[i]) {
-            devs[i] = d;
-            d->index = i;
-            if (!(d->flags & IFF_LOOPBACK))
-                kprintf("net: %s registered, mac %x:%x:%x:%x:%x:%x\n", d->name, d->mac[0], d->mac[1],
-                        d->mac[2], d->mac[3], d->mac[4], d->mac[5]);
-            return i;
-        }
-    return -ENOBUFS;
-}
-
-void netdev_unregister(struct netdev *d)
-{
-    if (d->index > 0 && d->index <= NNETDEV && devs[d->index] == d) devs[d->index] = 0;
-    d->index = 0;
-}
-
-struct netdev *netdev_get(int ifindex)
-{
-    return ifindex > 0 && ifindex <= NNETDEV ? devs[ifindex] : 0;
-}
-
-void net_rx(struct netdev *d, u8 *frame, long len)
-{
-    if (len < ETH_HLEN || !d->up) { d->rx_dropped++; return; }
-    d->rx_packets++;
-    d->rx_bytes += len;
-    long type = get16(frame + 12);
-    for (int i = 0; i < NPROTO; i++)
-        if (protos[i].rx && protos[i].type == type) { protos[i].rx(d->index, frame, len); return; }
-    d->rx_dropped++;
-}
-
-long net_xmit(int ifindex, u8 *frame, long len)
-{
-    struct netdev *d = netdev_get(ifindex);
-    if (!d) return -ENODEV;
-    if (!d->up) return -ENETDOWN;
-    if (len > ETH_MAXFRAME) { d->tx_errors++; return -EMSGSIZE; }
-    long r = d->xmit(d, frame, len);
-    if (r < 0) { d->tx_errors++; return r; }
-    d->tx_packets++;
-    d->tx_bytes += len;
-    return r;
-}
-
-long net_send_eth(int ifindex, u8 *dst, long ethertype, u8 *payload, long len)
-{
-    struct netdev *d = netdev_get(ifindex);
-    if (!d) return -ENODEV;
-    if (len + ETH_HLEN > ETH_MAXFRAME) return -EMSGSIZE;
-    kmemcpy(ebuf, dst, 6);
-    kmemcpy(ebuf + 6, d->mac, 6);
-    put16(ebuf + 12, ethertype);
-    kmemcpy(ebuf + ETH_HLEN, payload, len);
-    len += ETH_HLEN;
-    while (len < 60) ebuf[len++] = 0;                 /* the Ethernet minimum */
-    return net_xmit(ifindex, ebuf, len);
-}
-
+long ip_forwarding;                                   /* net.inet4.ip.forwarding: inet4.ko reads it */
 /* ---- families ---- */
-
-int net_register_proto(long ethertype, void (*rx)(int, u8 *, long))
-{
-    for (int i = 0; i < NPROTO; i++)
-        if (protos[i].rx && protos[i].type == ethertype) return -EBUSY;
-    for (int i = 0; i < NPROTO; i++)
-        if (!protos[i].rx) { protos[i].type = ethertype; protos[i].rx = rx; return 0; }
-    return -ENOBUFS;
-}
-
-void net_unregister_proto(long ethertype)
-{
-    for (int i = 0; i < NPROTO; i++)
-        if (protos[i].rx && protos[i].type == ethertype) protos[i].rx = 0;
-}
 
 int net_register_family(int family, struct sockops *ops)
 {
+    NET_HELD("net_register_family");
     for (int i = 0; i < NFAMILY; i++)
         if (fams[i].ops && fams[i].family == family) return -EBUSY;
     for (int i = 0; i < NFAMILY; i++)
@@ -158,6 +38,7 @@ int net_register_family(int family, struct sockops *ops)
 
 int net_unregister_family(int family)
 {
+    NET_HELD("net_unregister_family");
     for (long i = 0; i < ktab_len(&socks); i++) {
         struct socket *s = (struct socket *)ktab_at(&socks, i);
         if (s->used && s->family == family) return -EBUSY;
@@ -174,12 +55,32 @@ static struct sockops *family_ops(int family)
     return 0;
 }
 
-/* hart 0's timer: the families' retransmissions and timeouts */
+/* A driver has handed over a batch of received frames (one interrupt's
+ * worth): the families send what they held back for it, such as TCP's
+ * delayed acknowledgements. */
+void net_rx_done(void)
+{
+    NET_HELD("net_rx_done");
+    for (int i = 0; i < NFAMILY; i++)
+        if (fams[i].ops && fams[i].ops->flush) fams[i].ops->flush();
+}
+
+/* Hart 0's timer: poll drivers, then run retransmissions and timeouts. */
 void net_tick(void)
 {
+    net_read();
+#if defined(__riscv) && !defined(__trinix_archcheck__)
+    rv_random_report();
+#endif
+    netdev_links();
+    struct unlocked u;
+    net_begin_batch(&u);
     lo_drain();
+    netdev_poll();
     for (int i = 0; i < NFAMILY; i++)
         if (fams[i].ops && fams[i].ops->tick) fams[i].ops->tick();
+    if (lo_pending()) net_flush();
+    net_end_batch(&u);
 }
 
 /* ---- sockets ---- */
@@ -192,10 +93,12 @@ struct socket *sock_new(int family, int type, int proto)
         if (i >= ktab_len(&socks) && ktab_grow(&socks) < 0) return 0;
         struct socket *s = (struct socket *)ktab_at(&socks, i);
         if (!s->used) {
-            kmemset((char *)s, 0, sizeof(struct socket));
+            /* The wait channel and its lock live as long as the slot. */
+            kmemset((char *)s + sizeof s->wait, 0, sizeof *s - sizeof s->wait);
             s->used = 1;
             s->family = family;
             s->type = type;
+            s->jid = cur->jid;
             s->proto = proto;
             s->ops = ops;
             return s;
@@ -205,7 +108,16 @@ struct socket *sock_new(int family, int type, int proto)
 
 void sock_free(struct socket *s) { s->used = 0; }
 
-void sock_wakeup(struct socket *s) { wakeup((long)s); }
+void sock_lock(struct socket *s) { net_take(&s->wait.lock, NET_SOCKET); }
+void sock_unlock(struct socket *s) { net_drop(&s->wait.lock); }
+
+void sock_wakeup(struct socket *s)
+{
+    if (s->family == AF_UNIX) wakeup((long)s);
+    else { s->events++; net_wake(&s->wait); }
+}
+
+int sock_chans(struct file *f, long *c) { c[0] = (long)f->sock; return 1; }   /* poll's wait */
 
 static struct socket *getsock(long fd, int *err)
 {
@@ -234,93 +146,45 @@ static void unfd(long fd)
     if (f) file_close(f);
 }
 
-/* block on s until the family wakes it (or the timeout passes) */
-static long sock_block(struct socket *s, long timeo)
-{
-    if (s->nonblock) return -EAGAIN;
-    if (restarted && cur->timedout) return -EAGAIN;
-    if (timeo > 0 && !cur->wake) cur->wake = clock_ms() + timeo;
-    sleep_on((long)s);
-    return 0;
-}
-
 static int getaddr(long va, long alen, char *a)
 {
     if (alen < 3 || alen > SOCKADDR_MAX) return -EINVAL;
     return copyin(cur, a, va, alen) < 0 ? -EFAULT : 0;
 }
 
-/* give an address back: *alenva says how much room there is */
-static int putaddr(long va, long alenva, char *a, long alen)
-{
-    long room;
-    if (!va || !alenva) return 0;
-    if (copyin(cur, (char *)&room, alenva, sizeof room) < 0) return -EFAULT;
-    if (room > alen) room = alen;
-    if (room > 0 && copyout(cur, va, a, room) < 0) return -EFAULT;
-    return copyout(cur, alenva, (char *)&alen, sizeof alen) < 0 ? -EFAULT : 0;
-}
-
-static long sock_send(struct socket *s, long va, long n, char *addr, long alen)
-{
-    if (s->wrshut) { send_sig(cur, SIGPIPE); return -EPIPE; }
-    long done = 0;
-    while (done < n) {
-        long k = n - done < PAGE ? n - done : PAGE;
-        if (s->type != SOCK_STREAM && n > PAGE) return -EMSGSIZE;
-        if (copyin(cur, (char *)sbuf, va + done, k) < 0) return done ? done : -EFAULT;
-        for (long i = 0; i < k && !s->ops->trytes; i++) {   /* bytes: the value mod 256; on trivm a */
-            long b = sbuf[i] % 256;                  /* tryte may hold anything, and u8 does */
-            sbuf[i] = (u8)(b < 0 ? b + 256 : b);     /* not wrap at 256 there (AF_UNIX keeps trytes) */
-        }
-        long r = s->ops->send(s, sbuf, k, addr, alen);
-        if (r == -EPIPE) send_sig(cur, SIGPIPE);
-        if (r == -EAGAIN) {
-            if (done) return done;
-            r = sock_block(s, s->sndtimeo);
-            return r;
-        }
-        if (r <= 0) return done ? done : r;
-        done += r;
-        if (r < k) break;
-    }
-    return done;
-}
-
-static long sock_recv(struct socket *s, long va, long n, long flags, long ava, long alenva)
-{
-    char addr[SOCKADDR_MAX];
-    long alen = 0;
-    if (n > PAGE) n = PAGE;
-    if (s->rdshut) return 0;
-    long r = s->ops->recv(s, sbuf, n, addr, &alen, flags);
-    if (r == -EAGAIN) return sock_block(s, s->rcvtimeo);
-    if (r < 0) return r;
-    if (copyout(cur, va, (char *)sbuf, r) < 0) return -EFAULT;
-    if (alen && putaddr(ava, alenva, addr, alen) < 0) return -EFAULT;
-    return r;
-}
-
 /* the family's queued work (the loopback) goes out at the end of a call */
-static void flush_all(void)
+void net_flush(void)
 {
-    lo_drain();
-    for (int i = 0; i < NFAMILY; i++)
-        if (fams[i].ops && fams[i].ops->flush) fams[i].ops->flush();
+    NET_HELD("flush_all");
+    /* a family's flush may queue more on lo (TCP's held-back ACK of
+     * what lo just delivered): that goes too, a few rounds at most */
+    for (int round = 0; round < 4; round++) {
+        lo_drain();
+        for (int i = 0; i < NFAMILY; i++)
+            if (fams[i].ops && fams[i].ops->flush) fams[i].ops->flush();
+        if (!lo_pending()) break;
+    }
 }
 
 long sock_read(struct file *f, long va, long n)
 {
-    long r = sock_recv(f->sock, va, n, 0, 0, 0);
-    flush_all();
-    return r;
+    return sock_recv(f->sock, va, n, 0, 0, 0);
 }
 
 long sock_write(struct file *f, long va, long n)
 {
-    long r = sock_send(f->sock, va, n, 0, 0);
-    flush_all();
-    return r;
+    return sock_send(f->sock, va, n, 0, 0);
+}
+
+void sock_close_now(struct socket *s)
+{
+    /* a thread asleep in a call on it (another thread closed the
+     * descriptor) holds no reference: woken, its call starts again and
+     * finds the descriptor gone, instead of sleeping for ever */
+    sock_wakeup(s);
+    s->closing = 0;
+    if (s->ops->close) s->ops->close(s);
+    sock_free(s);
 }
 
 void sock_close(struct file *f)
@@ -328,20 +192,27 @@ void sock_close(struct file *f)
     struct socket *s = f->sock;
     f->sock = 0;
     if (!s) return;
-    if (s->ops->close) s->ops->close(s);
-    sock_free(s);
-    flush_all();
+    if (s->busy) { s->closing = 1; return; }
+    int local = s->family == AF_UNIX;
+    if (!local) { net_read(); sock_lock(s); }
+    sock_close_now(s);
+    if (local) return;
+    sock_unlock(s);
+    net_flush();
+    net_leave();
 }
 
 long sock_poll(struct file *f, long events)
 {
     struct socket *s = f->sock;
+    if (s->family != AF_UNIX) { net_read(); sock_lock(s); }
     long r = s->ops->poll ? s->ops->poll(s) : 0;
     if (s->rdshut && (events & POLLIN)) r = r | POLLIN;
+    if (s->family != AF_UNIX) { sock_unlock(s); net_unlock(); }
     return r;
 }
 
-long sock_ioctl(struct file *f, long req, long va)
+static long do_ioctl(struct file *f, long req, long va)
 {
     struct socket *s = f->sock;
     struct ifreq ifr;
@@ -361,12 +232,13 @@ long sock_ioctl(struct file *f, long req, long va)
     } else {
         d = 0;
         for (int i = 1; i <= NNETDEV; i++)
-            if (devs[i] && !kstrcmp(devs[i]->name, ifr.name)) d = devs[i];
+            if (netdev_get(i) && !kstrcmp(netdev_get(i)->name, ifr.name)) d = netdev_get(i);
         if (!d) return s->ops->ioctl ? s->ops->ioctl(s, req, va) : -ENODEV;
         if (req == SIOCGIFINDEX) ifr.v[0] = d->index;
-        else if (req == SIOCGIFFLAGS) ifr.v[0] = (d->up ? IFF_UP | IFF_RUNNING : 0) | d->flags;
+        else if (req == SIOCGIFFLAGS)
+            ifr.v[0] = (d->up ? IFF_UP | (d->nocarrier ? 0 : IFF_RUNNING) : 0) | d->flags;
         else if (req == SIOCSIFFLAGS) {
-            if (cur->uid != 0) return -EPERM;
+            if (cur->uid != 0 || jailed()) return -EPERM;
             d->up = (ifr.v[0] & IFF_UP) != 0;
             return 0;
         } else if (req == SIOCGIFMTU) ifr.v[0] = d->mtu;
@@ -374,32 +246,45 @@ long sock_ioctl(struct file *f, long req, long va)
         else if (req == SIOCGIFSTATS) {
             ifr.v[0] = d->rx_packets; ifr.v[1] = d->rx_bytes; ifr.v[2] = d->rx_dropped;
             ifr.v[3] = d->tx_packets; ifr.v[4] = d->tx_bytes; ifr.v[5] = d->tx_errors;
+            ifr.v[6] = d->tx_dropped;
         } else return s->ops->ioctl ? s->ops->ioctl(s, req, va) : -ENOTTY;
     }
     return copyout(cur, va, (char *)&ifr, sizeof ifr) < 0 ? -EFAULT : 0;
 }
 
-/* socketcall(n, args): the calls and their arguments as on Linux */
-#define SO_SOCKET 1
-#define SO_RCVTIMEO_ 20
-#define SO_SNDTIMEO_ 21
-
-static long socketcall(long call, long va)
+long sock_ioctl(struct file *f, long req, long va)
 {
-    long a[6];
+    net_config();                       /* device ioctls on any family */
+    sock_lock(f->sock);
+    long r = do_ioctl(f, req, va);
+    sock_unlock(f->sock);
+    net_leave();
+    return r;
+}
+
+/* socketcall(n, args): the calls and their arguments as on Linux */
+#define SO_SOCKET SOL_SOCKET_
+
+static long socketcall(long call, long *a, struct socket *s)
+{
     char addr[SOCKADDR_MAX];
     int err;
-    struct socket *s, *ns;
-    if (copyin(cur, (char *)a, va, sizeof a) < 0) return -EFAULT;
+    struct socket *ns;
     if (call == 1) {                                  /* socket(family, type, proto) */
         long type = a[1] % SOCK_NONBLOCK;
         if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_RAW) return -EPROTOTYPE;
         if (!family_ops((int)a[0])) return -EAFNOSUPPORT;
         if (!(s = sock_new((int)a[0], (int)type, (int)a[2]))) return -ENFILE;
         s->nonblock = a[1] >= SOCK_NONBLOCK;
-        if ((err = s->ops->create(s)) < 0) { sock_free(s); return err; }
+        if (s->family != AF_UNIX) sock_lock(s);
+        if ((err = s->ops->create(s)) < 0) {
+            if (s->family != AF_UNIX) sock_unlock(s);
+            sock_free(s);
+            return err;
+        }
         long fd = sock_fd(s);
         if (fd < 0) { s->ops->close(s); sock_free(s); }
+        if (s->family != AF_UNIX) sock_unlock(s);
         return fd;
     }
     if (call == 8) {                                  /* socketpair(family, type, proto, sv) */
@@ -429,7 +314,6 @@ static long socketcall(long call, long va)
         }
         return 0;
     }
-    if (!(s = getsock(a[0], &err))) return err;
     switch (call) {
     case 2:                                           /* bind(fd, addr, alen) */
         if ((err = getaddr(a[1], a[2], addr)) < 0) return err;
@@ -453,16 +337,19 @@ static long socketcall(long call, long va)
         long r = s->ops->accept(s, ns);
         if (r == -EAGAIN) { sock_free(ns); return sock_block(s, s->rcvtimeo); }
         if (r < 0) { sock_free(ns); return r; }
+        int inet = s->family != AF_UNIX;
+        if (inet) { sock_unlock(s); sock_lock(ns); }
         long fd = sock_fd(ns);
-        if (fd < 0) { ns->ops->close(ns); sock_free(ns); return fd; }
+        if (fd < 0) { ns->ops->close(ns); sock_free(ns); }
         long alen = 0;
-        if (a[1] && ns->ops->getname(ns, addr, &alen, 1) == 0) putaddr(a[1], a[2], addr, alen);
+        if (fd >= 0 && a[1] && ns->ops->getname(ns, addr, &alen, 1) == 0) sock_putaddr(a[1], a[2], addr, alen);
+        if (inet) { sock_unlock(ns); sock_lock(s); }
         return fd;
     }
     case 6: case 7: {                                 /* getsockname, getpeername */
         long alen = 0;
         if ((err = s->ops->getname(s, addr, &alen, call == 7)) < 0) return err;
-        return putaddr(a[1], a[2], addr, alen);
+        return sock_putaddr(a[1], a[2], addr, alen);
     }
     case 11: {                                        /* sendto(fd, buf, n, flags, addr, alen) */
         long alen = a[4] ? a[5] : 0;
@@ -480,17 +367,45 @@ static long socketcall(long call, long va)
         if (s->ops->shutdown) s->ops->shutdown(s, (int)a[1]);
         sock_wakeup(s);
         return 0;
-    case 14: {                                        /* setsockopt(fd, level, name, val, len) */
+    case 14: {                                        /* setsockopt(fd, level, name, &long, len): libc's form */
         long v = 0;
         if (a[3] && copyin(cur, (char *)&v, a[3], sizeof v) < 0) return -EFAULT;
-        if (a[1] == SO_SOCKET && a[2] == SO_RCVTIMEO_) { s->rcvtimeo = v; return 0; }
-        if (a[1] == SO_SOCKET && a[2] == SO_SNDTIMEO_) { s->sndtimeo = v; return 0; }
-        return s->ops->setopt ? s->ops->setopt(s, a[1], a[2], v) : 0;
+        /* the socket's own options; the family may want some of them too */
+        int own = a[1] == SO_SOCKET;
+        if (own) switch (a[2]) {
+            case SO_RCVTIMEO_: if (v < 0) return -EDOM; s->rcvtimeo = v; return 0;
+            case SO_SNDTIMEO_: if (v < 0) return -EDOM; s->sndtimeo = v; return 0;
+            case SO_REUSEADDR_: s->reuseaddr = v != 0; return 0;
+            case SO_BROADCAST_: s->broadcast = v != 0; return 0;
+            case SO_LINGER_: s->linger = v < 0 ? 0 : v + 1; break;
+            case SO_SNDBUF_: case SO_RCVBUF_: if (v <= 0) return -EINVAL; break;
+            case SO_KEEPALIVE_: break;
+            default: own = 0;
+        }
+        long r = s->ops->setopt ? s->ops->setopt(s, a[1], a[2], v) : -ENOPROTOOPT;
+        /* the buffers' sizes are the family's, fixed: a request is taken
+         * and getsockopt says what there is (POSIX lets it adjust) */
+        return own && r == -ENOPROTOOPT ? 0 : r;
     }
-    case 15: {                                        /* getsockopt(fd, level, name, val, lenp): SO_PEERCRED */
+    case 15: {                                        /* getsockopt(fd, level, name, val, lenp): longs */
         long v[4], n = 0, room;
-        if (!s->ops->getopt) return -ENOPROTOOPT;
-        if ((err = s->ops->getopt(s, a[1], a[2], v, &n)) < 0) return err;
+        err = s->ops->getopt ? s->ops->getopt(s, a[1], a[2], v, &n) : -ENOPROTOOPT;
+        if (err == -ENOPROTOOPT && a[1] == SO_SOCKET) {
+            n = 1;
+            err = 0;
+            switch (a[2]) {
+            case SO_TYPE_: v[0] = s->type; break;
+            case SO_ERROR_: v[0] = 0; break;
+            case SO_REUSEADDR_: v[0] = s->reuseaddr; break;
+            case SO_BROADCAST_: v[0] = s->broadcast; break;
+            case SO_LINGER_: v[0] = s->linger - 1; break;
+            case SO_RCVTIMEO_: v[0] = s->rcvtimeo; break;
+            case SO_SNDTIMEO_: v[0] = s->sndtimeo; break;
+            case SO_KEEPALIVE_: case SO_ACCEPTCONN_: v[0] = 0; break;
+            default: err = -ENOPROTOOPT;
+            }
+        }
+        if (err < 0) return err;
         if (copyin(cur, (char *)&room, a[4], sizeof room) < 0) return -EFAULT;
         long len = n * WORD;                          /* struct ucred: pid_t, uid_t, gid_t are longs */
         if (room < len) return -EINVAL;
@@ -501,40 +416,29 @@ static long socketcall(long call, long va)
     return -EINVAL;
 }
 
-/* ---- bytes on the wire ---- */
-
-long get16(u8 *p) { return p[0] * 256 + p[1]; }
-long get32(u8 *p)
-{
-    return (((long)p[0] * 256 + p[1]) * 256 + p[2]) * 256 + p[3];
-}
-void put16(u8 *p, long v) { p[0] = (u8)(v / 256 % 256); p[1] = (u8)(v % 256); }
-void put32(u8 *p, long v)
-{
-    p[0] = (u8)(v / 16777216 % 256);
-    p[1] = (u8)(v / 65536 % 256);
-    p[2] = (u8)(v / 256 % 256);
-    p[3] = (u8)(v % 256);
-}
-
-long net_csum(u8 *p, long n, long sum)
-{
-    long i = 0;
-    for (; i + 1 < n; i += 2) sum += p[i] * 256 + p[i + 1];
-    if (i < n) sum += p[i] * 256;
-    while (sum > 65535) sum = sum % 65536 + sum / 65536;
-    return sum;
-}
-
-long net_csum_fold(long sum)
-{
-    while (sum > 65535) sum = sum % 65536 + sum / 65536;
-    return 65535 - sum;
-}
-
 long sys_socketcall(long call, long va)
 {
-    long r = socketcall(call, va);
-    flush_all();
+    long a[6];
+    struct socket *s = 0;
+    int err;
+    if (copyin(cur, (char *)a, va, sizeof a) < 0) return -EFAULT;
+    if (call != 1 && call != 8 && !(s = getsock(a[0], &err))) return err;
+    /* A named local datagram may have to look up a pathname.
+     * fs_enter can sleep, so resolve the fd again afterwards. */
+    if (call == 11 && a[4] && s->family == AF_UNIX && fs_serial) {
+        fs_enter();
+        s = getsock(a[0], &err);
+        long result = s ? socketcall(call, a, s) : err;
+        fs_leave();
+        return result;
+    }
+    if (call == 11 || call == 12) return socketcall(call, a, s);  /* netio.c takes the locks */
+    int local = (s ? s->family : (int)a[0]) == AF_UNIX;
+    if (!local) { net_read(); if (s) sock_lock(s); }
+    long r = socketcall(call, a, s);
+    if (local) return r;
+    if (s) sock_unlock(s);
+    net_flush();
+    net_leave();
     return r;
 }

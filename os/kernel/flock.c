@@ -17,6 +17,14 @@
  *
  * The locks are a table that grows in chunks (ktab.c), up to
  * kernel.maxlocks entries (ENOLCK beyond).
+ *
+ * The same table holds flock()'s locks (docs/OS.md "flock"), BSD's:
+ * a whole-file lock, shared or exclusive, that belongs to an open file
+ * (struct file, so dup and fork share it, and a second open of the file
+ * is another owner), entries with `of` set. They meet only each other,
+ * not the record locks. A wait sleeps on LOCK_CHAN as F_SETLKW does;
+ * changing a lock's type while it must wait lets the old one go first,
+ * as on Linux. The last close of the open file releases it.
  */
 #include "kernel.h"
 
@@ -28,6 +36,10 @@
 #define F_UNLCK  2
 #define LK_INF   (-1L)                /* end: to the end of the file */
 #define LOCK_CHAN (-5)
+#define LOCK_SH  1                    /* flock()'s operations (<sys/file.h>) */
+#define LOCK_EX  2
+#define LOCK_NB  4
+#define LOCK_UN  8
 
 /* the user's struct flock (<fcntl.h>): the same fields and types */
 struct kflock { short l_type; short l_whence; long l_start; long l_len; long l_pid; };
@@ -36,6 +48,7 @@ struct lk {
     int used, type, pid;
     struct inode *ip;
     long start, end;                  /* [start, end); end LK_INF: no end */
+    struct file *of;                  /* flock(): the open file that holds it; 0 for a record lock */
 };
 
 static struct ktab ltable = { sizeof(struct lk), 1 };
@@ -51,7 +64,7 @@ static struct lk *lk_new(void)
     for (long i = 0;; i++) {
         if (i >= ktab_len(&ltable) && ktab_grow(&ltable) < 0) return 0;
         struct lk *l = (struct lk *)ktab_at(&ltable, i);
-        if (!l->used) { l->used = 1; nlocks++; return l; }
+        if (!l->used) { l->used = 1; l->of = 0; nlocks++; return l; }
     }
 }
 
@@ -66,7 +79,7 @@ static struct lk *conflict(struct inode *ip, int pid, int type, long s, long e)
 {
     struct lk *l;
     FOR_LOCKS(l)
-        if (l->ip == ip && l->pid != pid && overlap(l, s, e) && (type == F_WRLCK || l->type == F_WRLCK))
+        if (!l->of && l->ip == ip && l->pid != pid && overlap(l, s, e) && (type == F_WRLCK || l->type == F_WRLCK))
             return l;
     return 0;
 }
@@ -74,8 +87,8 @@ static struct lk *conflict(struct inode *ip, int pid, int type, long s, long e)
 /* is any thread of process pid waiting for a lock that pid2 holds? */
 static int waits_for(int pid, int pid2)
 {
-    for (int i = 0; i < NPROC; i++)
-        if (proc[i].state == P_SLEEPING && proc[i].pid == pid && proc[i].lkwait == pid2) return 1;
+    for (int i = 0; i < nprocs; i++)
+        if (PROC_AT(i).state == P_SLEEPING && PROC_AT(i).pid == pid && PROC_AT(i).lkwait == pid2) return 1;
     return 0;
 }
 
@@ -96,7 +109,7 @@ static long apply(struct inode *ip, int pid, int type, long s, long e)
     struct lk *na, *nb, *l;
     if (reserve(&na, &nb) < 0) return -ENOLCK;
     FOR_LOCKS(l) {
-        if (l == na || l == nb || l->ip != ip || l->pid != pid || !overlap(l, s, e)) continue;
+        if (l == na || l == nb || l->of || l->ip != ip || l->pid != pid || !overlap(l, s, e)) continue;
         if (before(l->start, s) && before(e, l->end)) {     /* [s, e) inside: split in two */
             *nb = *l;
             nb->start = e;
@@ -114,7 +127,7 @@ static long apply(struct inode *ip, int pid, int type, long s, long e)
     na->start = s;
     na->end = e;
     FOR_LOCKS(l) {                                         /* merge touching ranges of the type */
-        if (l == na || l->ip != ip || l->pid != pid || l->type != type) continue;
+        if (l == na || l->of || l->ip != ip || l->pid != pid || l->type != type) continue;
         if (l->end == na->start) { na->start = l->start; lk_free(l); }
         else if (na->end != LK_INF && l->start == na->end) { na->end = l->end; lk_free(l); }
     }
@@ -147,7 +160,8 @@ long flock_fcntl(struct file *f, long cmd, long arg)
             fl.l_whence = 0;
             fl.l_start = l->start;
             fl.l_len = l->end == LK_INF ? 0 : l->end - l->start;
-            fl.l_pid = l->pid;
+            struct proc *h = find_pid(l->pid);
+            fl.l_pid = h && !jail_sees(h) ? 0 : l->pid;   /* a holder outside the caller's jail: no pid */
         }
         return copyout(cur, arg, (char *)&fl, sizeof fl) < 0 ? -EFAULT : 0;
     }
@@ -173,7 +187,7 @@ void flock_close(struct file *f, int pid)
     struct lk *l;
     int any = 0;
     if (f->type != FD_INODE) return;
-    FOR_LOCKS(l) if (l->ip == f->ip && l->pid == pid) { lk_free(l); any = 1; }
+    FOR_LOCKS(l) if (!l->of && l->ip == f->ip && l->pid == pid) { lk_free(l); any = 1; }
     if (any) wakeup(LOCK_CHAN);
 }
 
@@ -182,6 +196,56 @@ void flock_exit(int pid)
 {
     struct lk *l;
     int any = 0;
-    FOR_LOCKS(l) if (l->pid == pid) { lk_free(l); any = 1; }
+    FOR_LOCKS(l) if (!l->of && l->pid == pid) { lk_free(l); any = 1; }
     if (any) wakeup(LOCK_CHAN);
+}
+
+/* ---- flock() ---- */
+
+static struct lk *flock_of(struct file *f)
+{
+    struct lk *l;
+    FOR_LOCKS(l) if (l->of == f) return l;
+    return 0;
+}
+
+/* flock(fd, op): LOCK_SH or LOCK_EX, with LOCK_NB not to wait; LOCK_UN */
+long flock_file(struct file *f, long op)
+{
+    struct lk *mine, *l;
+    if (f->type != FD_INODE) return -EINVAL;
+    int nb = op / LOCK_NB % 2;
+    long kind = op - (nb ? LOCK_NB : 0);
+    mine = flock_of(f);
+    if (kind == LOCK_UN) {
+        if (mine) { lk_free(mine); wakeup(LOCK_CHAN); }
+        return 0;
+    }
+    if (kind != LOCK_SH && kind != LOCK_EX) return -EINVAL;
+    int type = kind == LOCK_EX ? F_WRLCK : F_RDLCK;
+    FOR_LOCKS(l)
+        if (l->of && l->of != f && l->ip == f->ip && (type == F_WRLCK || l->type == F_WRLCK)) {
+            if (nb) return -EAGAIN;
+            if (mine) { lk_free(mine); wakeup(LOCK_CHAN); }
+            sleep_on(LOCK_CHAN);
+            return 0;
+        }
+    if (!mine) {
+        if (!(mine = lk_new())) return -ENOLCK;
+        mine->of = f;
+        mine->ip = f->ip;
+        mine->pid = cur->pid;
+        mine->start = 0;
+        mine->end = LK_INF;
+    }
+    if (mine->type != type) wakeup(LOCK_CHAN);       /* exclusive made shared */
+    mine->type = type;
+    return 0;
+}
+
+/* the last close of an open file: its flock() lock goes */
+void flock_release(struct file *f)
+{
+    struct lk *l = flock_of(f);
+    if (l) { lk_free(l); wakeup(LOCK_CHAN); }
 }

@@ -273,6 +273,14 @@ ssize_t writev(int fd, const struct iovec *iov, int n)
 
 int usleep(long us)
 {
-    msleep((us + 999) / 1000);
-    return 0;
+    long left = msleep((us + 999) / 1000);
+    if (left > 0) errno = EINTR;        /* a caught signal ended it early */
+    return left == 0 ? 0 : -1;
 }
+
+/* mount(2), unmount(2), remount: syscall 60 (<sys/mount.h>) */
+#include <sys/mount.h>
+long _mount60(const char *path, long flags, const char *dev);
+int mount(const char *dev, const char *dir, int flags) { return (int)_mount60(dir, 2 | (flags & MNT_RDONLY), dev); }
+int unmount(const char *dir, int flags) { return (int)_mount60(dir, 4 | (flags & MNT_FORCE), 0); }
+int remount(char *dir, int readonly) { return (int)_mount60(dir, readonly ? MNT_RDONLY : 0, 0); }

@@ -25,7 +25,7 @@ struct modreq { long base, image, len, name, init, fini; };   /* lib/arch/trivm/
 /* modalloc(trytes): memory for a module, the kernel address it runs at */
 long sys_modalloc(long n)
 {
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (n <= 0 || n > 1000 * PAGE) return -EINVAL;
     for (int i = 0; i < NMOD; i++) {
         if (mods[i].state) continue;
@@ -51,7 +51,7 @@ long sys_modload(long va)
 {
     struct modreq r;
     struct kmod *m = 0;
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (copyin(cur, (char *)&r, va, sizeof r) < 0) return -EFAULT;
     for (int i = 0; i < NMOD; i++)
         if (mods[i].state == 1 && mods[i].base == r.base) m = &mods[i];
@@ -67,7 +67,9 @@ long sys_modload(long va)
         }
     arch_sync_icache();
     long (*init)(void) = (long (*)(void))r.init;
+    net_config();
     long rc = init();
+    net_leave();
     if (rc < 0) { release(m); return rc; }
     m->fini = r.fini;
     m->state = 2;
@@ -79,14 +81,16 @@ long sys_modload(long va)
 long sys_modunload(long va)
 {
     char name[16];
-    if (cur->uid != 0) return -EPERM;
+    if (cur->uid != 0 || jailed()) return -EPERM;
     if (copyinstr(cur, name, va, sizeof name) < 0) return -EFAULT;
     for (int i = 0; i < NMOD; i++) {
         struct kmod *m = &mods[i];
         if (m->state != 2 || kstrcmp(m->name, name)) continue;
         if (m->fini) {                  /* mod_exit may refuse: still in use */
             long (*fini)(void) = (long (*)(void))m->fini;
+            net_config();
             long rc = fini();
+            net_leave();
             if (rc < 0) return rc;
         }
         kprintf("module %s unloaded\n", m->name);
@@ -110,7 +114,7 @@ int module_info(int i, char *name, long *size, long *base)
 
 static void (*irq_handlers[IRQ_MAX])(void);
 
-/* a module's handler for device IRQ n (with the lock held, IRQs off) */
+/* Register under the BKL. Handlers run with IRQs off. */
 int irq_register(int n, void (*fn)(void))
 {
     if (n <= IRQ_IPI || n >= IRQ_MAX) return -EINVAL;
@@ -119,8 +123,20 @@ int irq_register(int n, void (*fn)(void))
     return 0;
 }
 
+int net_port[NCPU];                  /* PLIC port + 1, zero for shared IRQs */
+
 int irq_dispatch(int n)
 {
+    if (n == IRQ_NET) {
+        net_read();
+        void (*fn)(void) = irq_handlers[n];
+        if (!fn) { net_unlock(); return 0; }
+        struct unlocked u;
+        net_begin_batch(&u);
+        fn();
+        net_end_batch(&u);
+        return 1;
+    }
     if (n > 0 && n < IRQ_MAX && irq_handlers[n]) { irq_handlers[n](); return 1; }
     return 0;
 }

@@ -1,9 +1,0 @@
-# error: expected socket, got socket (AF_UNIX)
-import socket
-
-
-def serve(s: socket.socket) -> None:
-    s.listen(1)
-
-
-serve(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))

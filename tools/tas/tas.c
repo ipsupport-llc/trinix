@@ -1,6 +1,6 @@
 /* tas.c - the assembler: source .tas -> relocatable object.
  *
- *   tas [--target=trivm|riscv64] [-o out.o] in.tas
+ *   tas [--target=trivm|riscv64|x86_64] [-o out.o] in.tas
  *
  * Two passes over the file. Output is an object (docs/TOOLCHAIN.md)
  * that tld links. Written in the C subset trc compiles (self-hosting).
@@ -39,6 +39,8 @@ static char *srcname;
 /* without --target: the machine it runs on, in trinix; else trivm */
 #if defined(__trinix__) && defined(__riscv)
 static int target = TGT_RV64;
+#elif defined(__trinix__) && defined(__x86_64__)
+static int target = TGT_X86_64;
 #else
 static int target = TGT_TRIVM;
 #endif
@@ -243,19 +245,19 @@ void need(int n, int want, char *op)
 static void instr(char *mn, char *rest)
 {
     stmtno++;
-    switch (target) { case TGT_TRIVM: tv_instr(mn, rest); return; case TGT_RV64: rv_instr(mn, rest); return; }
+    switch (target) { case TGT_TRIVM: tv_instr(mn, rest); return; case TGT_RV64: rv_instr(mn, rest); return; case TGT_X86_64: x_instr(mn, rest); return; }
 }
 
 static int target_directive(char *d, char *rest)
 {
-    switch (target) { case TGT_TRIVM: return tv_directive(d, rest); case TGT_RV64: return rv_directive(d, rest); }
+    switch (target) { case TGT_TRIVM: return tv_directive(d, rest); case TGT_RV64: return rv_directive(d, rest); case TGT_X86_64: return x_directive(d, rest); }
     return 0;
 }
 
 /* a statement or a label starts here */
 static void align(void)
 {
-    switch (target) { case TGT_TRIVM: tv_align(); return; case TGT_RV64: rv_align(); return; }
+    switch (target) { case TGT_TRIVM: tv_align(); return; case TGT_RV64: rv_align(); return; case TGT_X86_64: x_align(); return; }
 }
 
 /* after a pass 1: must it run again (a statement changed its size)? */
@@ -267,22 +269,22 @@ static int relax_again(void)
 
 static void put_magic(FILE *f)
 {
-    switch (target) { case TGT_TRIVM: tv_put_magic(f); return; case TGT_RV64: rv_put_magic(f); return; }
+    switch (target) { case TGT_TRIVM: tv_put_magic(f); return; case TGT_RV64: rv_put_magic(f); return; case TGT_X86_64: x_put_magic(f); return; }
 }
 
 static void put_num(FILE *f, long v)
 {
-    switch (target) { case TGT_TRIVM: tv_put_num(f, v); return; case TGT_RV64: rv_put_num(f, v); return; }
+    switch (target) { case TGT_TRIVM: tv_put_num(f, v); return; case TGT_RV64: rv_put_num(f, v); return; case TGT_X86_64: x_put_num(f, v); return; }
 }
 
 static void put_name(FILE *f, char *s)
 {
-    switch (target) { case TGT_TRIVM: tv_put_str(f, s); return; case TGT_RV64: rv_put_str(f, s); return; }
+    switch (target) { case TGT_TRIVM: tv_put_str(f, s); return; case TGT_RV64: rv_put_str(f, s); return; case TGT_X86_64: x_put_str(f, s); return; }
 }
 
 static void put_units(FILE *f, long *u, long n)
 {
-    switch (target) { case TGT_TRIVM: tv_put_units(f, u, n); return; case TGT_RV64: rv_put_units(f, u, n); return; }
+    switch (target) { case TGT_TRIVM: tv_put_units(f, u, n); return; case TGT_RV64: rv_put_units(f, u, n); return; case TGT_X86_64: x_put_units(f, u, n); return; }
 }
 
 static void directive(char *d, char *rest)
@@ -398,7 +400,7 @@ static void write_obj(char *out, char *mod)
     put_name(f, mod);
     for (i = 0; i < 3; i++) {
         put_num(f, secsz[i]);
-        if (target == TGT_RV64) put_num(f, secalign[i]);    /* TOB8: and its alignment */
+        if (target != TGT_TRIVM) put_num(f, secalign[i]);    /* TOB8: and its alignment */
     }
     for (n = 0, i = 0; i < HASH; i++)              /* symbols */
         for (s = tab[i]; s; s = s->next)
@@ -453,15 +455,16 @@ int main(int argc, char **argv)
         else if (!strncmp(argv[i], "--target=", 9)) {
             if (!strcmp(argv[i] + 9, "trivm")) target = TGT_TRIVM;
             else if (!strcmp(argv[i] + 9, "riscv64")) target = TGT_RV64;
+            else if (!strcmp(argv[i] + 9, "x86_64")) target = TGT_X86_64;
             else {
-                fprintf(stderr, "tas: unknown target %s (known: trivm riscv64)\n", argv[i] + 9);
+                fprintf(stderr, "tas: unknown target %s (known: trivm riscv64 x86_64)\n", argv[i] + 9);
                 return 2;
             }
         }
-        else if (argv[i][0] == '-') { fprintf(stderr, "usage: tas [--target=trivm|riscv64] [-o out.o] in.tas\n"); return 2; }
+        else if (argv[i][0] == '-') { fprintf(stderr, "usage: tas [--target=trivm|riscv64|x86_64] [-o out.o] in.tas\n"); return 2; }
         else in = argv[i];
     }
-    if (!in) { fprintf(stderr, "usage: tas [--target=trivm|riscv64] [-o out.o] in.tas\n"); return 2; }
+    if (!in) { fprintf(stderr, "usage: tas [--target=trivm|riscv64|x86_64] [-o out.o] in.tas\n"); return 2; }
     srcname = in;
     /* module name: basename without extension */
     char *b = strrchr(in, '/');
@@ -474,6 +477,7 @@ int main(int argc, char **argv)
         out = defout;
     }
     if (target == TGT_RV64) secalign[0] = 4;       /* instructions */
+    if (target == TGT_X86_64) secalign[0] = 16;    /* instructions */
     for (i = 0; i < NSEC; i++) if (!secalign[i]) secalign[i] = 1;
     run_pass(1);
     while (relax_again()) {                         /* sizes only grow: this ends */

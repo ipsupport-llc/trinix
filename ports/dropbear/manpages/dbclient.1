@@ -283,6 +283,12 @@ Bind to a specific local address when connecting to the remote host. This can be
 multiple outgoing interfaces. Either address or port (or both) can be given.
 .It Fl Q Ar algo
 Query supported algorithms. Options are kex, sig, cipher, mac, compress.
+On trinix, the hybrid key exchanges are
+.Li mlkem768x25519-sha256
+(first choice),
+.Li sntrup761x25519-sha512 ,
+and its alias
+.Li sntrup761x25519-sha512@openssh.com .
 .It Fl V
 Print the version
 .El

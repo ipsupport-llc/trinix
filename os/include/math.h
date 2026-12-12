@@ -27,6 +27,12 @@
 #define isnan(x)    ((x) != (x))
 #define isinf(x)    ((x) == INFINITY || (x) == -INFINITY)
 #define isfinite(x) (!isnan(x) && !isinf(x))
+#define isunordered(x, y) (isnan(x) || isnan(y))
+#define isgreater(x, y)  ((x) > (y))
+#define isgreaterequal(x, y) ((x) >= (y))
+#define isless(x, y)     ((x) < (y))
+#define islessequal(x, y) ((x) <= (y))
+#define islessgreater(x, y) ((x) != (y) && !isunordered(x, y))
 #define FP_NAN       0
 #define FP_INFINITE  1
 #define FP_ZERO      2

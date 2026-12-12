@@ -10,9 +10,8 @@
  * kernel's own random numbers (krandom: TCP initial sequence numbers)
  * come from the same generator.
  *
- * Without the register (an older emulator reads it as 0) the key is
- * mixed from the clock and the instruction counter instead, which is
- * not secret; the boot log says so. /dev/random is the same device.
+ * SBI/FDT machines can also seed from a hardware TRNG or the boot
+ * loader. Without a seed the fallback uses public timing data.
  */
 #include "kernel.h"
 
@@ -21,6 +20,12 @@ typedef unsigned int u32;
 static u32 key[8];
 static u32 ctr_lo, ctr_hi;
 static int host_entropy;
+static int seeded;
+
+#ifndef arch_random_seed
+#define arch_random_seed(key) ((const char *)0)
+#define arch_random_mix(key) 0
+#endif
 static u32 pool[16];
 static int npool;
 
@@ -66,8 +71,9 @@ static void rekey(void)
     u32 b[16];
     for (int i = 0; i < 8; i++) {
         if (host_entropy) key[i] ^= (u32)arch_entropy();
-        else key[i] ^= (u32)(clock_ms() * 2654435761L + arch_instret() * (i + 1));
+        else if (!seeded) key[i] ^= (u32)(clock_ms() * 2654435761L + arch_instret() * (i + 1));
     }
+    if (!host_entropy) arch_random_mix(key);
     next_block(b);
     for (int i = 0; i < 8; i++) key[i] = b[i];
     kmemset((char *)b, 0, sizeof b);
@@ -84,14 +90,19 @@ void random_init(void)
     if (out[0] != 0xe4e7f110 || out[7] != 0x4e6cd4c3 || out[15] != 0x4e3c50a2)
         panic("random: ChaCha20 self-test failed");
     for (int i = 0; i < 4; i++) if (arch_entropy() != 0) host_entropy = 1;
+    const char *source = arch_random_seed(key);
+    if (host_entropy) source = "seeded from the host's entropy";
+    seeded = source != 0;
     rekey();
-    kprintf("random: ChaCha20, %s\n", host_entropy ? "seeded from the host's entropy" :
-            "NO host entropy (old emulator): not secure");
+    kprintf("random: ChaCha20, %s\n", seeded ? source : "no firmware entropy: not secure");
 }
 
-/* 32 random bits for the kernel */
+/* Shared with TCP input. Never held across user access. */
+static long rng_lock;
+
 long krandom(void)
 {
+    net_take(&rng_lock, NET_LEAF);
     if (npool == 0) {
         rekey();
         next_block(pool);
@@ -99,6 +110,7 @@ long krandom(void)
     }
     long v = pool[--npool];
     pool[npool] = 0;
+    net_drop(&rng_lock);
     return v;
 }
 
@@ -107,9 +119,13 @@ long random_read(long va, long n)
     u32 b[16];
     char tmp[64];
     long done = 0;
+    net_take(&rng_lock, NET_LEAF);
     rekey();
+    net_drop(&rng_lock);
     while (done < n) {
+        net_take(&rng_lock, NET_LEAF);
         next_block(b);
+        net_drop(&rng_lock);
         long k = n - done < 64 ? n - done : 64;
         for (long i = 0; i < k; i++) {
             u32 w = b[i / 4];
@@ -121,6 +137,8 @@ long random_read(long va, long n)
     }
     kmemset((char *)b, 0, sizeof b);
     kmemset(tmp, 0, sizeof tmp);
+    net_take(&rng_lock, NET_LEAF);
     rekey();                          /* nothing handed out can be recomputed */
+    net_drop(&rng_lock);
     return done;
 }

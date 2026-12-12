@@ -1,0 +1,41 @@
+-- basic --
+ascii.txt: ASCII text
+utf8.txt:  Unicode text, UTF-8 text
+empty:     empty
+dir:       directory
+script:    POSIX shell script, ASCII text executable
+link:      symbolic link to ascii.txt
+tiny.png:  PNG image data, 1 x 1, 8-bit/color RGBA, non-interlaced
+tiny.pdf:  PDF document, version 1.1, 1 page(s)
+/bin/ls:   trivm TRX executable
+made.gz:   gzip compressed data, from Unix, original size modulo 2^32 12
+made.bz2:  bzip2 compressed data, block size = 900k
+made.xz:   XZ compressed data, checksum CRC64
+made.zst:  Zstandard compressed data (v0.8+), Dictionary ID: None
+tiny.zip:  Zip archive data, made by v2.0 UNIX, extract using at least v2.0, last modified Jan 02 2020 03:04:06, uncompressed size 3, method=store
+tiny.asf:  Microsoft ASF
+-- brief --
+ASCII text
+-- mime --
+ascii.txt: text/plain; charset=us-ascii
+utf8.txt:  text/plain; charset=utf-8
+empty:     inode/x-empty; charset=binary
+dir:       inode/directory; charset=binary
+script:    text/x-shellscript; charset=us-ascii
+link:      inode/symlink; charset=binary
+tiny.png:  image/png; charset=binary
+tiny.pdf:  application/pdf; charset=us-ascii
+/bin/ls:   application/x-trx; charset=binary
+-- encoding --
+ascii.txt: us-ascii
+utf8.txt:  utf-8
+empty:     binary
+tiny.png:  binary
+-- links --
+link: symbolic link to ascii.txt
+link: ASCII text
+-- list --
+ascii.txt: ASCII text
+utf8.txt:  Unicode text, UTF-8 text
+-- missing --
+nosuch: cannot open `nosuch' (No such file or directory)

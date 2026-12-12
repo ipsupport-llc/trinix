@@ -1,9 +1,11 @@
 /* stdio.c - buffered streams. Files hold trytes, so one "byte" here is
  * one tryte: a whole Unicode character. printf is in printf.c.
  *
- * With threads (<pthread.h>) every call holds one recursive lock for
- * all streams, and the fast getc/putc counters stay 0, so the macros
- * go through the locked functions too. */
+ * With threads (<pthread.h>) every call holds its stream's recursive
+ * lock (flockfile), the table of streams has a lock of its own, and the
+ * fast getc/putc counters stay 0, so the macros go through the locked
+ * functions too. fork takes the table's lock; the child, alone, starts
+ * with every stream unlocked (as glibc does). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,17 +57,19 @@ static FILE *fdopen_(int fd, char *mode)
     f->unget = -1;
     f->flags = mode[0] == 'r' ? F_READ : F_WRITE;
     if (mode[1] == '+' || (mode[1] && mode[2] == '+')) f->flags = F_READ + F_WRITE;
+    __stdio_fork_prepare();                 /* the table's lock */
     int i = 0;
     while (i < nopen && open_files[i]) i++;
     if (i == nopen) {                       /* more streams than slots: twice the slots */
         FILE **more = calloc(nopen * 2, sizeof(FILE *));
-        if (!more) { free(f); return 0; }
+        if (!more) { __stdio_fork_parent(); free(f); return 0; }
         memcpy(more, open_files, nopen * sizeof(FILE *));
         if (open_files != first_files) free(open_files);
         open_files = more;
         nopen *= 2;
     }
     open_files[i] = f;
+    __stdio_fork_parent();
     return f;
 }
 
@@ -135,10 +139,13 @@ static int flushbuf(FILE *f)
 
 static int fflush_(FILE *f)
 {
-    if (!f) {
+    if (!f) {                               /* every stream that writes, each under its own lock */
         fflush(stdout);
         fflush(stderr);
-        for (int i = 0; i < nopen; i++) if (open_files[i]) fflush(open_files[i]);
+        __stdio_fork_prepare();
+        for (int i = 0; i < nopen; i++)
+            if (open_files[i] && has(open_files[i]->flags, F_WRITE)) fflush(open_files[i]);
+        __stdio_fork_parent();
         return 0;
     }
     if (has(f->flags, F_WMODE)) return flushbuf(f);
@@ -147,16 +154,23 @@ static int fflush_(FILE *f)
 
 static int fclose_(FILE *f)
 {
-    int r = fflush(f);
+    int r = fflush_(f);
     if (close(f->fd) < 0) r = EOF;
-    for (int i = 0; i < nopen; i++) if (open_files[i] == f) open_files[i] = 0;
-    if (f != stdin && f != stdout && f != stderr) free(f);
     return r;
+}
+
+/* out of the table, then freed: after its own lock is let go */
+static void forget(FILE *f)
+{
+    __stdio_fork_prepare();
+    for (int i = 0; i < nopen; i++) if (open_files[i] == f) open_files[i] = 0;
+    __stdio_fork_parent();
+    if (f != stdin && f != stdout && f != stderr) free(f);
 }
 
 static int fgetc_(FILE *f)
 {
-    if (f->rcnt > 0) { f->rcnt--; return f->buf[f->pos++]; }   /* the fast path */
+    if (f->rcnt > 0) { f->rcnt--; return __stdio_unit(f->buf[f->pos++]); }   /* the fast path */
     if (f->unget >= 0) { int c = f->unget; f->unget = -1; fast(f); return c; }
     if (has(f->flags, F_WMODE)) { flushbuf(f); f->flags -= F_WMODE; }
     if (f->pos >= f->n) {
@@ -172,7 +186,7 @@ static int fgetc_(FILE *f)
         f->n = r;
         f->pos = 0;
     }
-    int c = f->buf[f->pos++];
+    int c = __stdio_unit(f->buf[f->pos++]);
     fast(f);
     return c;
 }
@@ -317,14 +331,18 @@ static size_t fwrite_(void *p, size_t size, size_t n, FILE *f)
 
 static int fseek_(FILE *f, long off, int whence)
 {
-    if (has(f->flags, F_WMODE)) { flushbuf(f); f->flags -= F_WMODE; }
-    else if (whence == SEEK_CUR) off -= f->n - f->pos;
+    int writing = has(f->flags, F_WMODE);
+    if (writing) {
+        if (flushbuf(f) == EOF) { fast(f); return -1; }
+    } else if (whence == SEEK_CUR) off -= f->n - f->pos;
+    if (lseek(f->fd, off, whence) < 0) return -1;
+    if (writing) f->flags -= F_WMODE;
     f->n = 0;
     f->pos = 0;
     f->unget = -1;
     f->eof = 0;
     fast(f);
-    return lseek(f->fd, off, whence) < 0 ? -1 : 0;
+    return 0;
 }
 
 static long ftell_(FILE *f)
@@ -374,6 +392,8 @@ static char *neterrs[] = {
 char *strerror(int e)
 {
     if (e >= 88 && e <= 115) return neterrs[e - 88];
+    if (e == ECANCELED) return "Operation canceled";
+    if (e == EUCLEAN) return "File system needs cleaning (fsck)";
     if (e < 0 || e >= (int)(sizeof(errs) / sizeof(errs[0]))) return "Unknown error";
     return errs[e];
 }
@@ -424,25 +444,39 @@ static int setvbuf_(FILE *f, char *buf, int mode, size_t size)
 void setbuf(FILE *f, char *buf) { setvbuf(f, buf, buf ? _IOFBF : _IONBF, BUFSIZ); }
 void setlinebuf(FILE *f) { setvbuf(f, 0, _IOLBF, 0); }
 
-/* ---- the lock: one for all streams, recursive ---- */
-static int slock, sowner, sdepth;
+/* ---- the locks: one per stream, recursive; one for the table ---- */
+static int tablelk;
 
-void __stdio_lock(void)
+void flockfile(FILE *f)
 {
     if (!__threaded) return;
     int me = (int)(long)__self();
-    if (__casi(&sowner, 0, 0) == me) { sdepth++; return; }
-    __lockw(&slock);
-    __casi(&sowner, 0, me);
-    sdepth = 1;
+    if (__casi(&f->lkowner, 0, 0) == me) { f->lkdepth++; return; }
+    __lockw(&f->lk);
+    __casi(&f->lkowner, 0, me);
+    f->lkdepth = 1;
 }
 
-void __stdio_unlock(void)
+int ftrylockfile(FILE *f)
 {
-    if (!__threaded || --sdepth > 0) return;
-    __casi(&sowner, sowner, 0);
-    __unlockw(&slock);
+    if (!__threaded) return 0;
+    int me = (int)(long)__self();
+    if (__casi(&f->lkowner, 0, 0) == me) { f->lkdepth++; return 0; }
+    if (__casi(&f->lk, 0, 1) != 0) return -1;
+    __casi(&f->lkowner, 0, me);
+    f->lkdepth = 1;
+    return 0;
 }
+
+void funlockfile(FILE *f)
+{
+    if (!__threaded || --f->lkdepth > 0) return;
+    __casi(&f->lkowner, f->lkowner, 0);
+    __unlockw(&f->lk);
+}
+
+void __stdio_fork_prepare(void) { if (__threaded) __lockw(&tablelk); }
+void __stdio_fork_parent(void) { if (__threaded) __unlockw(&tablelk); }
 
 /* the first thread: the fast counters go to 0 */
 void __stdio_threaded(void)
@@ -451,14 +485,38 @@ void __stdio_threaded(void)
     for (int i = 0; i < nopen; i++) if (open_files[i]) open_files[i]->rcnt = open_files[i]->wcnt = 0;
 }
 
-/* a child of fork: the parent's thread held the lock, the child is that thread */
-void __stdio_atfork(void) { slock = sowner = sdepth = 0; }
+/* a child of fork: alone, so no stream is anyone's; the table's lock
+ * was the forking thread's */
+static void unlocked(FILE *f) { f->lk = f->lkowner = f->lkdepth = 0; }
+void __stdio_atfork(void)
+{
+    tablelk = 0;
+    unlocked(stdin); unlocked(stdout); unlocked(stderr);
+    for (int i = 0; i < nopen; i++) if (open_files[i]) unlocked(open_files[i]);
+}
 
-#define LOCKED(T, call) { T r_; __stdio_lock(); r_ = call; __stdio_unlock(); return r_; }
-FILE *fdopen(int fd, char *mode) LOCKED(FILE *, fdopen_(fd, mode))
+/* exit's and abort's flush: what waits in the buffers goes out without
+ * taking any lock, so a thread blocked in a read (holding its stream)
+ * cannot hold the exit up */
+void __stdio_exit(void)
+{
+    flushbuf(stdout);
+    flushbuf(stderr);
+    for (int i = 0; i < nopen; i++) if (open_files[i] && has(open_files[i]->flags, F_WMODE)) flushbuf(open_files[i]);
+}
+
+#define LOCKED(T, call) { T r_; flockfile(f); r_ = call; funlockfile(f); return r_; }
+FILE *fdopen(int fd, char *mode) { return fdopen_(fd, mode); }
 FILE *freopen(char *path, char *mode, FILE *f) LOCKED(FILE *, freopen_(path, mode, f))
-int fflush(FILE *f) LOCKED(int, fflush_(f))
-int fclose(FILE *f) LOCKED(int, fclose_(f))
+int fflush(FILE *f) { if (!f) return fflush_(0); LOCKED(int, fflush_(f)) }
+int fclose(FILE *f)
+{
+    flockfile(f);
+    int r = fclose_(f);
+    funlockfile(f);
+    forget(f);
+    return r;
+}
 int fgetc(FILE *f) LOCKED(int, fgetc_(f))
 int ungetc(int c, FILE *f) LOCKED(int, ungetc_(c, f))
 char *fgets(char *s, int n, FILE *f) LOCKED(char *, fgets_(s, n, f))
@@ -468,5 +526,18 @@ size_t fread(void *p, size_t size, size_t n, FILE *f) LOCKED(size_t, fread_(p, s
 size_t fwrite(void *p, size_t size, size_t n, FILE *f) LOCKED(size_t, fwrite_(p, size, n, f))
 int fseek(FILE *f, long off, int whence) LOCKED(int, fseek_(f, off, whence))
 long ftell(FILE *f) LOCKED(long, ftell_(f))
+int fgetpos(FILE *f, fpos_t *pos)
+{
+    long off = ftell(f);
+    if (off < 0) return -1;
+    *pos = off;
+    return 0;
+}
+int fsetpos(FILE *f, const fpos_t *pos) { return fseek(f, *pos, SEEK_SET); }
 long getdelim(char **line, size_t *cap, int delim, FILE *f) LOCKED(long, getdelim_(line, cap, delim, f))
 int setvbuf(FILE *f, char *buf, int mode, size_t size) LOCKED(int, setvbuf_(f, buf, mode, size))
+/* the caller holds the stream (flockfile) */
+int getc_unlocked(FILE *f) { return fgetc_(f); }
+int getchar_unlocked(void) { return fgetc_(stdin); }
+int putc_unlocked(int c, FILE *f) { return fputc_(c, f); }
+int putchar_unlocked(int c) { return fputc_(c, stdout); }

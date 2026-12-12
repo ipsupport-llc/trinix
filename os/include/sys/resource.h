@@ -18,6 +18,9 @@ struct rlimit { long rlim_cur, rlim_max; };
 #define RLIMIT_AS 9
 #define RLIM_NLIMITS 16
 #define RLIM_INFINITY LONG_MAX
+/* nice values, -20..19, per process (docs/OS.md "Priorities"): the
+ * scheduler gives a process with a higher value fewer turns when others
+ * want to run; only root lowers one */
 int getpriority(int which, int who);
 int setpriority(int which, int who, int prio);
 int getrlimit(int res, struct rlimit *r);

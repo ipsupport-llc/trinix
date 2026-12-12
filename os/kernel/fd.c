@@ -4,7 +4,7 @@
  * The table is shared by the threads of a process (struct tgroup). Its
  * first NOFILE0 slots are inside the tgroup, so most processes take no
  * memory for it; a descriptor beyond them moves the table to frames
- * (546 slots a frame: a word for the file, a tryte for FD_CLOEXEC),
+ * (a pointer and a char for FD_CLOEXEC per slot),
  * which grow the same way when needed and go back at exit.
  *
  * A descriptor is valid up to the table's size; the soft limit is
@@ -20,7 +20,7 @@
 #define RLIMIT_CORE_ 4
 #define RLIMIT_NOFILE_ 7
 
-long nr_open = NOFILE_HARD;             /* fs.nr_open: the hard limit's ceiling */
+long nr_open = NR_OPEN_CAP;             /* fs.nr_open: the hard limit's ceiling (root raises up to it) */
 
 void fd_init(struct tgroup *g)
 {
@@ -42,8 +42,9 @@ long fd_room(struct tgroup *g, long fd)
 {
     if (fd < g->nofile) return 0;
     long nf = 1;
-    while (nf * PAGE / 4 <= fd) nf++;
-    long cap = nf * PAGE / 4;
+    long slot = sizeof(struct file *) + sizeof(char);
+    while (nf * PAGE / slot <= fd) nf++;
+    long cap = nf * PAGE / slot;
     char *base = frames_alloc((int)nf);
     if (!base) return -ENOMEM;
     struct file **of = (struct file **)base;
@@ -132,7 +133,7 @@ long sys_rlimit(long res, long nva, long ova)
         if (n[0] < 0 || n[1] < 0 || n[0] > n[1]) return -EINVAL;
         if (res == RLIMIT_CORE_) cur->nocore = n[0] == 0;   /* on or off; the hard limit stays unlimited */
         else {
-            if ((n[1] > g->nofile_max && cur->uid != 0) || n[1] > nr_open) return -EPERM;
+            if ((n[1] > g->nofile_max && (cur->uid != 0 || jailed())) || n[1] > nr_open) return -EPERM;
             g->nofile_cur = n[0];
             g->nofile_max = n[1];
         }

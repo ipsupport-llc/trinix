@@ -8,7 +8,7 @@
 #ifndef TARGET_H
 #define TARGET_H
 
-enum { TGT_TRIVM = 1, TGT_RV64 = 2 };
+enum { TGT_TRIVM = 1, TGT_RV64 = 2, TGT_X86_64 = 3 };
 
 struct target {
     char *name;                 /* --target=NAME, the ARCH.md directory name */
@@ -45,4 +45,5 @@ struct type *tgt_ctype(int ct);
 long tgt_array_size(struct type *elem, long len);
 void tgt_layout(struct type *t);        /* a struct's or union's members and size */
 long tgt_align(struct type *t);         /* binary targets: natural alignment */
+long tgt_va_first(void);                /* __builtin_va_first's frame offset */
 #endif

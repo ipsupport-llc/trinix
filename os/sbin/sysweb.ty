@@ -1,0 +1,326 @@
+"""sysweb - a read-only web page of the machine's state (sysweb(8)).
+
+A FastCGI responder over the fcgi and web modules (/usr/share/tryton):
+one page at / (with CSS, no JavaScript), the same sections as JSON at
+/api and /api/<section>. httpd(8) routes /sys to it. Nothing here
+changes the system: it reads /proc, /etc and service(8)'s output.
+"""
+
+import fcgi
+import os
+import shutil
+import subprocess
+import sys
+import web
+
+ADDR = "unix:/var/run/sysweb.sock"
+LOGFILE = "/var/log/messages"
+LOGLINES = 20
+TOPPROCS = 12
+
+
+def readf(path: str) -> str:
+    """the whole file, "" when it is not there or not readable"""
+    try:
+        return open(path).read()
+    except (OSError, ValueError):
+        return ""
+
+
+def kv(path: str) -> dict[str, str]:
+    """'Name: value' or 'Name:\tvalue' lines of a /proc file"""
+    d: dict[str, str] = {}
+    for line in readf(path).split("\n"):
+        i = line.find(":")
+        if i > 0:
+            d[line[:i].strip()] = line[i + 1:].strip()
+    return d
+
+
+def run(cmd: list[str]) -> str:
+    """a command's stdout, "" on any failure"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.stdout
+    except OSError:
+        return ""
+
+
+def jesc(s: str) -> str:
+    """s as a JSON string's content"""
+    return (s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+             .replace("\r", "\\r").replace("\t", "\\t"))
+
+
+def jkv(d: dict[str, str]) -> str:
+    """a flat dict as a JSON object"""
+    out = "{"
+    first = True
+    for k in d:
+        out += ("" if first else ",") + '"' + jesc(k) + '":"' + jesc(d[k]) + '"'
+        first = False
+    return out + "}"
+
+
+def fmtup(secs: int) -> str:
+    """seconds as '2d 3h 4m 5s'"""
+    d = secs // 86400
+    h = secs // 3600 % 24
+    m = secs // 60 % 60
+    s = secs % 60
+    out = ""
+    if d:
+        out += str(d) + "d "
+    if h or d:
+        out += str(h) + "h "
+    if m or h or d:
+        out += str(m) + "m "
+    return out + str(s) + "s"
+
+
+# ---- the sections: each a dict of strings for the JSON form ----
+
+def sec_system() -> dict[str, str]:
+    d = kv("/etc/hostname")
+    host = readf("/etc/hostname").strip()
+    rel = kv("/usr/lib/os-release")
+    up = readf("/proc/uptime").split()
+    la = readf("/proc/loadavg").split()
+    mem = kv("/proc/meminfo")
+    d["hostname"] = host
+    d["version"] = rel.get("PRETTY_NAME", rel.get("VERSION_ID", "trinix"))
+    d["machine"] = rel.get("TRINIX_MACHINE", "")
+    d["uptime_s"] = up[0].split(".")[0] if up else "0"
+    d["uptime"] = fmtup(int(d["uptime_s"])) if d["uptime_s"].isdigit() else d["uptime_s"]
+    d["load"] = " ".join(la[:3])
+    d["procs"] = la[3] if len(la) > 3 else ""
+    d["mem_total"] = mem.get("MemTotal", "").split()[0] if mem.get("MemTotal", "") else ""
+    d["mem_free"] = mem.get("MemFree", "").split()[0] if mem.get("MemFree", "") else ""
+    d["mem_used"] = mem.get("MemUsed", "").split()[0] if mem.get("MemUsed", "") else ""
+    return d
+
+
+def mounts() -> list[tuple[str, str, str, str, int]]:
+    """(device, mount point, fs, total, used%) from /proc/mounts and
+    shutil.disk_usage; the virtual file systems are skipped"""
+    out: list[tuple[str, str, str, str, int]] = []
+    for line in readf("/proc/mounts").split("\n"):
+        f = line.split()
+        if len(f) < 3 or f[2] in ["proc", "devfs"]:
+            continue
+        try:
+            total, used, free = shutil.disk_usage(f[1])
+        except OSError:
+            continue
+        pct = used * 100 // total if total else 0
+        out.append((f[0], f[1], f[2], str(total), pct))
+    return out
+
+
+def sec_disks() -> dict[str, str]:
+    d: dict[str, str] = {}
+    for dev, mp, fs, total, pct in mounts():
+        d[mp] = dev + " " + fs + " " + total + " " + str(pct) + "%"
+    return d
+
+
+def sec_net() -> dict[str, str]:
+    """ifconfig's blocks: name -> the block as one string"""
+    d: dict[str, str] = {}
+    name = ""
+    for line in run(["ifconfig"]).split("\n"):
+        if line and line[0] != " " and line[0] != "\t":
+            name = line.split(":")[0]
+            d[name] = line.strip()
+        elif name:
+            d[name] += " " + line.strip()
+    return d
+
+
+def procs() -> list[tuple[int, int, str, str, str, int]]:
+    """(cputicks, pid, name, state, uid, trytes) of each process,
+    most-used first"""
+    rows: list[tuple[int, int, str, str, str, int]] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return rows
+    for name in names:
+        if not name.isdigit():
+            continue
+        st = kv("/proc/" + name + "/status")
+        if not st:
+            continue
+        ticks = int(st.get("CpuTicks", "0")) if st.get("CpuTicks", "").isdigit() else 0
+        mem = int(st.get("VmTrytes", "0")) if st.get("VmTrytes", "").isdigit() else 0
+        rows.append((-ticks, int(name), st.get("Name", name),
+                     st.get("State", ""), st.get("Uid", ""), -mem))
+    return sorted(rows)
+
+
+def sec_procs() -> dict[str, str]:
+    d: dict[str, str] = {}
+    for ticks, pid, name, state, uid, mem in procs():
+        d[str(pid)] = name + " " + state + " uid=" + uid + " cpu=" + str(-ticks) + " mem=" + str(-mem)
+    return d
+
+
+def services() -> list[tuple[str, str]]:
+    """(name, 'running as pid N' or 'not running') for each /etc/rc.d script"""
+    out: list[tuple[str, str]] = []
+    try:
+        names = sorted(os.listdir("/etc/rc.d"))
+    except OSError:
+        return out
+    for name in names:
+        if name.startswith("."):
+            continue
+        # what "service NAME status" looks at (rc.subr's pidfile), read
+        # here: a shell for each script made the page take half a minute
+        st = "not running"
+        pid = readf("/var/run/" + name + ".pid").strip()
+        if pid.isdigit() and os.path.exists("/proc/" + pid):
+            st = "running as pid " + pid
+        out.append((name, st))
+    return out
+
+
+def sec_services() -> dict[str, str]:
+    d: dict[str, str] = {}
+    for name, st in services():
+        d[name] = st
+    return d
+
+
+def sec_log() -> dict[str, str]:
+    lines = [l for l in readf(LOGFILE).split("\n") if l]
+    d: dict[str, str] = {}
+    tail = lines[-LOGLINES:]
+    for i in range(len(tail)):
+        d[str(i)] = tail[i]
+    return d
+
+
+SECNAMES = ["system", "disks", "net", "procs", "services", "log"]
+
+
+def section(name: str) -> dict[str, str]:
+    """one section's data (no function values in v1: a name picks it)"""
+    if name == "system":
+        return sec_system()
+    if name == "disks":
+        return sec_disks()
+    if name == "net":
+        return sec_net()
+    if name == "procs":
+        return sec_procs()
+    if name == "services":
+        return sec_services()
+    return sec_log()
+
+
+def api_json(name: str) -> str:
+    """one section's dict as JSON; every section for 'all'"""
+    if name == "all":
+        out = "{"
+        first = True
+        for k in SECNAMES:
+            out += ("" if first else ",") + '"' + k + '":' + jkv(section(k))
+            first = False
+        return out + "}"
+    return jkv(section(name))
+
+
+CSS = ("body{font-family:system-ui,sans-serif;max-width:60em;margin:1em auto;padding:0 .8em;"
+       "color:#222;background:#fafaf8}"
+       "h1{font-size:1.4em}h2{font-size:1.05em;margin:1.4em 0 .3em;border-bottom:1px solid #ccc}"
+       "table{border-collapse:collapse;width:100%;font-size:.9em}"
+       "td,th{padding:.2em .6em .2em 0;text-align:left;vertical-align:top}"
+       "td.num,th.num{text-align:right}"
+       "pre{background:#eee;padding:.6em;overflow:auto;font-size:.8em}"
+       "a{color:#2050a0}")
+
+
+def row(k: str, v: str) -> str:
+    return "<tr><th>" + web.escape(k) + "</th><td>" + web.escape(v) + "</td></tr>\n"
+
+
+def page() -> str:
+    s = sec_system()
+    h = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+         "<title>" + web.escape(s["hostname"]) + " - sysweb</title><style>" + CSS + "</style>"
+         "<h1>" + web.escape(s["hostname"]) + "</h1>"
+         "<p>" + web.escape(s["version"]) + " &middot; up " + web.escape(s["uptime"]) +
+         " &middot; load " + web.escape(s["load"]) + "</p>"
+         "<h2>System</h2><table>" +
+         row("host", s["hostname"]) + row("version", s["version"]) +
+         row("machine", s["machine"]) + row("uptime", s["uptime"]) +
+         row("load", s["load"]) + row("processes", s["procs"]) +
+         row("memory total", s["mem_total"]) + row("memory used", s["mem_used"]) +
+         row("memory free", s["mem_free"]) + "</table>")
+    h += "<h2>Storage</h2><table><tr><th>mount</th><th>device</th><th>fs</th><th class=num>size</th><th class=num>used</th></tr>"
+    for dev, mp, fs, total, pct in mounts():
+        h += ("<tr><td>" + web.escape(mp) + "</td><td>" + web.escape(dev) + "</td><td>" +
+              web.escape(fs) + "</td><td class=num>" + total + "</td><td class=num>" +
+              str(pct) + "%</td></tr>")
+    h += "</table>"
+    h += "<h2>Network</h2><table>"
+    for name, block in sec_net().items():
+        h += "<tr><th>" + web.escape(name) + "</th><td><pre>" + web.escape(block) + "</pre></td></tr>"
+    h += "</table>"
+    h += "<h2>Processes</h2><table><tr><th>pid</th><th>name</th><th>state</th><th class=num>uid</th><th class=num>cpu ticks</th><th class=num>trytes</th></tr>"
+    n = 0
+    for ticks, pid, name, state, uid, mem in procs():
+        if n >= TOPPROCS:
+            break
+        n += 1
+        h += ("<tr><td>" + str(pid) + "</td><td>" + web.escape(name) + "</td><td>" +
+              web.escape(state) + "</td><td class=num>" + uid + "</td><td class=num>" +
+              str(-ticks) + "</td><td class=num>" + str(-mem) + "</td></tr>")
+    h += "</table>"
+    h += "<h2>Services</h2><table>"
+    for name, st in services():
+        h += row(name, st)
+    h += "</table>"
+    h += "<h2>Log</h2><pre>" + web.escape("\n".join(
+        [l for l in readf(LOGFILE).split("\n") if l][-LOGLINES:])) + "</pre>"
+    h += "<p><a href='api'>/sys/api</a>: the same as JSON.</p>"
+    return h
+
+
+def dispatch(name: str) -> None:
+    if name == "index":
+        web.html(page())
+    elif name == "api":
+        web.jsons(api_json("all") + "\n")
+    elif name == "apisec":
+        sec = web.arg("sec")
+        if sec in SECNAMES:
+            web.jsons(api_json(sec) + "\n")
+        else:
+            web.notfound()
+    else:
+        web.notfound()
+
+
+def main() -> int:
+    addr = sys.argv[1] if len(sys.argv) > 1 else ADDR
+    web.route("GET", "/", "index")
+    web.route("GET", "/api", "api")
+    web.route("GET", "/api/<sec>", "apisec")
+    srv = fcgi.listen(addr)
+    while True:
+        c = fcgi.accept(srv)
+        if web.begin(c):
+            try:
+                dispatch(web.dispatch())
+            except Exception as e:
+                web.fail(e)
+            web.finish(c)
+        else:
+            c.close()
+    return 0
+
+
+if __name__ == "__main__":
+    main()

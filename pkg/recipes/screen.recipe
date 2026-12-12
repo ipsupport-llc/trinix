@@ -1,13 +1,20 @@
 # screen: GNU screen (ports/screen, ports/screen/TRINIX.md)
 name = screen
 version = 4.9.1
-revision = 1
+revision = 3
 summary = terminal multiplexer: windows that keep running when you detach
 license = GPL-3.0-or-later
 homepage = https://www.gnu.org/software/screen/
-machines = trivm riscv64
+machines = trivm riscv64 x86_64
 depends =
 file = bin/screen {build}/ports/screen/screen.{x}
 dir = share/screen/utf8encodings ports/screen/utf8encodings riscv64
 link = bin/screen
 link = share/screen riscv64
+file = share/man/man1/screen.md out/man/man1/screen.md
+link = share/man/man1/screen.md
+file = share/licenses/screen ports/screen/COPYING
+link = share/licenses/screen
+# where its Corresponding Source is (GPL-3.0 section 6): made by mkmirror
+source = share/licenses/screen.SOURCE
+link = share/licenses/screen.SOURCE

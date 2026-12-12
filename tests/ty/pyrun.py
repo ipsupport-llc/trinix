@@ -27,6 +27,7 @@ tryton = load("tryton")
 for name in tryton.TERNARY:
     setattr(builtins, name, getattr(tryton, name))
 load("tnn")
+load("term")
 
 NN = "/var/db/nn/"
 real_open = builtins.open
@@ -55,4 +56,9 @@ def nn_open(file, *args, **kw):
 builtins.open = nn_open
 os.path.exists = lambda p: real_exists(nn_path(p))
 sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
+script = os.path.abspath(sys.argv[0])
+sys.path.insert(0, os.path.dirname(script))
+# the system's Tryton modules (os/share/tryton), as /usr/share/tryton
+# has them inside trinix
+sys.path.append(os.path.join(here, "..", "..", "os", "share", "tryton"))
+runpy.run_path(script, run_name="__main__")

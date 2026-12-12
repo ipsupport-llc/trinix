@@ -3,7 +3,8 @@
 #include <stdlib.h>
 
 /* strlen, strcmp, memcpy, memset: os/lib/arch/trivm/string_s.tas on
- * trivm; plain C on other machines */
+ * trivm; memcpy and memset in os/lib/arch/x86_64/memops.tas on
+ * x86-64 (REP MOVSB, REP STOSB); plain C otherwise */
 #ifndef __trivm__
 size_t strlen(const char *s)
 {
@@ -18,6 +19,7 @@ int strcmp(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
+#ifndef __x86_64__
 void *memcpy(void *d, const void *s, size_t n)
 {
     char *p = d;
@@ -32,6 +34,7 @@ void *memset(void *d, int c, size_t n)
     while (n-- > 0) *p++ = (char)c;
     return d;
 }
+#endif
 #endif
 
 /* collation in the C locale, the only one: byte (tryte) order */
@@ -145,5 +148,15 @@ void *memchr(const void *s, int c, size_t n)
 {
     const char *p = s;
     for (; n > 0; n--, p++) if (*p == c) return (void *)p;
+    return 0;
+}
+
+void *memmem(const void *h, size_t hn, const void *n, size_t nn)
+{
+    const char *p = h;
+    if (!nn) return (void *)h;
+    if (nn > hn) return 0;
+    for (size_t i = 0; i + nn <= hn; i++)
+        if (!memcmp(p + i, n, nn)) return (void *)(p + i);
     return 0;
 }

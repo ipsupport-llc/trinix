@@ -6,6 +6,7 @@
 # update (tree A, with a kernel that never comes up) falls back after
 # its tries, and the old base comes back with the old kernel.
 cd "$(dirname "$0")/../.."
+export TRINIX_NO_TRILM=1     # two trees fill the test disk; TriLM (outside them) has no part here
 D=out/test-baseab.img
 O=out/test-baseab
 rm -rf $O

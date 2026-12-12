@@ -15,6 +15,7 @@
 
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
+#define FUTEX_CANCEL 128               /* or'ed into WAIT: a cancellation point (cond_wait, join, sem_wait) */
 #define ETIMEDOUT 110
 
 /* make p leave: it acts on it at its next way through trap() */
@@ -31,8 +32,8 @@ void thread_kill(struct proc *p)
 /* the other threads of the caller's process leave (exit, exec) */
 void group_kill(void)
 {
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *q = &proc[i];
+    for (int i = 0; i < nprocs; i++) {
+        struct proc *q = &PROC_AT(i);
         if (q != cur && q->tg == cur->tg && q->state != P_UNUSED && q->state != P_ZOMBIE) thread_kill(q);
     }
 }
@@ -64,8 +65,8 @@ int threads_alone(void)
  * after a change by one thread the others get the same values */
 void group_sync(struct proc *p)
 {
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *q = &proc[i];
+    for (int i = 0; i < nprocs; i++) {
+        struct proc *q = &PROC_AT(i);
         if (q == p || q->tg != p->tg || q->state == P_UNUSED) continue;
         q->uid = p->uid; q->gid = p->gid; q->ruid = p->ruid; q->rgid = p->rgid;
         q->suid = p->suid; q->sgid = p->sgid; q->umask = p->umask;
@@ -89,17 +90,27 @@ static long thread_create(long pc, long sp, long ctid)
         np->pid = 0;
         return -EFAULT;
     }
+    char *ks = np->kstack;               /* the slot's own: kept */
+    long kc[KCTX_WORDS];
+    kmemcpy((char *)kc, (char *)np->kctx, sizeof kc);
+    int s1 = np->slot1;
     kmemcpy((char *)np, (char *)cur, sizeof(struct proc));
+    np->slot1 = s1;
+    np->kstack = ks;
+    kmemcpy((char *)np->kctx, (char *)kc, sizeof kc);
     np->tid = (int)tid;
     np->ctid = ctid;
     np->state = P_SLEEPING;
     np->killed = np->tkill = np->fwoken = 0;
+    np->cancel = 0;
     np->exitcode = 0;
     np->chan = -1;
-    np->wake = np->alarm_at = np->cputicks = 0;
+    np->wake = np->alarm_at = np->alarm_itv = np->cputicks = 0;
+    np->sus = 0;                         /* the mask itself is inherited */
     np->restart = np->timedout = 0;
     np->atbase = 0;
-    for (int s = 0; s < NSIG; s++) np->sigpend[s] = 0;
+    np->fifo_ip = 0;
+    for (int s = 0; s < NSIG; s++) np->sigpend[s] = np->sigthr[s] = 0;
     arch_thread_frame(np, pc, sp);
     cur->tg->nthreads++;
     np->state = P_RUNNABLE;
@@ -107,19 +118,24 @@ static long thread_create(long pc, long sp, long ctid)
 }
 
 /* the physical address of a user futex word, an int (as on Linux; a
- * word on trivm, 4 bytes on riscv64): the futex key */
+ * word on trivm, 4 bytes on riscv64): the futex key. A page still shared
+ * after a fork (copy-on-write, mem.c) is copied first, as for a write,
+ * so the key is this process's own page and not its parent's or child's;
+ * a copy made later moves the sleepers along (cow_fault). A read-only
+ * page keeps its address. */
 static long futex_key(struct proc *p, long va)
 {
     if (va <= 0 || va % (long)sizeof(int)) return -EINVAL;
-    long pa = va2pa(p, va, 0);
+    long pa = va2pa(p, va, 1);
+    if (pa < 0) pa = va2pa(p, va, 0);
     return pa < 0 ? -EFAULT : pa;
 }
 
 static long futex_wake(long pa, long n)
 {
     long k = 0;
-    for (int i = 0; i < NPROC && k < n; i++) {
-        struct proc *p = &proc[i];
+    for (int i = 0; i < nprocs && k < n; i++) {
+        struct proc *p = &PROC_AT(i);
         if (p->state != P_SLEEPING || p->chan != pa) continue;
         p->state = P_RUNNABLE;
         p->fwoken = 1;
@@ -139,6 +155,7 @@ static long sys_futex(long va, long op, long val, long tmo)
 {
     long pa = futex_key(cur, va);
     if (pa < 0) return pa;
+    op &= ~FUTEX_CANCEL;                 /* trap.c's cancellation check has seen it */
     if (op == FUTEX_WAKE) return futex_wake(pa, val);
     if (op != FUTEX_WAIT) return -EINVAL;
     if (restarted) {                   /* the TRAP again, after a sleep */
@@ -158,6 +175,46 @@ static long sys_futex(long va, long op, long val, long tmo)
     return 0;
 }
 
+/* Cancellation (pthread_cancel, deferred): a request marks the thread
+ * and wakes it if it sleeps; a system call that is a cancellation point
+ * returns ECANCELED at its entry while the mark is there and the thread
+ * has not disabled it (trap.c cancel_point), and on the restart model
+ * that entry comes again after every sleep, so there is no window
+ * between a check and the sleep. A call that is not one (a mutex's
+ * futex wait) sleeps again. libc turns ECANCELED into the exit. */
+static long thread_cancel(int tid)
+{
+    for (int i = 0; i < nprocs; i++) {
+        struct proc *p = &PROC_AT(i);
+        if (p->state == P_UNUSED || p->state == P_ZOMBIE || p->tg != cur->tg || p->tid != tid || p->tkill) continue;
+        p->cancel |= 1;
+        if (p->state == P_SLEEPING && !(p->cancel & 2)) {
+            if (p->chan == -2) arch_sysret(p->tf, -ECANCELED);   /* msleep: its call is over */
+            p->state = P_RUNNABLE;
+            p->wake = 0;
+        }
+        return 0;
+    }
+    return -ESRCH;
+}
+
+/* cur->cancel: 1 asked, 2 disabled, 4 asynchronous.
+ * cancel_ctl(0, 1 or 0): disable or enable, the old state back (1
+ * disabled); cancel_ctl(1, 0): ECANCELED if a request waits and is
+ * enabled (pthread_testcancel); cancel_ctl(2, 1 or 0): asynchronous
+ * (cancelled at any next system call) or deferred */
+static long cancel_ctl(long op, long arg)
+{
+    if (op == 0) {
+        long old = (cur->cancel & 2) != 0;
+        cur->cancel = (cur->cancel & ~2) | (arg ? 2 : 0);
+        return old;
+    }
+    if (op == 1) return (cur->cancel & 3) == 1 ? -ECANCELED : 0;
+    if (op == 2) { cur->cancel = (cur->cancel & ~4) | (arg ? 4 : 0); return 0; }
+    return -EINVAL;
+}
+
 /* guard(va, on): on, the page at va is unmapped (an access faults);
  * off, it is mapped again, zeroed. For thread stacks in the heap. */
 static long sys_guard(long va, long on)
@@ -166,7 +223,6 @@ static long sys_guard(long va, long on)
     if (va % PAGE || va < g->heap_lo || va + PAGE > g->brk) return -EINVAL;
     if (on) {
         uvm_unmap(cur, va, va + PAGE);
-        tlb_shootdown(g);
         return 0;
     }
     return uvm_map_zero(cur, va, va + PAGE) < 0 ? -ENOMEM : 0;
@@ -179,6 +235,8 @@ long sys_thread(long num, long a1, long a2, long a3)
     case 73: return sys_futex(a1, a2, a3, arch_sysarg(cur->tf, 4));
     case 74: return cur->tid;
     case 75: return sys_guard(a1, a2);
+    case 106: return thread_cancel((int)a1);
+    case 107: return cancel_ctl(a1, a2);
     }
     return -ENOSYS;
 }

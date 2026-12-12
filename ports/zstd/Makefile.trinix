@@ -1,0 +1,33 @@
+# zstd 1.6.0, without upstream's configure or makefiles (see TRINIX.md).
+zstd_PROGS = zstd
+zstd_MAN = programs/zstd.1
+zstd_LIBSRC = $(sort $(patsubst ports/zstd/%.c,%.c,$(wildcard ports/zstd/lib/common/*.c ports/zstd/lib/compress/*.c ports/zstd/lib/decompress/*.c)))
+zstd_CLISRC = \
+	programs/fileio.c \
+	programs/fileio_asyncio.c \
+	programs/timefn.c \
+	programs/util.c \
+	programs/zstdcli.c
+
+zstd_DIR = ports/zstd
+zstd_OUT = $(OSO)/ports/zstd
+zstd_INCLUDE = $(foreach d,. lib lib/common lib/compress lib/decompress programs,-I $(zstd_DIR)/$(d))
+zstd_DEFS = \
+	-D XXH_NAMESPACE=ZSTD_ \
+	-D DEBUGLEVEL=0 \
+	-D DYNAMIC_BMI2=0 \
+	-D ZSTD_DISABLE_ASM \
+	-D ZSTD_NO_INTRINSICS \
+	-D ZSTD_NOBENCH \
+	-D ZSTD_NODICT \
+	-D ZSTD_NOTRACE \
+	-D ZSTD_LEGACY_SUPPORT=0
+zstd_CLIOBJ = $(zstd_CLISRC:%.c=$(zstd_OUT)/%.o)
+zstd_HEADERS = $(wildcard $(zstd_DIR)/lib/*.h $(zstd_DIR)/lib/*/*.h $(zstd_DIR)/programs/*.h)
+
+$(addprefix $(zstd_OUT)/,$(zstd_LIBSRC:.c=.tas) $(zstd_CLISRC:.c=.tas)): $(zstd_OUT)/%.tas: $(zstd_DIR)/%.c $(zstd_HEADERS) $(OSHDRS) $(OUT)/trc
+	@mkdir -p $(dir $@)
+	$(TRC) $(zstd_DEFS) $(zstd_INCLUDE) -o $@ $<
+
+$(zstd_OUT)/zstd.$(X): $(zstd_CLIOBJ) $(zstd_OUT)/libport.a $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
+	$(PLINK) $(zstd_CLIOBJ) $(zstd_OUT)/libport.a $(OSO)/lib/libc.a

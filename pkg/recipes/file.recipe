@@ -1,0 +1,19 @@
+# file and libmagic, ports/file (ports/file/TRINIX.md)
+name = file
+version = 5.48
+revision = 1
+summary = determine file types with libmagic and its magic database
+license = BSD-2-Clause AND BSD-3-Clause AND LicenseRef-file-do-what-you-want
+homepage = https://www.darwinsys.com/file/
+machines = trivm riscv64 x86_64
+depends =
+file = bin/file {build}/ports/file/file.{x}
+link = bin/file
+file = share/misc/magic {build}/ports/file/magic
+link = share/misc/magic
+file = share/man/man1/file.md out/man/man1/file.md
+link = share/man/man1/file.md
+file = share/man/man5/magic.md out/man/man5/magic.md
+link = share/man/man5/magic.md
+file = share/licenses/file licenses/file.txt
+link = share/licenses/file

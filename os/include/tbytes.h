@@ -15,6 +15,8 @@
 struct tbstate { unsigned char b[4]; int n; };   /* a sequence cut short */
 
 int tb_encode(long t, unsigned char *b);          /* 1..4 bytes */
+/* 1..4 bytes consumed, 0 for a partial sequence, -1 for an invalid lead */
+int tb_decode(const unsigned char *b, int n, long *t);
 /* trytes from f as up to n bytes (0 at end of file) */
 long tb_read(FILE *f, unsigned char *buf, long n, struct tbstate *s);
 /* bytes to trytes on f; tb_flush ends the stream (a cut sequence is

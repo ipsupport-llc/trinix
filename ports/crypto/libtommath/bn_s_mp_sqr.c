@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_S_MP_SQR_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -21,6 +24,10 @@ mp_err s_mp_sqr(const mp_int *a, mp_int *b)
    t.used = (2 * pa) + 1;
 
    for (ix = 0; ix < pa; ix++) {
+#ifdef MP_TRINIX_X86
+      u = 0;
+      LTM_STEP(t.dp[ix+ix], a->dp[ix], a->dp[ix], t.dp[2*ix], u);
+#else
       /* first calculate the digit at 2*ix */
       /* calculate double precision result */
       r = (mp_word)t.dp[2*ix] +
@@ -31,6 +38,7 @@ mp_err s_mp_sqr(const mp_int *a, mp_int *b)
 
       /* get the carry */
       u           = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
 
       /* left hand side of A[ix] * A[iy] */
       tmpx        = a->dp[ix];
@@ -39,6 +47,12 @@ mp_err s_mp_sqr(const mp_int *a, mp_int *b)
       tmpt        = t.dp + ((2 * ix) + 1);
 
       for (iy = ix + 1; iy < pa; iy++) {
+#ifdef MP_TRINIX_X86
+         /* the product twice, as r + r below */
+         LTM_STEP(*tmpt, tmpx, a->dp[iy], *tmpt, u);
+         LTM_STEP(*tmpt, tmpx, a->dp[iy], *tmpt, u);
+         tmpt++;
+#else
          /* first calculate the product */
          r       = (mp_word)tmpx * (mp_word)a->dp[iy];
 
@@ -52,12 +66,20 @@ mp_err s_mp_sqr(const mp_int *a, mp_int *b)
 
          /* get carry */
          u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
       }
       /* propagate upwards */
       while (u != 0uL) {
+#ifdef MP_TRINIX_X86
+         /* *tmpt is a digit and u under 2^61 + 2: the sum is a word */
+         {  unsigned long s_ = (unsigned long)*tmpt + (unsigned long)u;
+            *tmpt++ = (mp_digit)(s_ & MP_MASK);
+            u       = (mp_digit)(s_ >> MP_DIGIT_BIT); }
+#else
          r       = (mp_word)*tmpt + (mp_word)u;
          *tmpt++ = (mp_digit)(r & (mp_word)MP_MASK);
          u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
       }
    }
 

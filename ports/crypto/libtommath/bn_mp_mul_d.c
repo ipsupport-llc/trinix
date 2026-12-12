@@ -1,4 +1,7 @@
 #include "tommath_private.h"
+#ifdef MP_TRINIX_X86
+#include "tommath_x86.h"
+#endif
 #ifdef BN_MP_MUL_D_C
 /* LibTomMath, multiple-precision integer library -- Tom St Denis */
 /* SPDX-License-Identifier: Unlicense */
@@ -35,6 +38,10 @@ mp_err mp_mul_d(const mp_int *a, mp_digit b, mp_int *c)
 
    /* compute columns */
    for (ix = 0; ix < a->used; ix++) {
+#ifdef MP_TRINIX_X86
+      LTM_STEP(*tmpc, *tmpa, b, 0, u);
+      tmpa++; tmpc++;
+#else
       /* compute product and carry sum for this term */
       r       = (mp_word)u + ((mp_word)*tmpa++ * (mp_word)b);
 
@@ -43,6 +50,7 @@ mp_err mp_mul_d(const mp_int *a, mp_digit b, mp_int *c)
 
       /* send carry into next iteration */
       u       = (mp_digit)(r >> (mp_word)MP_DIGIT_BIT);
+#endif
    }
 
    /* store final carry [if any] and increment ix offset  */

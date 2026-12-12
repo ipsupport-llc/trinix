@@ -1,0 +1,3706 @@
+"""agent: a coding agent for OpenAI-compatible endpoints (see agent(1))."""
+import os
+import sys
+import socket
+import ssl
+import subprocess
+import shutil
+import json
+import tryton
+import term
+import time
+TIMEOUT = 600               # seconds a read of the answer may wait
+ROUNDS = 100                # tool rounds for one task, by default (0: no limit)
+CLIP = 12000                # characters of a tool's output the model gets
+SHOW = 12                   # lines of it shown on the terminal
+READ = 200                  # lines read gives at a time
+LINE = 500                  # characters of a line read gives
+KEEP = 4                    # the last messages fit() leaves whole
+DROPPED = "[the output was dropped to save context]"
+queued_input: list[str] = []    # lines entered while a turn works
+working = False                 # a turn is between its request and the prompt
+speed_note = ""                 # "12 tok/s", "~12 tok/s" for an estimate while streaming
+GOAL_DONE = "GOAL DONE"         # the line a model ends with when the goal is reached
+GOAL_ROUNDS = 10                # automatic goal continuations in one task, by default
+goal = ""                       # the standing goal of this session, or none
+goal_rounds = GOAL_ROUNDS       # its continuation limit (a profile setting)
+last_content = ""               # the newest answer's text, for the goal check
+last_command = ""               # the newest sh command, whole, for /cmd
+task_tokens = 0                 # answer tokens of this task, for its summary
+shown_any = False               # the transcript holds a line already
+last_role = ""                  # the role of the last line shown
+live_sep_done = False           # plain streaming put its blank line already
+thinking_mode = "fold"          # show, fold or hide; the profile can set it
+think_texts: list[str] = []      # every thinking block, whole
+think_states: list[int] = []     # 0 hidden, 1 folded, 2 whole on screen
+think_starts: list[int] = []     # where each block starts in tlines
+think_ends: list[int] = []       # and where it ends (exclusive)
+think_current = -1               # the streaming block, or none
+plain_think_start = True         # plain output is at a thinking line's start
+md_in_code = False               # the markdown renderer is in a fenced block
+live_start = -1                  # tlines index of the streaming answer, or none
+live_raw = ""                    # its raw text so far (re-rendered as it grows)
+plain_live = ""                  # plain mode's unprinted partial answer line
+wait_started = 0                 # monotonic_ms this turn's request began
+HEX = "0123456789abcdef"
+TOOLS = ('[{"type":"function","function":{"name":"sh","description":'
+         '"Run one command line with /bin/sh (POSIX sh, not bash) in the working directory. Standard input '
+         'is empty, so nothing interactive works (no vi, no pagers, no prompts), and a command that does not '
+         'end in 120 seconds (or the timeout argument, in seconds) is killed with its process group and the '
+         'result says so: run servers in the background with their output to a file. The output (stdout and '
+         'stderr together, long output cut in the middle) and the exit status come back.",'
+         '"parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}},'
+         '{"type":"function","function":{"name":"write","description":'
+         '"Write a whole file, making its directory when it is missing. For new files and for small files '
+         'you rewrite completely; change an existing file with edit.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"file_path":{"type":"string"},"content":{"type":"string"}},'
+         '"required":["path","content"]}}},'
+         '{"type":"function","function":{"name":"read","description":'
+         '"Read a text file with line numbers: limit lines (default 200) from line offset (default 1). The '
+         'last line says where the rest begins. Read a file before you edit it.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"file_path":{"type":"string"},"offset":{"type":"integer"},'
+         '"limit":{"type":"integer"}},"required":["path"]}}},'
+         '{"type":"function","function":{"name":"edit","description":'
+         '"Replace one exact text in a file. old must occur exactly once: copy it from read without the line '
+         'numbers and the tab after them, with enough of the lines around it to be unique; new replaces it.",'
+         '"parameters":{"type":"object","properties":{"path":{"type":"string"},"file_path":{"type":"string"},"old":{"type":"string"},'
+         '"old_string":{"type":"string"},"new":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old","new"]}}}]')
+INSTRUCTIONS = """You are a coding agent. You work inside trinix, a small Unix-like operating system \
+that runs on trivm, a balanced-ternary machine, or on riscv64 (uname -m says which). The \
+working directory is {cwd}; relative paths are taken from there.
+
+The system's guide for programmers is /usr/share/doc/AGENTS.md. Read it before writing code.
+
+Tools:
+- sh runs one command line with /bin/sh (POSIX sh, not bash). Its input is empty: nothing \
+interactive works (no vi, no pagers, no questions). A command gets 120 seconds by default; \
+past that it and its process group are killed and the result says so (give a longer \
+timeout, in seconds, for a slow build), so run a server in the background with its output \
+to a file. Long output is cut in the middle.
+- read shows a file with line numbers, 200 lines at a time; offset goes on from there.
+- write writes a whole file: for new files, or small ones you rewrite completely.
+- edit replaces one exact text that occurs once in the file. Read the file first and copy \
+old from it without the line numbers, with enough lines around it to be unique. Use edit, \
+not write, to change an existing file.
+
+The system: cc builds C (cc -o prog prog.c), make runs Makefiles, ty compiles and runs \
+Tryton, a statically typed subset of Python 3 (ty prog.ty; man ty says what it takes), \
+and man NAME documents a command. There are ls, cat, grep, find, sed, sort, uniq, wc, \
+head, tail, cut, tr, xargs, tar, diff and awk. There is no bash, python or curl \
+(wget fetches a URL). Git is a package. pkg search lists packages and pkg install NAME installs one.
+
+How to work: look first (ls, grep, read), make small changes, build and run what you \
+changed to check it, and fix what fails. Do not stop to ask; when the task is done, say \
+in a few lines what you did and how to use it."""
+
+class BadJSON(Exception): pass
+class Failed(Exception): pass               # the endpoint said no: the task ends
+# All terminal state and widgets belong to term; agent supplies the content.
+def look(role: str) -> str:
+    """a role's style in the theme: dark is for light text on a dark
+    terminal, light for dark text on a light one; model text and tool
+    output keep the terminal's own colors"""
+    dark = theme == "dark"
+    if role == "you": return term.style(6 if dark else 4, -1, True)
+    if role == "tool": return term.style(3 if dark else 5, -1, False)
+    if role == "minus": return term.style(1, -1, False)
+    if role == "plus": return term.style(2, -1, False)
+    if role == "note": return term.style(5 if dark else 4, -1, False)
+    if role == "thinking": return term.style(4 if dark else 5, -1, False)
+    if role == "error": return term.style(1, -1, True)
+    if role == "heading": return term.style(-1, -1, True)
+    if role == "code": return term.style(6 if dark else 4, -1, False)
+    return ""
+
+def fmt_size(n: int) -> str:
+    """a token count for the status line: 1000000 as 1M, 128000 as
+    128K, 32768 as 32K, anything smaller as itself"""
+    if n >= 1000000:
+        whole = n // 1000000
+        tenth = (n % 1000000) // 100000
+        return str(whole) + "M" if tenth == 0 else str(whole) + "." + str(tenth) + "M"
+    if n >= 1000:
+        if n % 1000 == 0: return str(n // 1000) + "K"
+        if n % 1024 == 0: return str(n // 1024) + "K"
+        return str((n + 500) // 1000) + "K"
+    return str(n)
+
+def cut_line(s: str, width: int) -> str:
+    """s cut to one line of width columns, ending in ... when cut"""
+    if width < 8:
+        width = 8
+    if len(s) <= width:
+        return s
+    return s[:width - 3] + "..."
+
+def display_width() -> int:
+    """columns a header line may take: the screen's, or plain's"""
+    if tui:
+        return max(20, term.size()[1] - 1)
+    return plain_width()
+
+last_draw = 0                   # monotonic_ms of the last frame
+draw_dirty = False              # streamed text a throttled frame has not shown yet
+
+def draw() -> None:
+    global last_draw, draw_dirty
+    last_draw = tryton.monotonic_ms()
+    draw_dirty = False
+    size = term.size()
+    h, w = max(1, size[0] - 2), max(1, size[1] - 1)
+    screen = term.paint(tlines, tstyles, w, h, scroll)
+    pct = estimate() * 100 // context if context > 0 else 0
+    shown_state = state
+    if working:
+        secs = max(0, tryton.monotonic_ms() - wait_started) // 1000 if wait_started else 0
+        spin = "|/-\\"[tryton.monotonic_ms() // 250 % 4]
+        doing = state if state.startswith("tool") else "receiving" if stream_started else "thinking"
+        shown_state = f"{spin} {doing} {secs}s"
+    # a fixed order, no empty fields: profile, model, context,
+    # goal, state, Esc, speed; the goal is cut to the room that is
+    # left, and left out when there is none
+    head: list[str] = []
+    if w >= 60 and profile_name:
+        head.append(profile_name)
+    head.append(model)
+    head.append(f"{pct}% of {fmt_size(context)}" if w >= 60 else f"{pct}%")
+    tail: list[str] = []
+    if shown_state:
+        tail.append(shown_state)
+    if working:
+        tail.append("Esc stops")
+    if speed_note:
+        tail.append(speed_note)
+    info = " | ".join(head + tail)
+    if goal:
+        room = w - len(info) - 3
+        if room >= 10:
+            info = " | ".join(head + [cut_line("goal: " + goal, room)] + tail)
+    screen += term.move(h, 0) + term.inverse() + term.status(info, w) + term.style(-1, -1, False)
+    p = input_prompt()
+    screen += term.move(h + 1, 0) + (term.status(question, w) if question else p + term.editor(max(1, w - len(p))))
+    term.frame(screen)
+
+def draw_soon(newline: bool) -> None:
+    """a frame for streamed text, throttled: at most one per 50 ms,
+    plus one whenever a piece ends a line. A skipped frame is marked
+    dirty and flushed by the receive loop, so a pause in the stream
+    still shows what arrived; whoever ends the stream draws the rest."""
+    global draw_dirty
+    if newline or tryton.monotonic_ms() - last_draw >= 50:
+        draw()
+    else:
+        draw_dirty = True
+
+def input_prompt() -> str:
+    """the input line's prompt: "> ", or "3> " for a text of three
+    lines (pasted, or with Alt-Enter), its newlines shown as marks"""
+    n = term.text().count("\n")
+    return f"{n + 1}> " if n else "> "
+
+def draw_input() -> None:
+    """only the input line: what a key typed into it changes; while a
+    paste comes in, nothing (one frame when it ends, not one a key)"""
+    if term.pasting():
+        return
+    size = term.size()
+    h, w = max(1, size[0] - 2), max(1, size[1] - 1)
+    p = input_prompt()
+    term.frame(term.move(h + 1, 0) + p + term.editor(max(1, w - len(p))))
+
+
+def save_typed_history() -> None:
+    try:
+        save_history()
+    except (OSError, ValueError) as e:
+        say(f"agent: cannot save history: {e}", "error")
+
+def busy_key(k: str) -> None:
+    """one key while a request or tool works: editing stays live, Enter
+    queues its line, and both interrupt keys stop the turn"""
+    if not k:
+        return
+    if k == "CTRL-C" or k == "ESCAPE":
+        raise KeyboardInterrupt
+    if k == "PGUP" or k == "PGDN" or k == "RESIZE":
+        ui_event(k)
+        return
+    if k == "TAB" and not term.pasting():
+        complete_input()
+        draw()
+        return
+    action = term.line(k)
+    if action == "submit":
+        line = term.text().strip()
+        term.line("RESET")
+        if line:
+            queued_input.append(line)
+            save_typed_history()
+            say("Queued: " + line, "you")
+        else:
+            draw_input()
+    elif k:
+        draw_input()
+
+def work_input() -> None:
+    """consume the keys already typed while work blocks elsewhere"""
+    if not tui:
+        return
+    k = term.key(0)
+    while k:
+        busy_key(k)
+        k = term.key(0)
+
+def redact(s: str) -> str:
+    secrets = [key, stored_key]
+    for name in profile_names(config_doc):
+        secret = prof_value(config_doc, name, "key")
+        if secret:
+            secrets.append(secret)
+    for secret in secrets:
+        if len(secret) >= 8:
+            # shorter keys ("k", "test", "none" on local servers) occur
+            # inside ordinary words: redacting them mangles the text
+            forms: list[str] = []
+            for depth in range(5):
+                forms.append(secret)
+                secret = jstr(secret)[1:-1]
+            for form in forms[::-1]:
+                s = s.replace(form, "[redacted]")
+    return s
+
+def plain_width() -> int:
+    """columns for plain output: $COLUMNS when set, else the
+    terminal's, always one short so nothing touches the edge"""
+    cols = os.environ.get("COLUMNS", "")
+    if isnum(cols) and int(cols) >= 20:
+        return int(cols) - 1
+    return max(20, term.size()[1] - 1)
+
+def wrap_one(line: str, width: int) -> list[str]:
+    """one physical line wrapped by words to width columns (a code
+    point is a column, as term counts: Cyrillic is one, and a
+    [U+...] name counts as written). A word longer than the room is
+    split; wrapped rows keep the line's indent where it fits."""
+    if width < 8:
+        width = 8
+    if len(line) <= width:
+        return [line]
+    indent = ""
+    while len(indent) < len(line) and line[len(indent)] == " ":
+        indent += " "
+    if len(indent) > width // 3:
+        indent = indent[:width // 3]
+    rows: list[str] = []
+    cur = indent
+    for word in line.split(" "):
+        if word == "":
+            continue
+        while len(word) > width - len(indent):
+            room = width - len(cur)
+            if room > 0:
+                rows.append(cur + word[:room])
+                word = word[room:]
+            else:
+                rows.append(cur)
+            cur = indent
+        if cur == indent:
+            cur = indent + word
+        elif len(cur) + 1 + len(word) <= width:
+            cur += " " + word
+        else:
+            rows.append(cur)
+            cur = indent + word
+    if cur != indent or not rows:
+        rows.append(cur)
+    return rows
+
+def md_inline(s: str) -> str:
+    """inline markdown as plain text: bold and code markers off
+    (a line carries one style here, so a part of it cannot be
+    picked out; headings and code blocks carry their own)"""
+    return s.replace("**", "").replace("__", "").replace("`", "")
+
+def render_line(line: str) -> tuple[str, str]:
+    """one markdown line as (text, role): role "skip" drops it (a
+    closing fence); a fence opens as a labelled code block, its
+    lines indented in the code role with no markers left"""
+    global md_in_code
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        if md_in_code:
+            md_in_code = False
+            return "", "skip"
+        md_in_code = True
+        lang = stripped[3:].strip()
+        return "  code" + (": " + lang if lang else ""), "code"
+    if md_in_code:
+        return "  " + line, "code"
+    hashes = 0
+    while hashes < len(line) and line[hashes] == "#":
+        hashes += 1
+    if 1 <= hashes and hashes <= 6 and hashes < len(line) and line[hashes] == " ":
+        return md_inline(line[hashes + 1:].strip()), "heading"
+    if stripped.startswith("- ") or stripped.startswith("* "):
+        return "  - " + md_inline(stripped[2:]), "model"
+    digits = 0
+    while digits < len(stripped) and isnum(stripped[digits]):
+        digits += 1
+    if digits > 0 and digits + 1 < len(stripped) and stripped[digits] == "." and stripped[digits + 1] == " ":
+        return "  " + stripped[:digits] + ". " + md_inline(stripped[digits + 2:]), "model"
+    if stripped.startswith("> "):
+        return "  " + md_inline(stripped[2:]), "model"
+    return md_inline(line), "model"
+
+def render_block(s: str) -> tuple[list[str], list[str]]:
+    """markdown text as display lines with a role each"""
+    global md_in_code
+    md_in_code = False
+    lines: list[str] = []
+    roles: list[str] = []
+    for line in s.split("\n"):
+        shown, role = render_line(line)
+        if role != "skip":
+            lines.append(shown)
+            roles.append(role)
+    return lines, roles
+
+def say(s: str, role: str) -> None:
+    """a line for the user; role (you, tool, out, minus, plus, model, note,
+    error) picks its style in the full-screen mode. A blank line
+    parts a user line, a model answer and a tool call from what
+    went before, so rounds do not run together."""
+    global scroll, shown_any, last_role
+    s = redact(s)
+    if role == "model":
+        lines, roles = render_block(s)
+    else:
+        lines = s.split("\n")
+        roles = []
+        for line in lines:
+            roles.append(role)
+    sep = (shown_any and s.strip() != "" and last_role != "" and last_role != role
+           and (role == "model" or role == "tool" or role == "you"))
+    if tui:
+        if sep and tlines and tlines[-1] != "":
+            tlines.append("")
+            troles.append("note")
+            tstyles.append(look("note"))
+        for i in range(len(lines)):
+            tlines.append(lines[i])
+            troles.append(roles[i])
+            tstyles.append(look(roles[i]))
+        scroll = 0
+        if not batch:
+            draw()
+    else:
+        if sep:
+            print("")
+        width = plain_width()
+        for line in lines:
+            for row in wrap_one(line, width):
+                print(row)
+    if s.strip() != "":
+        shown_any = True
+        last_role = role
+
+def ui_event(k: str) -> None:
+    global scroll
+    if k == "CTRL-C": raise KeyboardInterrupt
+    if k == "PGUP":
+        scroll += max(1, term.size()[0] - 2)
+    elif k == "PGDN":
+        scroll = max(0, scroll - max(1, term.size()[0] - 2))
+    if k:
+        draw()
+
+def confirm(q: str) -> str:
+    global question, state
+    question, state = q, "confirmation"
+    try:
+        while True:
+            draw()
+            k = term.key(-1)
+            if k == "CTRL-C" or k == "ESCAPE": raise KeyboardInterrupt
+            if k == "CTRL-D" or k == "EOF": raise EOFError
+            a = term.answer(k)
+            if a: return a
+            ui_event(k)
+    finally:
+        question, state = "", "working"
+
+# ---- JSON out ----
+
+def jstr(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+# ---- JSON in: (path, value) pairs, as serve.ty ----
+
+def ws(b: bytes, i: int) -> int:
+    while i < len(b) and (b[i] == 32 or b[i] == 10 or b[i] == 13 or b[i] == 9):
+        i += 1
+    return i
+
+def expect(b: bytes, i: int, c: int, what: str) -> int:
+    i = ws(b, i)
+    if i >= len(b) or b[i] != c: raise BadJSON(f"expected {what} at byte {i}")
+    return i + 1
+
+replaced_count = 0              # characters putcp had to write as '?'
+replaced_at: dict[str, int] = {}   # ... per JSON path, for the last parse()
+
+def putcp(out: list[int], cp: int) -> None:
+    """code point cp as UTF-8; past what a Tryton str can hold (9841)
+    it is written as its name, [U+1F642], so screen, log and model
+    see which character it was instead of a bare '?'. Text that is
+    executed or written to a file turns the name back into '?' (see
+    file_text), and the count still feeds the write/edit warning."""
+    global replaced_count
+    if cp > 9841:
+        replaced_count += 1
+        hexs = ""
+        v = cp
+        while v > 0:
+            hexs = "0123456789ABCDEF"[v % 16] + hexs
+            v //= 16
+        while len(hexs) < 4:
+            hexs = "0" + hexs
+        for byte in ("[U+" + hexs + "]").encode():
+            out.append(byte)
+    elif cp <= 0:
+        replaced_count += 1
+        out.append(63)
+    elif cp < 128:
+        out.append(cp)
+    elif cp < 2048:
+        out += [192 + cp // 64, 128 + cp % 64]
+    else:
+        out += [224 + cp // 4096, 128 + cp // 64 % 64, 128 + cp % 64]
+
+def utf8char(b: bytes, i: int, out: list[int]) -> int:
+    c = b[i]
+    k = 1 if 194 <= c < 224 else 2 if 224 <= c < 240 else 3 if 240 <= c < 245 else 0
+    if c < 128 or k == 0:
+        putcp(out, c if c < 128 else 63)
+        return i + 1
+    cp = c % (64 // 2 ** k)
+    for j in range(k):
+        i += 1
+        if i >= len(b) or b[i] < 128 or b[i] >= 192:
+            out.append(63)
+            return i
+        cp = cp * 64 + b[i] - 128
+    putcp(out, 0 if k == 2 and cp < 2048 else cp)
+    return i + 1
+
+def text(b: bytes) -> str:
+    out: list[int] = []
+    i = 0
+    while i < len(b):
+        i = utf8char(b, i, out)
+    return bytes(out).decode()
+
+def file_text(s: str) -> str:
+    """s for a file or a command: a [U+XXXX] name putcp wrote for a
+    character past 9841 becomes '?' again, as before; only a call
+    whose arguments actually lost characters is passed through here,
+    so a literal [U+1F600] the model typed as plain ASCII stays"""
+    out = ""
+    i = 0
+    while i < len(s):
+        if s[i:i + 3] == "[U+":
+            j = s.find("]", i + 3)
+            if j > i + 6 and j - i <= 10:
+                v = 0
+                ok = True
+                for ch in s[i + 3:j]:
+                    n = "0123456789ABCDEF".find(ch)
+                    if n < 0:
+                        ok = False
+                        break
+                    v = v * 16 + n
+                if ok and v > 9841:
+                    out += "?"
+                    i = j + 1
+                    continue
+        out += s[i]
+        i += 1
+    return out
+
+def hex4(b: bytes, i: int) -> int:
+    v = 0
+    for j in range(4):
+        d = HEX.find(alower(b[i + j:i + j + 1].decode())) if i + j < len(b) else -1
+        if d < 0: raise BadJSON("a bad \\u escape")
+        v = v * 16 + d
+    return v
+
+def jstring(b: bytes, i: int) -> tuple[str, int]:
+    i = expect(b, i, 34, "a string")
+    out: list[int] = []
+    while True:
+        if i >= len(b): raise BadJSON("a string does not end")
+        c = b[i]
+        if c == 34: return bytes(out).decode(), i + 1
+        if c != 92:
+            i = utf8char(b, i, out)
+            continue
+        e = b[i + 1:i + 2]
+        i += 2
+        if e == b"u":
+            cp = hex4(b, i)
+            i += 4
+            if 55296 <= cp < 56320 and b[i:i + 2] == b"\\u" and 56320 <= hex4(b, i + 2) < 57344:
+                lo = hex4(b, i + 2)
+                i += 6
+                cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)   # the pair's own code point, for its [U+...] name
+            putcp(out, cp)
+        elif e == b"n":
+            out.append(10)
+        elif e == b"t":
+            out.append(9)
+        elif e == b"r":
+            out.append(13)
+        elif e == b"b":
+            out.append(8)
+        elif e == b"f":
+            out.append(12)
+        elif e == b'"' or e == b"\\" or e == b"/":
+            out.append(e[0])
+        else:
+            raise BadJSON("a bad escape")
+
+def flat(b: bytes, i: int, path: str, depth: int, d: dict[str, str]) -> int:
+    """the value at b[i] into d: key "a.0.b", value kind + text (s a
+    string, n a number as written, w true, false or null); the next i"""
+    i = ws(b, i)
+    c = b[i] if i < len(b) else 0
+    if c == 123 or c == 91:                     # an object or an array
+        if depth > 30: raise BadJSON("nested too deep")
+        i += 1
+        n = 0
+        while True:
+            i = ws(b, i)
+            if i < len(b) and b[i] == c + 2:    # } or ]
+                if path:
+                    d[path] = ("a" if c == 91 else "o") + str(n)      # an object or array of n
+                return i + 1
+            if n > 0:
+                i = expect(b, i, 44, "','")
+            k = str(n)
+            if c == 123:
+                k, i = jstring(b, i)
+                i = expect(b, i, 58, "':'")
+            i = flat(b, i, path + "." + k if path else k, depth + 1, d)
+            n += 1
+    if c == 34:
+        before = replaced_count
+        s, i = jstring(b, i)
+        if replaced_count > before:
+            replaced_at[path] = replaced_at.get(path, 0) + replaced_count - before
+        d[path] = "s" + s
+        return i
+    for w in ["true", "false", "null"]:
+        if b[i:i + len(w)] == w.encode():
+            d[path] = "w" + w
+            return i + len(w)
+    at = i
+    while i < len(b) and b[i:i + 1] in b"0123456789+-.eE":
+        i += 1
+    if i == at: raise BadJSON(f"expected a value at byte {i}")
+    d[path] = "n" + b[at:i].decode()
+    return i
+
+def parse(b: bytes) -> dict[str, str]:
+    global replaced_at
+    replaced_at = {}
+    d: dict[str, str] = {}
+    i = ws(b, flat(b, 0, "", 0, d))
+    if i < len(b): raise BadJSON(f"extra data at byte {i}")
+    return d
+
+def sval(d: dict[str, str], k: str) -> str:
+    """the string at k, or "" (absent, null, or not a string)"""
+    v = d.get(k, "")
+    return v[1:] if v.startswith("s") else ""
+
+def ival(d: dict[str, str], k: str, default: int) -> int:
+    """the whole number at k (written as a number or as a string), or default"""
+    v = d.get(k, "")
+    t = v[1:]
+    if (v.startswith("n") or v.startswith("s")) and isnum(t): return int(t)
+    return default
+
+def args_text(d: dict[str, str], k: str) -> str:
+    """a tool call's arguments at k: a JSON string as sent, or an object
+    some servers normalise the string into, re-serialised"""
+    s = sval(d, k)
+    if s:
+        return s
+    if d.get(k, "").startswith("o"):
+        return unflat(d, k)
+    return ""
+
+def content_text(d: dict[str, str], k: str) -> str:
+    """content at k: a string, or an array of parts each with its text
+    (some servers send the array form even for plain text answers)"""
+    s = sval(d, k)
+    if s:
+        return s
+    v = d.get(k, "")
+    if v.startswith("a"):
+        out = ""
+        for n in range(int(v[1:])):
+            out += sval(d, k + "." + str(n) + ".text")
+        return out
+    return ""
+
+# ---- HTTP, streamed when the endpoint sends events ----
+
+
+def split_url(url: str) -> tuple[bool, str, int, str]:
+    """https?://host[:port][/prefix] as (tls, host, port, prefix)"""
+    tls = url.startswith("https://")
+    if not tls and not url.startswith("http://"): raise Failed(f"{url}: not an http:// or https:// URL")
+    rest = url[8:] if tls else url[7:]
+    slash = rest.find("/")
+    hostport = rest if slash < 0 else rest[:slash]
+    prefix = "" if slash < 0 else rest[slash:]
+    while prefix.endswith("/"):
+        prefix = prefix[:len(prefix) - 1]
+    port = 443 if tls else 80
+    colon = hostport.find(":")
+    host = hostport
+    if colon >= 0:
+        host = hostport[:colon]
+        if not isnum(hostport[colon + 1:]): raise Failed(f"{url}: a bad port")
+        port = int(hostport[colon + 1:])
+    return tls, host, port, prefix
+
+def hexnum(s: str) -> int:
+    v = 0
+    t = alower(s.split(";")[0].strip())
+    if t == "": raise Failed("a bad chunk size in the answer")
+    for c in t:
+        n = HEX.find(c)
+        if n < 0: raise Failed("a bad chunk size in the answer")
+        v = v * 16 + n
+    return v
+
+http_raw = b""
+http_parts: list[bytes] = []
+http_head = False
+http_code = 0
+http_length = -1
+http_chunked = False
+http_chunk_left = 0
+http_chunk_crlf = 0
+http_body_seen = 0
+http_done = False
+http_retry_after = -1           # the head's Retry-After seconds, -1 for none
+http_sse = False
+sse_pending = b""
+streamed_answer = False
+stream_failed = ""
+stream_final = ""
+stream_finish = ""              # the final chunk's finish_reason, if any
+stream_done = False             # a final chunk or [DONE] was seen
+stream_content = ""
+stream_thinking = ""
+stream_usage_completion = 0
+stream_usage_prompt = 0
+stream_ids: list[str] = []
+stream_names: list[str] = []
+stream_args: list[str] = []
+stream_replaced: list[int] = []     # '?' replacements in each streamed call's arguments
+stream_content_replaced = 0         # ... and in the streamed answer text
+stream_final_replaced: dict[str, int] = {}   # ... per path in a Responses final object
+stream_started = 0
+stream_elapsed = 0
+http_started = 0
+answer_open = False
+thinking_open = False
+last_rate = -1
+
+def hreset() -> None:
+    global http_raw, http_parts, http_head, http_code, http_length, http_chunked, http_chunk_left, http_chunk_crlf
+    global http_body_seen, http_done, http_retry_after, http_sse, sse_pending, streamed_answer, stream_failed, stream_final, stream_finish, stream_done
+    global stream_content, stream_thinking, stream_usage_completion, stream_usage_prompt, stream_ids, stream_names, stream_args, stream_replaced, stream_content_replaced, stream_final_replaced
+    global stream_started, stream_elapsed, http_started, answer_open, thinking_open, speed_note, last_rate, plain_think_start, md_in_code, live_start, live_raw, plain_live
+    http_raw = b""
+    http_parts = []
+    http_head = False
+    http_code = 0
+    http_length = -1
+    http_chunked = False
+    http_chunk_left = 0
+    http_chunk_crlf = 0
+    http_body_seen = 0
+    http_done = False
+    http_retry_after = -1
+    http_sse = False
+    sse_pending = b""
+    streamed_answer = False
+    stream_failed = ""
+    stream_final = ""
+    stream_finish = ""
+    stream_done = False
+    stream_content = ""
+    stream_thinking = ""
+    stream_usage_completion = 0
+    stream_usage_prompt = 0
+    stream_ids = []
+    stream_names = []
+    stream_args = []
+    stream_replaced = []
+    stream_content_replaced = 0
+    stream_final_replaced = {}
+    stream_started = 0
+    stream_elapsed = 0
+    http_started = tryton.monotonic_ms()
+    answer_open = False
+    thinking_open = False
+    speed_note = ""
+    last_rate = -1
+    plain_think_start = True
+    md_in_code = False
+    live_start = -1
+    live_raw = ""
+    plain_live = ""
+
+def parse_head(head: bytes) -> None:
+    """the status and the body-framing fields of a response head"""
+    global http_head, http_code, http_length, http_chunked, http_sse, http_done, http_retry_after
+    lines = head.decode("ascii").split("\r\n")
+    words = lines[0].split()
+    if len(words) < 2 or not isnum(words[1]):
+        raise Failed(f"not an HTTP answer: {lines[0]}")
+    http_code = int(words[1])
+    ctype = ""
+    for h in lines[1:]:
+        low = alower(h)
+        if low.startswith("content-length:"):
+            t = h[15:].strip()
+            if isnum(t):
+                http_length = int(t)
+        elif low.replace(" ", "") == "transfer-encoding:chunked":
+            http_chunked = True
+        elif low.startswith("content-type:"):
+            ctype = low
+        elif low.startswith("retry-after:"):
+            t = h[12:].strip()
+            if isnum(t):
+                http_retry_after = int(t)
+    http_sse = "text/event-stream" in ctype
+    http_head = True
+    if http_length == 0 and not http_chunked:
+        http_done = True
+
+def stream_rate() -> None:
+    """the streaming rate in the status line; ~ marks an estimate from text"""
+    global speed_note, last_rate
+    if not stream_started:
+        return
+    elapsed = max(1, tryton.monotonic_ms() - stream_started)
+    estimated = stream_usage_completion == 0
+    tokens = (len(stream_content) + len(stream_thinking) + 2) // 3 if estimated else stream_usage_completion
+    if tokens == 0:
+        return
+    rate = tokens * 1000 // elapsed
+    if rate == last_rate:
+        return
+    last_rate = rate
+    speed_note = ("~" if estimated else "") + str(tokens) + " tok, " + str(rate) + " tok/s"
+    if tui:
+        draw_soon(False)
+
+def plain_emit(line: str) -> None:
+    """one completed plain answer line: rendered, wrapped, printed"""
+    global shown_any, last_role, live_sep_done
+    shown, role = render_line(line)
+    if role == "skip":
+        return
+    if not live_sep_done:
+        live_sep_done = True
+        if shown_any and last_role != "" and last_role != "model" and shown.strip() != "":
+            print("")
+    for row in wrap_one(shown, plain_width()):
+        print(row)
+    if shown.strip() != "":
+        shown_any = True
+        last_role = "model"
+    sys.stdout.flush()
+
+def append_live(delta: str, role: str) -> None:
+    """streamed answer text: full-screen keeps the raw text and
+    re-renders its block as it grows (markdown never shows raw);
+    plain renders and wraps each line as it completes, and a very
+    long partial line is shown wrapped but for its last row"""
+    global answer_open, scroll, live_start, live_raw, plain_live, tlines, troles, tstyles, shown_any, last_role
+    if not delta:
+        return
+    delta = redact(delta)
+    if not tui:
+        plain_live += delta
+        while "\n" in plain_live:
+            at = plain_live.find("\n")
+            plain_emit(plain_live[:at])
+            plain_live = plain_live[at + 1:]
+        if len(plain_live) > plain_width() * 4:
+            shown, shown_role = render_line(plain_live)
+            if shown_role != "skip":
+                rows = wrap_one(shown, plain_width())
+                for row in rows[:len(rows) - 1]:
+                    print(row)
+                sys.stdout.flush()
+                plain_live = rows[-1].strip() if rows else ""
+        answer_open = plain_live != ""
+        return
+    before = len(tlines)
+    if live_start < 0:
+        if shown_any and last_role != "" and last_role != "model" and tlines and tlines[-1] != "":
+            tlines.append("")
+            troles.append("note")
+            tstyles.append(look("note"))
+        shown_any = True
+        last_role = "model"
+        live_start = len(tlines)
+        live_raw = ""
+    live_raw += delta
+    lines, roles = render_block(live_raw)
+    if live_raw.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
+        roles.pop()
+    styles: list[str] = []
+    for r in roles:
+        styles.append(look(r))
+    tlines = tlines[:live_start] + lines
+    troles = troles[:live_start] + roles
+    tstyles = tstyles[:live_start] + styles
+    answer_open = not live_raw.endswith("\n")
+    if scroll > 0:
+        scroll += len(tlines) - before     # a reader scrolled up keeps their place
+    draw_soon(delta.endswith("\n"))
+
+def finish_live_answer() -> None:
+    global answer_open, live_start, live_raw, plain_live, md_in_code, live_sep_done
+    if not tui and plain_live:
+        plain_emit(plain_live)
+    plain_live = ""
+    live_start = -1
+    live_raw = ""
+    live_sep_done = False
+    md_in_code = False
+    answer_open = False
+
+def thinking_rows(full: str, mode: int) -> list[str]:
+    """a thinking block: mode 0 hidden, 1 folded, 2 whole"""
+    if mode == 0 or not full:
+        return []
+    lines = full.split("\n")
+    if full.endswith("\n"):
+        lines.pop()
+    rows = ["thinking"]
+    take = len(lines) if mode == 2 else min(2, len(lines))
+    for i in range(take):
+        rows.append("  " + lines[i])
+    if mode == 1 and len(lines) > take:
+        rows.append(f"  ... ({len(lines) - take} more lines; /think show)")
+    return rows
+
+def thinking_piece(delta: str) -> None:
+    """streamed reasoning in its own labelled, indented block; while it
+    streams the block is whole even when it will fold at the answer"""
+    global stream_thinking, thinking_open, scroll, think_current, plain_think_start
+    delta = redact(delta)
+    stream_thinking += delta
+    if not delta:
+        return
+    if thinking_mode == "hide":
+        if tui:
+            if think_current < 0:
+                think_current = len(think_texts)
+                think_texts.append("")
+                think_states.append(0)
+                think_starts.append(len(tlines))
+                think_ends.append(len(tlines))
+            think_texts[think_current] += delta
+        return
+    if not tui:
+        if think_current < 0:
+            print("thinking")
+            think_current = 0
+            plain_think_start = True
+        out = ""
+        parts = delta.split("\n")
+        for n in range(len(parts)):
+            part = parts[n]
+            if n > 0:
+                out += "\n"
+                plain_think_start = True
+            if part:
+                if plain_think_start:
+                    out += "  "
+                out += part
+                plain_think_start = False
+        print(out, end="")
+        sys.stdout.flush()
+        return
+    before = len(tlines)
+    if think_current < 0:
+        think_current = len(think_texts)
+        think_texts.append("")
+        think_states.append(2)
+        think_starts.append(len(tlines))
+        tlines.append("thinking")
+        troles.append("thinking")
+        tstyles.append(look("thinking"))
+        think_ends.append(len(tlines))
+    i = think_current
+    think_texts[i] += delta
+    parts = delta.split("\n")
+    for n in range(len(parts)):
+        part = parts[n]
+        if n > 0 and n == len(parts) - 1 and part == "":
+            break
+        if n == 0 and thinking_open and len(tlines) and troles[-1] == "thinking":
+            tlines[-1] += part
+        else:
+            tlines.append("  " + part)
+            troles.append("thinking")
+            tstyles.append(look("thinking"))
+            think_ends[i] += 1
+        thinking_open = True
+    if delta.endswith("\n"):
+        thinking_open = False
+    if scroll > 0:
+        scroll += len(tlines) - before     # a reader scrolled up keeps their place
+    draw_soon(delta.endswith("\n"))
+
+def replace_thinking(i: int, mode: int) -> None:
+    """the stored block i as hidden, folded or whole, keeping later blocks'
+    positions when the transcript changes length"""
+    global tlines, troles, tstyles
+    if i < 0 or i >= len(think_texts):
+        return
+    start = think_starts[i]
+    end = think_ends[i]
+    rows = thinking_rows(think_texts[i], mode)
+    tlines = tlines[:start] + rows + tlines[end:]
+    roles: list[str] = []
+    styles: list[str] = []
+    for row in rows:
+        roles.append("thinking")
+        styles.append(look("thinking"))
+    troles = troles[:start] + roles + troles[end:]
+    tstyles = tstyles[:start] + styles + tstyles[end:]
+    delta = len(rows) - (end - start)
+    think_ends[i] = start + len(rows)
+    think_states[i] = mode
+    for j in range(i + 1, len(think_texts)):
+        think_starts[j] += delta
+        think_ends[j] += delta
+
+def finish_thinking() -> None:
+    """fold or hide the active block once the answer starts or ends"""
+    global think_current, thinking_open, plain_think_start
+    if think_current < 0:
+        return
+    i = think_current
+    think_current = -1
+    thinking_open = False
+    if not tui and not plain_think_start:
+        print("")
+        sys.stdout.flush()
+        plain_think_start = True
+    if tui:
+        mode = 2 if thinking_mode == "show" else 1 if thinking_mode == "fold" else 0
+        replace_thinking(i, mode)
+
+def answer_piece(delta: str) -> None:
+    if not delta:
+        return
+    finish_thinking()
+    append_live(delta, "model")
+
+def record_answer(tokens: int, chars_count: int) -> None:
+    """the answer's tokens and rate: no line in the transcript (the
+    speed lives in the status line, and one summary ends the task);
+    the JSON log keeps the numbers of every answer"""
+    global speed_note, task_tokens
+    elapsed = max(1, stream_elapsed)
+    estimated = tokens == 0
+    if estimated:
+        tokens = (chars_count + 2) // 3
+    rate = tokens * 1000 // elapsed if tokens else 0
+    task_tokens += tokens
+    speed_note = ("~" if estimated else "") + str(tokens) + " tok, " + str(rate) + " tok/s" if tokens else ""
+    event("speed", '{"tokens":' + str(tokens) + ',"milliseconds":' + str(elapsed) +
+          ',"estimated":' + ("true" if estimated else "false") + ',"tokens_per_second":' + str(rate) + '}', rate)
+
+def sse_event(raw: bytes) -> None:
+    """one server-sent event: collect the answer and show its text and
+    reasoning as they arrive"""
+    global stream_content, stream_usage_completion, stream_usage_prompt, stream_final, stream_failed, stream_finish, stream_done, stream_content_replaced, stream_final_replaced
+    try:
+        d = parse(raw)
+    except BadJSON as e:
+        stream_failed = f"a streaming answer that is not JSON ({e})"
+        return
+    if "error" in d or sval(d, "type") == "error":
+        msg = sval(d, "error.message") or sval(d, "message")
+        stream_failed = "the endpoint sent an error in the stream: " + (msg if msg else text(raw[:300]))
+        return
+    if api == "responses":
+        kind = sval(d, "type")
+        if kind == "response.reasoning_summary_text.delta":
+            thinking_piece(sval(d, "delta"))
+        elif kind == "response.output_text.delta":
+            piece = sval(d, "delta")
+            stream_content += piece
+            answer_piece(piece)
+        elif kind == "response.completed":
+            stream_final = unflat(d, "response")
+            stream_final_replaced = replaced_at
+        elif kind == "response.failed" or kind == "response.incomplete":
+            stream_final = unflat(d, "response")
+        stream_rate()
+        return
+    finish = sval(d, "choices.0.finish_reason")
+    if finish:
+        stream_finish = finish
+        stream_done = True
+    content = content_text(d, "choices.0.delta.content")
+    reasoning = sval(d, "choices.0.delta.reasoning_content") or sval(d, "choices.0.delta.reasoning")
+    if reasoning:
+        thinking_piece(reasoning)
+    stream_content_replaced += replaced_at.get("choices.0.delta.content", 0)
+    if content:
+        stream_content += content
+        answer_piece(content)
+    comp = ival(d, "usage.completion_tokens", 0)
+    if comp:
+        stream_usage_completion = comp
+    stream_usage_prompt = ival(d, "usage.prompt_tokens", stream_usage_prompt)
+    count = d.get("choices.0.delta.tool_calls", "a0")
+    if count.startswith("a"):
+        for j in range(int(count[1:])):
+            p = f"choices.0.delta.tool_calls.{j}"
+            index = ival(d, p + ".index", j)
+            while len(stream_ids) <= index:
+                stream_ids.append("")
+                stream_names.append("")
+                stream_args.append("")
+                stream_replaced.append(0)
+            stream_replaced[index] += replaced_at.get(p + ".function.arguments", 0)
+            cid = sval(d, p + ".id")
+            if cid:
+                stream_ids[index] = cid
+            name = sval(d, p + ".function.name")
+            if name:
+                stream_names[index] = name
+            piece = sval(d, p + ".function.arguments")
+            if piece:
+                stream_args[index] += piece
+            elif d.get(p + ".function.arguments", "").startswith("o"):
+                stream_args[index] = unflat(d, p + ".function.arguments")
+    stream_rate()
+
+def sse_feed(part: bytes) -> None:
+    """event blocks in a byte stream; data lines of one block join with LF"""
+    global sse_pending, stream_started, stream_done
+    if part and not stream_started:
+        stream_started = tryton.monotonic_ms()
+    sse_pending += part
+    while True:
+        one = sse_pending.find(b"\n\n")
+        two = sse_pending.find(b"\r\n\r\n")
+        at = one
+        width = 2
+        if two >= 0 and (at < 0 or two < at):
+            at = two
+            width = 4
+        if at < 0:
+            return
+        block = sse_pending[:at]
+        sse_pending = sse_pending[at + width:]
+        # the payload stays bytes until sse_event parses it, so the
+        # characters a str cannot hold are counted at their JSON path
+        payload = b""
+        for line in block.split(b"\n"):
+            if line.endswith(b"\r"):
+                line = line[:len(line) - 1]
+            if line.startswith(b"data:"):
+                piece = line[5:]
+                if piece.startswith(b" "):
+                    piece = piece[1:]
+                payload += (b"\n" if payload else b"") + piece
+        if payload == b"[DONE]":
+            stream_done = True
+            return
+        if payload:
+            sse_event(payload)
+
+def deliver(part: bytes) -> None:
+    global http_body_seen, streamed_answer
+    if not part:
+        return
+    http_body_seen += len(part)
+    http_parts.append(part)
+    if http_sse:
+        streamed_answer = True
+        sse_feed(part)
+
+def body_bytes() -> None:
+    """move what http_raw holds into the body, dechunking as needed"""
+    global http_raw, http_chunk_left, http_chunk_crlf, http_done
+    if not http_head:
+        return
+    if not http_chunked:
+        part = http_raw
+        if http_length >= 0 and len(part) > http_length - http_body_seen:
+            part = part[:max(0, http_length - http_body_seen)]
+        deliver(part)
+        http_raw = b""
+        if http_length >= 0 and http_body_seen >= http_length:
+            http_done = True
+        return
+    while http_raw and not http_done:
+        if http_chunk_crlf:
+            n = min(len(http_raw), http_chunk_crlf)
+            http_raw = http_raw[n:]
+            http_chunk_crlf -= n
+            continue
+        if http_chunk_left == 0:
+            j = http_raw.find(b"\r\n")
+            if j < 0:
+                return
+            n = hexnum(http_raw[:j].decode())
+            http_raw = http_raw[j + 2:]
+            if n == 0:
+                http_done = True
+                http_raw = b""
+                return
+            http_chunk_left = n
+        n = min(len(http_raw), http_chunk_left)
+        deliver(http_raw[:n])
+        http_raw = http_raw[n:]
+        http_chunk_left -= n
+        if http_chunk_left == 0:
+            http_chunk_crlf = 2
+
+def stream_body() -> bytes:
+    """the response object a stream assembled, in the non-streaming shape"""
+    if stream_failed:
+        raise Failed(stream_failed)
+    if api == "responses":
+        if not stream_final:
+            raise Failed("the stream ended before response.completed")
+        return stream_final.encode()
+    if not stream_done:
+        raise Failed("the stream ended before the answer finished (no final chunk and no [DONE])")
+    content = stream_content
+    msg = '{"role":"assistant","content":' + (jstr(content) if content or not stream_names else "null")
+    if stream_thinking:
+        msg += ',"reasoning_content":' + jstr(stream_thinking)
+    calls: list[str] = []
+    for i in range(len(stream_names)):
+        if not stream_names[i]:
+            continue
+        cid = stream_ids[i] if stream_ids[i] else "call_" + str(i)
+        calls.append('{"id":' + jstr(cid) + ',"type":"function","function":{"name":' + jstr(stream_names[i]) +
+                     ',"arguments":' + jstr(stream_args[i]) + "}}")
+    if calls:
+        msg += ',"tool_calls":[' + ",".join(calls) + "]"
+    msg += "}"
+    usage = ""
+    if stream_usage_completion:
+        usage = ',"usage":{"prompt_tokens":' + str(stream_usage_prompt) + ',"completion_tokens":' + str(stream_usage_completion) + "}"
+    return ('{"choices":[{"message":' + msg + ',"finish_reason":' + jstr(stream_finish if stream_finish else "stop") + "}]" + usage + "}").encode()
+
+def http_once(url: str, key: str, body: bytes, models: bool) -> tuple[int, bytes]:
+    global http_raw, http_head, http_done, stream_elapsed
+    event("request", text(body), -1)
+    hreset()
+    tls, host, port, prefix = split_url(url)
+    sock = socket.create_connection((host, port), TIMEOUT)
+    if tls:
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+    auth = f"Authorization: Bearer {key}\r\n" if key else ""
+    hosthdr = host if port == (443 if tls else 80) else f"{host}:{port}"
+    target = "GET " + prefix + "/models" if models else "POST " + prefix + ("/responses" if api == "responses" else "/chat/completions")
+    head = (f"{target} HTTP/1.1\r\nHost: {hosthdr}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+            f"Accept-Encoding: identity\r\nConnection: close\r\n{auth}\r\n")
+    try:
+        sock.sendall(head.encode() + body)
+        if tui:
+            sock.settimeout(1)
+        waits = 0
+        while not http_done:
+            if tui:
+                work_input()
+                if (draw_dirty and tryton.monotonic_ms() - last_draw >= 50) or tryton.monotonic_ms() - last_draw >= 500:
+                    draw()     # the waiting seconds tick at most twice a second
+            try:
+                part = sock.recv(65536)
+            except (TimeoutError, InterruptedError):
+                if not tui: raise
+                work_input()
+                waits += 1
+                if waits >= TIMEOUT: raise Failed("the endpoint timed out")
+                continue
+            except OSError as e:
+                if http_body_seen > 0:
+                    # e.g. a reset while the answer streams (a server
+                    # dying under a long context does exactly this):
+                    # a bare errno after half an answer looks like a
+                    # reply, so say what happened; nothing of the
+                    # partial answer is stored or run
+                    finish_live_answer()
+                    finish_thinking()
+                    raise Failed(f"the connection was lost while the answer was arriving ({e}); "
+                                 "what is on screen is only part of it, and none of it was run or kept as an answer")
+                raise
+            if part == b"":
+                break
+            waits = 0                     # a read that arrived restarts the timeout
+            http_raw += part
+            if not http_head:
+                end = http_raw.find(b"\r\n\r\n")
+                if end >= 0:
+                    parse_head(http_raw[:end])
+                    http_raw = http_raw[end + 4:]
+            body_bytes()
+    finally:
+        sock.close()
+    stream_elapsed = (max(1, tryton.monotonic_ms() - stream_started) if stream_started else
+                      max(1, tryton.monotonic_ms() - http_started))
+    if not http_head:
+        raise Failed("the endpoint closed without an answer")
+    if http_sse and sse_pending:
+        sse_feed(b"\n\n")
+    finish_live_answer()
+    finish_thinking()
+    if stream_failed:
+        raise Failed(stream_failed)
+    if http_chunked and not http_done:
+        raise Failed("the answer ends inside a chunk")
+    if not http_chunked and http_length >= 0 and http_body_seen < http_length:
+        raise Failed(f"the answer ended early: {http_body_seen} of {http_length} bytes")
+    raw = b"".join(http_parts)
+    payload = stream_body() if http_sse else raw
+    event("answer", text(raw), http_code)
+    return http_code, payload
+
+def wait_retry(seconds: int) -> None:
+    """a retry's wait, in slices so Esc and Ctrl-C still stop the task"""
+    left = seconds * 1000
+    while left > 0:
+        step = min(100, left)
+        tryton.sleep_ms(step)
+        left -= step
+        work_input()
+
+def http(url: str, key: str, body: bytes, models: bool) -> tuple[int, bytes]:
+    """http_once with bounded retries: a connect or TLS failure, a close
+    before any answer, HTTP 429 and 5xx are retried three times with
+    backoff (1, 2, 4 seconds, or the head's Retry-After, at most 60),
+    and each retry is said on screen. Nothing that already delivered
+    answer bytes is retried, so a retry never shows text twice."""
+    waits = [1, 2, 4]
+    attempt = 0
+    while True:
+        try:
+            code, payload = http_once(url, key, body, models)
+        except OSError as e:
+            if "not yet valid" in alower(str(e)):
+                raise Failed(f"TLS: {e}: the certificate is not yet valid at this machine's time; "
+                             "check the clock (date -u, and ntpdate to set it)")
+            if attempt >= len(waits) or http_body_seen > 0:
+                raise
+            wait = waits[attempt]
+            attempt += 1
+            say(f"agent: the endpoint could not be reached ({e}); retrying in {wait} s (retry {attempt} of {len(waits)})", "note")
+            wait_retry(wait)
+            continue
+        except Failed as e:
+            if attempt >= len(waits) or http_body_seen > 0 or not str(e).startswith("the endpoint closed without an answer"):
+                raise
+            wait = waits[attempt]
+            attempt += 1
+            say(f"agent: {e}; retrying in {wait} s (retry {attempt} of {len(waits)})", "note")
+            wait_retry(wait)
+            continue
+        if (code == 429 or (500 <= code and code <= 599)) and attempt < len(waits) and not streamed_answer:
+            wait = http_retry_after if http_retry_after >= 0 else waits[attempt]
+            if wait > 60:
+                wait = 60
+            attempt += 1
+            say(f"agent: HTTP {code} from the endpoint; retrying in {wait} s (retry {attempt} of {len(waits)})", "note")
+            wait_retry(wait)
+            continue
+        return code, payload
+
+# ---- the tools ----
+
+def clip(s: str) -> str:
+    if len(s) <= CLIP: return s
+    return s[:CLIP // 2] + f"\n[... {len(s) - CLIP} characters left out ...]\n" + s[len(s) - CLIP // 2:]
+
+def show(s: str, diff: bool, role: str = "out") -> None:
+    """a tool's output folded to a few lines with the rest counted;
+    a line is wrapped (by the screen, or by say in plain mode),
+    never cut off at the edge"""
+    if s.endswith("\n"):
+        s = s[:len(s) - 1]
+    lines = s.split("\n")
+    limit = 3 if tui else SHOW
+    for line in lines[:limit]:
+        say("  " + line, ("minus" if line.startswith("- ") else "plus") if diff else role)
+    if len(lines) > limit:
+        say(f"  ... ({len(lines) - limit} more lines)", role)
+
+def count_lines(s: str) -> int:
+    """lines in s: a trailing newline ends the last one, not one more"""
+    if s == "":
+        return 0
+    lines = s.split("\n")
+    if s.endswith("\n"):
+        lines.pop()
+    return len(lines)
+
+def show_diff(old: str, new: str) -> None:
+    """an edit both ways: the removed lines in red, then the added
+    in green, each side folded past its limit as other output is,
+    so the added lines are seen even when the removed are many"""
+    limit = 3 if tui else SHOW // 2
+    for text, mark, role in [(old, "- ", "minus"), (new, "+ ", "plus")]:
+        lines = text.split("\n")
+        if text.endswith("\n") and lines:
+            lines.pop()
+        for line in lines[:limit]:
+            say("  " + mark + line, role)
+        if len(lines) > limit:
+            say(f"  ... ({len(lines) - limit} more lines)", role)
+
+def shell_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+def quiet_sh(script: str) -> int:
+    r = subprocess.run(["sh", "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode
+
+# no "--" before the group: dash's kill takes it for a number and fails
+# (CPython on a Debian host); after a signal option every shell reads a
+# negative operand as a process group
+def group_alive(pid: int) -> bool:
+    return quiet_sh("kill -0 -" + str(pid)) == 0
+
+def kill_group(pid: int, sig: str) -> None:
+    quiet_sh("kill -" + sig + " -" + str(pid))
+
+def stop_group(pid: int) -> None:
+    """TERM the detached process group, then KILL what a short grace leaves"""
+    kill_group(pid, "TERM")
+    for n in range(10):
+        if not group_alive(pid):
+            return
+        tryton.sleep_ms(100)
+    kill_group(pid, "KILL")
+
+OUTCAP = 262144                 # characters of sh output kept, head and tail
+
+def read_capped(path: str) -> str:
+    """a file's text with at most OUTCAP characters kept: the first and
+    last halves, the middle counted, read in pieces so a runaway
+    command's output never sits whole in memory"""
+    half = OUTCAP // 2
+    head = ""
+    tail = ""
+    total = 0
+    with open(path) as f:
+        while True:
+            part = f.read(16384)
+            if not part:
+                break
+            total += len(part)
+            if len(head) < half:
+                head = (head + part)[:half]
+            tail = tail + part
+            if len(tail) > half:
+                tail = tail[len(tail) - half:]
+    if total <= half:
+        return head
+    if total <= OUTCAP:
+        return head + tail[OUTCAP - total:]
+    return head + f"\n[... {total - OUTCAP} characters of output left out ...]\n" + tail
+
+def run_sh(cmd: str, timeout_s: int) -> str:
+    """cmd in its own session and process group, so the turn can stop it
+    and its children; its output and status go to files while the input
+    line stays live. Past timeout_s seconds (0 for no limit) the group
+    is killed and the result says so with status 124, as timeout(1)."""
+    global tool_status, sh_counter
+    sys.stdout.flush()
+    if not os.path.exists("/bin/setsid") and not os.path.exists("/usr/bin/setsid"):
+        # CPython on a host without setsid(1) (macOS, for one): a
+        # synchronous form whose own watchdog enforces the timeout;
+        # trinix has setsid and takes the cancellable path below.
+        sh_counter += 1
+        folder = "/tmp/agent-sh-" + str(os.getpid()) + "-" + str(sh_counter)
+        os.makedirs(folder)
+        try:
+            outfile = folder + "/out"
+            if timeout_s > 0:
+                script = ("sh -c " + shell_quote(cmd) + " < /dev/null > " + shell_quote(outfile) + " 2>&1 & p=$!; "
+                          "( sleep " + str(timeout_s) + "; printf x > " + shell_quote(folder + "/timedout") +
+                          "; kill -TERM $p 2>/dev/null; sleep 1; kill -KILL $p 2>/dev/null ) & w=$!; "
+                          "wait $p; rc=$?; kill $w 2>/dev/null; printf '%s' \"$rc\" > " + shell_quote(folder + "/status"))
+            else:
+                script = ("sh -c " + shell_quote(cmd) + " < /dev/null > " + shell_quote(outfile) +
+                          " 2>&1; printf '%s' \"$?\" > " + shell_quote(folder + "/status"))
+            subprocess.run(["sh", "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, input="")
+            out = read_capped(outfile) if os.path.exists(outfile) else ""
+            if out and not out.endswith("\n"):
+                out += "\n"
+            if os.path.exists(folder + "/timedout"):
+                tool_status = 124
+                return out + f"[exit status 124] timed out after {timeout_s} s; the command was killed"
+            rc = 1
+            if os.path.exists(folder + "/status"):
+                with open(folder + "/status") as f:
+                    rc = int(f.read().strip())
+            tool_status = rc
+            return out + f"[exit status {rc}]"
+        finally:
+            try:
+                shutil.rmtree(folder)
+            except OSError:
+                pass
+    sh_counter += 1
+    folder = "/tmp/agent-sh-" + str(os.getpid()) + "-" + str(sh_counter)
+    os.makedirs(folder)
+    outfile = folder + "/out"
+    statusfile = folder + "/status"
+    pidfile = folder + "/pid"
+    statustmp = folder + "/status.tmp"
+    pidtmp = folder + "/pid.tmp"
+    inner = "sh -c " + shell_quote(cmd) + "\nrc=$?; printf '%s' \"$rc\" > " + shell_quote(statustmp) + "; mv " + shell_quote(statustmp) + " " + shell_quote(statusfile) + "\nexit $rc\n"
+    launch = ("setsid sh -c " + shell_quote(inner) + " < /dev/null > " + shell_quote(outfile) +
+              " 2>&1 & echo $! > " + shell_quote(pidtmp) + " && mv " + shell_quote(pidtmp) + " " + shell_quote(pidfile))
+    pid = 0
+    try:
+        r = subprocess.run(["sh", "-c", launch], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, input="")
+        if r.returncode or not os.path.exists(pidfile):
+            return "error: cannot start sh: " + r.stdout.strip()
+        with open(pidfile) as f:
+            pid = int(f.read().strip())
+        missing = False
+        checks = 0
+        deadline = tryton.monotonic_ms() + timeout_s * 1000 if timeout_s > 0 else 0
+        while not os.path.exists(statusfile):
+            work_input()
+            if tui and tryton.monotonic_ms() - last_draw >= 500:
+                draw()     # a long command's waiting seconds tick too
+            if deadline and tryton.monotonic_ms() >= deadline:
+                stop_group(pid)
+                out = read_capped(outfile) if os.path.exists(outfile) else ""
+                if out and not out.endswith("\n"):
+                    out += "\n"
+                tool_status = 124
+                return out + f"[exit status 124] timed out after {timeout_s} s; the process group was killed"
+            # not on the first polls: the child may not have setsid'ed yet
+            if checks >= 10 and checks % 10 == 0 and not group_alive(pid):
+                missing = True
+                break
+            tryton.sleep_ms(25)
+            checks += 1
+        if missing and not os.path.exists(statusfile):
+            out = read_capped(outfile) if os.path.exists(outfile) else ""
+            tool_status = 1
+            return out + "[exit status 1: the shell ended without a status]"
+        with open(statusfile) as f:
+            rc = int(f.read().strip())
+        tool_status = rc
+        out = read_capped(outfile) if os.path.exists(outfile) else ""
+        if out and not out.endswith("\n"):
+            out += "\n"
+        return out + f"[exit status {rc}]"
+    except KeyboardInterrupt:
+        if pid:
+            stop_group(pid)
+        raise
+    finally:
+        try:
+            shutil.rmtree(folder)
+        except OSError:
+            pass
+
+def write_file(path: str, content: str) -> str:
+    folder = os.path.dirname(path)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+    return f"wrote {path}: {len(content.split(chr(10)))} lines"
+
+def read_file(path: str, offset: int, limit: int) -> str:
+    with open(path) as f:
+        s = f.read()
+    lines = s.split("\n")
+    if s.endswith("\n"):
+        lines.pop()
+    n = len(lines)
+    if n == 0: return f"{path} is empty"
+    if offset < 1:
+        offset = 1
+    if limit < 1:
+        limit = READ
+    if offset > n: return f"{path} has {n} lines"
+    end = min(n, offset - 1 + limit)
+    out: list[str] = []
+    for k in range(offset - 1, end):
+        line = lines[k]
+        if len(line) > LINE:
+            line = line[:LINE] + f" [... {len(line) - LINE} more characters]"
+        out.append(f"{k + 1}\t{line}")
+    if end < n:
+        out.append(f"[lines {offset}-{end} of {n}; the rest from offset {end + 1}]")
+    return clip("\n".join(out))
+
+def common_prefix(a: str, b: str) -> int:
+    n = 0
+    while n < len(a) and n < len(b) and a[n] == b[n]:
+        n += 1
+    return n
+
+def closest_line(s: str, old: str) -> str:
+    """the file line nearest old's first line, for a failed edit's error"""
+    want = old.split("\n")[0].strip()
+    hint = ""
+    digits = 0
+    while digits < len(old) and isnum(old[digits]):
+        digits += 1
+    if digits > 0 and digits < len(old) and old[digits] == "\t":
+        hint = " (old starts with what looks like a read line number: copy the text without it)"
+        want = old[digits + 1:].split("\n")[0].strip()
+    best = -1
+    score = 0
+    lines = s.split("\n")
+    for k in range(len(lines)):
+        line = lines[k].strip()
+        got = common_prefix(line, want) + (10000 if line == want and want else 0)
+        if got > score:
+            score = got
+            best = k
+    if best < 0 or score == 0:
+        return hint
+    return f"; the closest is line {best + 1}: {lines[best][:200]}" + hint
+
+def edit_file(path: str, old: str, new: str, replace_all: bool) -> str:
+    if old == "": return "error: old is empty (use write for a new file)"
+    with open(path) as f:
+        s = f.read()
+    i = s.find(old)
+    if i < 0: return f"error: old does not occur in {path}" + closest_line(s, old)
+    if replace_all:
+        n = 0
+        out = ""
+        rest = s
+        while True:
+            j = rest.find(old)
+            if j < 0:
+                break
+            out += rest[:j] + new
+            rest = rest[j + len(old):]
+            n += 1
+        with open(path, "w") as f:
+            f.write(out + rest)
+        return f"edited {path}: {n} replacements"
+    if s[i + 1:].find(old) >= 0: return f"error: old occurs more than once in {path}; give more of the text around it, or set replace_all"
+    with open(path, "w") as f:
+        f.write(s[:i] + new + s[i + len(old):])
+    return f"edited {path}"
+
+def isnum(s: str) -> bool:
+    """s is one or more ASCII digits (str.isdigit stops on other letters in Tryton)"""
+    if not s:
+        return False
+    for c in s:
+        if c < "0" or c > "9":
+            return False
+    return True
+
+def alower(s: str) -> str:
+    """s with its ASCII capitals lowered, every other character kept
+    (str.lower stops on other letters in Tryton: a Russian answer)"""
+    if isascii_text(s):
+        return s.lower()
+    out: list[str] = []
+    for c in s:
+        out.append(c.lower() if "A" <= c and c <= "Z" else c)
+    return "".join(out)
+
+def isascii_text(s: str) -> bool:
+    for c in s:
+        if c > "~":
+            return False
+    return True
+
+def last_index(s: str, c: str) -> int:
+    """the index of the last c in s, -1 if none (str.rfind is not in Tryton)"""
+    i = len(s) - 1
+    while i >= 0:
+        if s[i] == c:
+            return i
+        i -= 1
+    return -1
+
+READONLY = ["ls", "cat", "grep", "egrep", "fgrep", "find", "head", "tail", "wc", "sort", "uniq",
+            "cut", "tr", "diff", "stat", "file", "pwd", "echo", "printf", "true", "test", "du",
+            "df", "ps", "uname", "whoami", "id", "date", "basename", "dirname", "cksum", "md5sum", "sha256sum"]
+
+def readonly_sh(cmd: str) -> bool:
+    """cmd only looks: every command in it is on a short read-only list
+    and nothing in it can redirect, substitute or act on what it finds.
+    Anything unrecognised is not read-only, so it still asks; this
+    decides only whether to ask, never what may run (that is -y's and
+    the jail's business, as the manual says)."""
+    for bad in [">", "<", "`", "$(", "tee", "-delete", "-exec", "-fprint", "-fls", "-ok"]:
+        if bad in cmd:
+            return False
+    segments: list[str] = []
+    current = ""
+    for c in cmd:
+        if c in ";|&\n":
+            segments.append(current)
+            current = ""
+        else:
+            current += c
+    segments.append(current)
+    saw = False
+    for segment in segments:
+        words = segment.split()
+        if not words:
+            continue
+        saw = True
+        first = words[0]
+        if "=" in first:
+            return False
+        slash = last_index(first, "/")
+        if slash >= 0:
+            # a path runs what is there: only the system's own directories
+            # (./ls or /tmp/x/ls could be anything)
+            if first[:slash] not in ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/pkg/bin"]:
+                return False
+            first = first[slash + 1:]
+        if first not in READONLY:
+            return False
+        args = [w for w in words[1:] if not w.startswith("-")]
+        if first == "uniq" and len(args) > 1:     # uniq IN OUT writes OUT
+            return False
+        if first == "sort" and ("-o" in words or "--output" in segment):
+            return False
+        if first == "date" and ("-s" in words or "--set" in segment):
+            return False
+    return saw
+
+TOOL_NAMES = ["sh", "read", "write", "edit"]
+
+def resolve_tool(name: str) -> str:
+    """our name for a tool: the conventional names models are trained
+    on (Read, Write, Edit, Bash) are aliases of ours"""
+    if name == "Read": return "read"
+    if name == "Write": return "write"
+    if name == "Edit": return "edit"
+    if name == "Bash": return "sh"
+    return name
+
+def arg_keys(canonical: str) -> list[str]:
+    """the argument keys accepted for one of ours, ours first"""
+    if canonical == "path": return ["path", "file_path", "filepath"]
+    if canonical == "command": return ["command", "cmd"]
+    if canonical == "content": return ["content", "text"]
+    if canonical == "old": return ["old", "old_string", "old_text"]
+    if canonical == "new": return ["new", "new_string", "new_text"]
+    if canonical == "timeout": return ["timeout", "timeout_seconds"]
+    return [canonical]
+
+def aval(a: dict[str, str], canonical: str) -> str:
+    for k in arg_keys(canonical):
+        v = sval(a, k)
+        if v or a.get(k, "").startswith("s"):
+            return v
+    return ""
+
+def ahas(a: dict[str, str], canonical: str) -> bool:
+    for k in arg_keys(canonical):
+        if a.get(k, "").startswith("s"):
+            return True
+    return False
+
+def abool(a: dict[str, str], canonical: str) -> bool:
+    v = a.get(canonical, "")
+    return v == "wtrue" or v == "n1" or alower(sval(a, canonical)) in ["true", "yes"]
+
+def valid_args(name: str, args: str) -> bool:
+    """args parse and hold the strings name needs (text-call gate)"""
+    try:
+        a = parse(args.encode())
+    except BadJSON:
+        return False
+    need = ["command"] if name == "sh" else ["path", "content"] if name == "write" else ["path", "old", "new"] if name == "edit" else ["path"]
+    for k in need:
+        if not ahas(a, k):
+            return False
+    return True
+
+def between(s: str, open_tag: str, close_tag: str) -> str:
+    i = s.find(open_tag)
+    if i < 0:
+        return ""
+    j = s.find(close_tag, i + len(open_tag))
+    if j < 0:
+        return ""
+    return s[i + len(open_tag):j]
+
+def trim_newlines(s: str) -> str:
+    while s.startswith("\n"):
+        s = s[1:]
+    while s.endswith("\n"):
+        s = s[:len(s) - 1]
+    return s
+
+def xml_call(s: str) -> tuple[str, str]:
+    """the Qwen/Hermes <function=name><parameter=k>v</parameter> form"""
+    i = s.find("<function=")
+    if i < 0:
+        return "", ""
+    j = s.find(">", i)
+    if j < 0:
+        return "", ""
+    name = resolve_tool(s[i + 10:j].strip())
+    if name not in TOOL_NAMES:
+        return "", ""
+    parts: list[str] = []
+    rest = s[j + 1:]
+    while True:
+        p = rest.find("<parameter=")
+        if p < 0:
+            break
+        q = rest.find(">", p)
+        e = rest.find("</parameter>", p)
+        if q < 0 or e < 0:
+            break
+        parts.append(jstr(rest[p + 11:q].strip()) + ":" + jstr(trim_newlines(rest[q + 1:e])))
+        rest = rest[e + 12:]
+    args = "{" + ",".join(parts) + "}"
+    return (name, args) if valid_args(name, args) else ("", "")
+
+def json_call(candidate: str) -> tuple[str, str]:
+    """one {name, arguments} object in candidate, as a call or ("", "")"""
+    i = candidate.find("{")
+    j = last_index(candidate, "}")
+    if i < 0 or j <= i:
+        return "", ""
+    try:
+        d = parse(candidate[i:j + 1].encode())
+    except BadJSON:
+        return "", ""
+    name = resolve_tool(sval(d, "name") or sval(d, "tool") or sval(d, "function"))
+    if name not in TOOL_NAMES:
+        return "", ""
+    args = args_text(d, "arguments") or args_text(d, "parameters") or args_text(d, "args")
+    return (name, args) if args and valid_args(name, args) else ("", "")
+
+def text_call(content: str) -> tuple[str, str]:
+    """a tool call the model wrote as text instead of a native call:
+    <tool_call>...</tool_call>, a fenced json block, or a bare object.
+    Only a known tool with valid arguments counts; anything else stays
+    plain answer text."""
+    wrapped = between(content, "<tool_call>", "</tool_call>")
+    if wrapped:
+        name, args = xml_call(wrapped)
+        if name:
+            return name, args
+        name, args = json_call(wrapped)
+        if name:
+            return name, args
+    name, args = xml_call(content)
+    if name:
+        return name, args
+    fenced = between(content, "```json", "```") or between(content, "```", "```")
+    if fenced:
+        name, args = json_call(fenced)
+        if name:
+            return name, args
+    if content.strip().startswith("{"):
+        return json_call(content)
+    return "", ""
+
+def announces(content: str) -> bool:
+    """the answer promises an action ('Now I'll edit X') in words"""
+    low = " " + alower(content.strip()) + " "
+    for phrase in [" i'll ", " i will ", " let me ", " i'm going to ", " i am going to ",
+                   " i need to ", " now i ", " next, i ", " next i "]:
+        if phrase in low:
+            return True
+    return False
+
+def tool_summary(name: str, a: dict[str, str]) -> str:
+    """one header line for a call, for the screen only (the
+    arguments as JSON stay in the log and the conversation): a
+    marker, the tool, and the command or path, cut to the width.
+    A multi-line command shows its first line and (+N lines); its
+    whole text is /cmd's. An edit shows +added -removed."""
+    name = resolve_tool(name)
+    width = display_width()
+    if name == "sh":
+        cmd = aval(a, "command")
+        lines = cmd.split("\n")
+        if cmd.endswith("\n") and lines:
+            lines.pop()
+        head = "▸ sh " + (lines[0] if lines else "")
+        if len(lines) > 1:
+            suffix = f" (+{len(lines) - 1} lines)"
+            return cut_line(head, width - len(suffix)) + suffix if width > len(suffix) + 8 else cut_line(head + suffix, width)
+        return cut_line(head, width)
+    if name == "read":
+        first = ival(a, "offset", 1)
+        return cut_line(f"▸ read {aval(a, 'path')} {first}-{first + ival(a, 'limit', READ) - 1}", width)
+    if name == "write":
+        n = len(aval(a, "content").split(chr(10)))
+        return cut_line(f"▸ write {aval(a, 'path')}: {n} line" + ("" if n == 1 else "s"), width)
+    if name == "edit":
+        return cut_line(f"▸ edit {aval(a, 'path')} +{count_lines(aval(a, 'new'))} -{count_lines(aval(a, 'old'))}", width)
+    return cut_line("▸ " + name, width)
+
+def call_tool(name: str, args: str, replaced: int) -> str:
+    """runs one call, asking first unless -y; what goes back to the
+    model. replaced counts characters in args that could not be
+    represented in trinix text and arrived as '?': a write or edit
+    that carries any says so in its result"""
+    global ask, tool_status, last_command
+    tool_status = 1
+    try:
+        a = parse(args.encode())
+    except BadJSON as e:
+        return f"error: the arguments are not JSON ({e})"
+    name = resolve_tool(name)
+    if name not in TOOL_NAMES:
+        say(f"  error: no tool {name} (there are sh, read, write and edit)", "error")
+        return f"error: no tool {name} (there are sh, read, write and edit)"
+    if name == "sh":
+        last_command = aval(a, "command")
+    say(tool_summary(name, a), "tool")
+    if name == "edit":
+        show_diff(aval(a, "old"), aval(a, "new"))
+    need = ["command"] if name == "sh" else ["path", "content"] if name == "write" else ["path", "old", "new"] if name == "edit" else ["path"]
+    for k in need:
+        if not ahas(a, k):
+            say(f"  error: {name} needs {k}, a string", "error")
+            return f"error: {name} needs {k}, a string"
+    if name == "sh" and aval(a, "command").strip() == "":
+        say("  error: sh with an empty command", "error")
+        return "error: sh with an empty command"
+    if name != "sh" and aval(a, "path") == "":
+        say(f"  error: {name} with an empty path", "error")
+        return f"error: {name} with an empty path"
+    if ask and name != "read" and not (name == "sh" and readonly_sh(aval(a, "command"))):
+        try:
+            yes = confirm("Run it? [y/n/a]") if tui else alower(input("  run it? [y/n/a] ").strip())
+        except EOFError:
+            if tui: raise
+            yes = "n"
+        if yes == "a":
+            ask = False
+        elif yes != "y":
+            say("  declined", "note")
+            return "the user declined this call"
+    try:
+        # what runs or lands in a file keeps '?' for a character past
+        # the limit, as before: its [U+...] name is for the screen,
+        # the log and the model (the warning below still counts them)
+        if name == "sh":
+            asked = ival(a, "timeout", 0) or ival(a, "timeout_seconds", 0)
+            limit = min(asked, 3600) if asked >= 1 else sh_timeout
+            out = run_sh(file_text(aval(a, "command")) if replaced > 0 else aval(a, "command"), limit)
+            show(out, False, "error" if tool_status != 0 else "out")
+            return clip(out)
+        if name == "read":
+            out = read_file(file_text(aval(a, "path")) if replaced > 0 else aval(a, "path"), ival(a, "offset", 1), ival(a, "limit", READ))
+            if tui:
+                show(out, False)
+            else:
+                say(f"  {len(out.split(chr(10)))} lines", "out")
+            tool_status = 0
+            return out
+        if name == "write":
+            out = write_file(file_text(aval(a, "path")) if replaced > 0 else aval(a, "path"),
+                             file_text(aval(a, "content")) if replaced > 0 else aval(a, "content"))
+        else:
+            out = edit_file(file_text(aval(a, "path")) if replaced > 0 else aval(a, "path"),
+                            file_text(aval(a, "old")) if replaced > 0 else aval(a, "old"),
+                            file_text(aval(a, "new")) if replaced > 0 else aval(a, "new"), abool(a, "replace_all"))
+        tool_status = 1 if out.startswith("error:") else 0
+        if replaced > 0:
+            out += f"; warning: {replaced} character{'' if replaced == 1 else 's'} could not be represented in trinix text and were written as '?'"
+        say("  " + out, "error" if tool_status != 0 else "out")
+        return out
+    except (OSError, ValueError) as e:
+        say(f"  {e}", "error")
+        return f"error: {e}"
+
+# ---- the conversation: msgs, with each one's kind and tool call id ----
+
+def add(kind: str, tid: str, js: str) -> None:
+    msgs.append(js)
+    kinds.append(kind)
+    tids.append(tid)
+    if session_ready:
+        save_session()
+
+def chars() -> int:
+    n = len(TOOLS)
+    for i in range(len(msgs)):
+        if kinds[i] != "thinking":
+            n += len(msgs[i])
+    return n
+
+def estimate() -> int:
+    """the conversation's tokens: the last answer's usage and a third of
+    the characters added since; with no usage ever reported, a
+    conservative two fifths of them all (code and CJK text run denser
+    than a token per three characters, and overestimating only drops
+    old output a little earlier)"""
+    if used > 0: return max(0, used + (chars() - used_at) // 3)
+    return chars() * 2 // 5
+
+def users() -> int:
+    n = 0
+    for k in kinds:
+        if k == "user":
+            n += 1
+    return n
+
+def stub_write(i: int) -> None:
+    """an old write call in msgs[i] keeps its path but not its content:
+    the file is on disk, and re-sending every past write on every round
+    is what filled the context"""
+    try:
+        m = parse(msgs[i].encode())
+    except BadJSON:
+        return
+    count = m.get("tool_calls", "a0")
+    if not count.startswith("a"):
+        return
+    changed = False
+    calls: list[str] = []
+    for n in range(int(count[1:])):
+        t = f"tool_calls.{n}"
+        name = sval(m, t + ".function.name")
+        args = args_text(m, t + ".function.arguments")
+        if name == "write":
+            a: dict[str, str] = {}
+            try:
+                a = parse(args.encode())
+                content = sval(a, "content")
+            except BadJSON:
+                content = ""
+            if len(content) > 200 and not content.startswith("[the content of this earlier write"):
+                parts: list[str] = []
+                for k in a:
+                    if k and "." not in k and k != "content":
+                        parts.append(jstr(k) + ":" + unflat(a, k))
+                parts.append('"content":' + jstr(f"[the content of this earlier write was dropped to save context: {len(content)} characters]"))
+                args = "{" + ",".join(parts) + "}"
+                changed = True
+        calls.append('{"id":' + jstr(sval(m, t + ".id")) + ',"type":"function","function":{"name":' + jstr(name) +
+                     ',"arguments":' + jstr(args) + "}}")
+    if changed:
+        msgs[i] = assistant_out(sval(m, "content"), sval(m, "reasoning_content"), True) + ',"tool_calls":[' + ",".join(calls) + "]}"
+
+def cap_message(i: int) -> None:
+    """no single message stays over CLIP of content or reasoning, the
+    newest included: one huge message must not overflow on its own"""
+    if len(msgs[i]) <= CLIP + 1000:
+        return
+    try:
+        m = parse(msgs[i].encode())
+    except BadJSON:
+        return
+    content = sval(m, "content")
+    if kinds[i] == "tool" or kinds[i] == "dropped":
+        if len(content) > CLIP:
+            msgs[i] = '{"role":"tool","tool_call_id":' + jstr(tids[i]) + ',"content":' + jstr(clip(content)) + "}"
+    elif kinds[i] == "user" or kinds[i] == "note":
+        if len(content) > CLIP:
+            msgs[i] = '{"role":"user","content":' + jstr(clip(content)) + "}"
+    elif kinds[i] == "assistant":
+        thinking = sval(m, "reasoning_content")
+        if len(content) <= CLIP and len(thinking) <= CLIP:
+            return
+        count = m.get("tool_calls", "a0")
+        out = assistant_out(clip(content) if len(content) > CLIP else content,
+                            clip(thinking) if len(thinking) > CLIP else thinking, count != "a0")
+        if count.startswith("a") and count != "a0":
+            out += ',"tool_calls":' + unflat(m, "tool_calls")
+        msgs[i] = out + "}"
+
+def fit(force: bool) -> None:
+    """past three quarters of the context: stub old write contents and
+    cap any single message, drop the output of older tool calls (all
+    but the last KEEP messages; forced, all but the newest output),
+    then whole older tasks"""
+    global msgs, kinds, tids
+    room = context * 3 // 4
+    before = estimate()
+    if not force and before <= room: return
+    last = 0
+    last_assistant = 0
+    for k in range(len(kinds)):
+        if kinds[k] == "tool":
+            last = k
+        if kinds[k] == "assistant":
+            last_assistant = k
+    for k in range(1, len(msgs)):
+        if kinds[k] == "assistant" and (k < len(msgs) - KEEP or (force and k != last_assistant)):
+            stub_write(k)
+        cap_message(k)
+    i = 1
+    while i < len(msgs) and (force or estimate() > room):
+        if kinds[i] == "tool" and (i < len(msgs) - KEEP or (force and i != last)):
+            msgs[i] = '{"role":"tool","tool_call_id":' + jstr(tids[i]) + ',"content":' + jstr(DROPPED) + "}"
+            kinds[i] = "dropped"
+        i += 1
+    while (force or estimate() > room) and users() > 1:
+        j = 2
+        while kinds[j] != "user":
+            j += 1
+        msgs = [msgs[0]] + msgs[j:]
+        kinds = [kinds[0]] + kinds[j:]
+        tids = [tids[0]] + tids[j:]
+    say(f"agent: the context was about {before} tokens of {context}: older output dropped, about {estimate()} now", "note")
+
+def event(kind: str, data: str, status: int) -> None:
+    global logfile
+    if not logfile: return
+    try:
+        clean = redact(data)
+        with open(logfile, "a") as f:
+            f.write('{"session":' + jstr(session[-32:]) + ',"timestamp":' + str(int(time.time())) +
+                    ',"event":' + jstr(kind) + ',"data":' + jstr(clean) + ',"status":' + str(status) + '}\n')
+    except OSError:
+        logfile = ""
+        raise Failed("cannot append session log")
+
+def unflat(d: dict[str, str], path: str) -> str:
+    v = d.get(path, "wnull")
+    if v.startswith("s"): return jstr(v[1:])
+    if v.startswith("n") or v.startswith("w"): return v[1:]
+    parts: list[str] = []
+    prefix = path + "." if path else ""
+    if v.startswith("a"):
+        for n in range(int(v[1:])):
+            parts.append(unflat(d, prefix + str(n)))
+        return "[" + ",".join(parts) + "]"
+    for k in d:
+        if k.startswith(prefix) and "." not in k[len(prefix):] and k != path:
+            parts.append(jstr(k[len(prefix):]) + ":" + unflat(d, k))
+    return "{" + ",".join(parts) + "}"
+
+def goal_block() -> str:
+    """the standing goal as the model sees it, with each request:
+    appended to the system prompt (the instructions, for Responses)
+    at request time, so a goal set or cleared mid-session takes
+    effect at once and is never duplicated in the history. The
+    model says it is done with a line of only GOAL DONE: a marker
+    line, not a tool, so it also works for models whose tool calls
+    arrive as text, and the user can see it in the answer."""
+    if not goal:
+        return ""
+    return ("\n\nStanding goal: " + goal +
+            "\nKeep working toward this goal across tasks. When and only when it is "
+            "fully reached, end your answer with a line containing only " + GOAL_DONE +
+            ". Do not write that line before then.")
+
+def goal_reached(content: str) -> bool:
+    """the answer carries a line of only GOAL DONE"""
+    for line in content.split("\n"):
+        if line.strip() == GOAL_DONE:
+            return True
+    return False
+
+def request() -> bytes:
+    items: list[str] = []
+    for i in range(1, len(msgs)):
+        if kinds[i] == "thinking":
+            continue
+        if kinds[i] == "reasoning":
+            if api == "responses":
+                items.append(msgs[i])
+            continue
+        if api == "chat":
+            items.append(msgs[i])
+            continue
+        m = parse(msgs[i].encode())
+        role = sval(m, "role")
+        if role == "tool":
+            items.append('{"type":"function_call_output","call_id":' + jstr(tids[i]) + ',"output":' + jstr(sval(m, "content")) + "}")
+            continue
+        content = sval(m, "content")
+        if content or role == "user":
+            items.append('{"role":' + jstr(role) + ',"content":' + jstr(content) + "}")
+        count = m.get("tool_calls", "a0")
+        for n in range(int(count[1:])):
+            t = f"tool_calls.{n}"
+            items.append('{"type":"function_call","call_id":' + jstr(sval(m, t + ".id")) +
+                         ',"name":' + jstr(sval(m, t + ".function.name")) + ',"arguments":' + jstr(sval(m, t + ".function.arguments")) + "}")
+    base = '{"model":' + jstr(model)
+    sampling = ',"temperature":' + temperature if temperature else ""
+    if api == "chat":
+        system = msgs[0]
+        if goal:
+            system = '{"role":"system","content":' + jstr(sval(parse(msgs[0].encode()), "content") + goal_block()) + "}"
+        return (base + ',"messages":[' + ",".join([system] + items) + '],"tools":' + TOOLS +
+                ',"stream":true,"stream_options":{"include_usage":true}' + sampling +
+                (',"max_tokens":' + str(max_tokens) if max_tokens > 0 else "") +
+                (',"reasoning_effort":' + jstr(effort) if effort else "") + "}").encode()
+    tools = parse(TOOLS.encode())
+    functions: list[str] = []
+    for n in range(4):
+        f = unflat(tools, f"{n}.function")
+        functions.append('{"type":"function","strict":false,' + f[1:])
+    instructions = sval(parse(msgs[0].encode()), "content") + goal_block()
+    return (base + ',"store":false,"stream":true,"include":["reasoning.encrypted_content"],"instructions":' + jstr(instructions) +
+            ',"input":[' + ",".join(items) + '],"tools":[' + ",".join(functions) + "]" + sampling +
+            (',"max_output_tokens":' + str(max_tokens) if max_tokens > 0 else "") +
+            (',"reasoning":{"effort":' + jstr(effort) + "}" if effort else "") + "}").encode()
+
+def models() -> list[str]:
+    code, body = http(url, key, b"", True)
+    try:
+        d = parse(body)
+    except BadJSON as e:
+        raise Failed(f"HTTP {code}, models are not JSON ({e})")
+    if code != 200:
+        raise Failed(f"HTTP {code}: {sval(d, 'error.message') if sval(d, 'error.message') else text(body[:300])}")
+    count = d.get("data", "")
+    if not count.startswith("a") or not isnum(count[1:]): raise Failed("models: missing data array")
+    names: list[str] = []
+    for n in range(int(count[1:])):
+        name = sval(d, f"data.{n}.id")
+        if not name: raise Failed("models: missing model id")
+        names.append(name)
+    return names
+
+def list_models() -> None:
+    global available
+    available = models()
+    for n in range(len(available)):
+        name = available[n]
+        say(f"{n + 1}. {name}" + (" *" if name == model else ""), "note")
+    if not available:
+        say("No models returned by the endpoint", "note")
+
+def too_long(code: int, msg: str) -> bool:
+    m = alower(msg)
+    return (code == 400 or code == 413) and ("context" in m or "too long" in m or "maximum" in m or "tokens" in m)
+
+
+def reasoning_item(d: dict[str, str], p: str) -> str:
+    """the Responses reasoning item that may go back: its encrypted state,
+    never the plaintext summary shown to the user"""
+    out = '{"type":"reasoning"'
+    rid = sval(d, p + ".id")
+    if rid:
+        out += ',"id":' + jstr(rid)
+    out += ',"summary":[]'
+    encrypted = sval(d, p + ".encrypted_content")
+    if encrypted:
+        out += ',"encrypted_content":' + jstr(encrypted)
+    return out + "}"
+
+def reasoning_text(d: dict[str, str], p: str) -> str:
+    out = ""
+    count = d.get(p + ".summary", "a0")
+    if count.startswith("a"):
+        for i in range(int(count[1:])):
+            out += sval(d, p + f".summary.{i}.text")
+    return out
+
+def show_thinking(full: str) -> None:
+    if not full:
+        return
+    thinking_piece(full)
+    finish_thinking()
+
+def thinking_message(full: str) -> str:
+    return '{"type":"thinking","content":' + jstr(full) + "}"
+
+def assistant_out(content: str, thinking: str, has_calls: bool) -> str:
+    """a stored assistant message without its closing brace; chat
+    answers carry their reasoning_content back to the endpoint, which
+    thinking models need for multi-turn tool use (Responses replays
+    its encrypted reasoning items instead, never the plaintext)"""
+    out = '{"role":"assistant","content":' + (jstr(content) if content or not has_calls else "null")
+    if api == "chat" and thinking:
+        out += ',"reasoning_content":' + jstr(thinking)
+    return out
+
+
+def place_thinking(full: str, mode: int) -> None:
+    """a completed thinking block on screen (and its metadata in full-screen mode)"""
+    if not full:
+        return
+    rows = thinking_rows(full, mode)
+    if not tui:
+        for row in rows:
+            for wrapped in wrap_one(row, plain_width()):
+                print(wrapped)
+        return
+    i = len(think_texts)
+    think_texts.append(full)
+    think_states.append(mode)
+    think_starts.append(len(tlines))
+    for row in rows:
+        tlines.append(row)
+        troles.append("thinking")
+        tstyles.append(look("thinking"))
+    think_ends.append(len(tlines))
+
+def ensure_thinking_block(full: str) -> None:
+    """hidden or never-drawn reasoning still has metadata, so /think show can open it"""
+    if not tui or not full:
+        return
+    if think_texts and think_texts[-1] == full:
+        return
+    place_thinking(full, 0)
+
+def thinking_display_mode() -> int:
+    return 2 if thinking_mode == "show" else 1 if thinking_mode == "fold" else 0
+
+def cycle_thinking() -> None:
+    """Ctrl-T or bare /think: whole, folded, hidden, around for the newest block"""
+    if not think_texts:
+        say("thinking: " + thinking_mode, "note")
+        return
+    i = len(think_texts) - 1
+    state = think_states[i]
+    replace_thinking(i, 1 if state == 2 else 0 if state == 1 else 2)
+    draw()
+
+def set_thinking(mode: str) -> None:
+    global thinking_mode
+    thinking_mode = mode
+    wanted = thinking_display_mode()
+    for i in range(len(think_texts)):
+        replace_thinking(i, wanted)
+    say("thinking: " + mode, "note")
+
+def turn() -> bool:
+    """one exchange: the answer goes into msgs, tools run; True when the
+    model is done (it called no tool)"""
+    global used, used_at, state, nudged, reason_nudged, last_failed, fail_repeats, repeat_stop, wait_started, last_content
+    wait_started = tryton.monotonic_ms()
+    if tui:
+        state = "requesting"
+        work_input()
+        draw()
+    else:
+        say(f"agent: waiting for {model} (Ctrl-C stops) ...", "note")
+    fit(False)
+    for attempt in range(2):
+        payload = request()
+        code, body = http(url, key, payload, False)
+        try:
+            d = parse(body)
+        except BadJSON as e:
+            raise Failed(f"HTTP {code}, an answer that is not JSON ({e}): {text(body[:300])}")
+        if code == 200 and ((api == "chat" and "choices.0.message" in d) or (api == "responses" and d.get("output", "").startswith("a"))): break
+        msg = sval(d, "error.message")
+        if attempt == 0 and too_long(code, msg) and len(msgs) > 2:
+            fit(True)
+            continue
+        if code == 400 and "reasoning_effort" in msg and "tools" in msg:
+            raise Failed("HTTP 400: use /effort none, or /api responses for function tools with reasoning")
+        hint401 = (" (no API key is set: put one in the profile in ~/.config/agent/config.json, or set OPENAI_API_KEY)"
+                   if code == 401 and not key else "")
+        raise Failed(f"HTTP {code}: {msg if msg else text(body[:300])}" + hint401)
+    rep_at = replaced_at          # '?' replacements per path in this answer (later parses rebind it)
+    m = "choices.0.message"
+    content = content_text(d, m + ".content")
+    finish_reason = sval(d, "choices.0.finish_reason") if api == "chat" else ""
+    truncated = finish_reason == "length" or finish_reason == "max_tokens" or finish_reason == "max_completion_tokens"
+    visible_thinking = ""
+    if api == "chat":
+        visible_thinking = sval(d, m + ".reasoning_content") or sval(d, m + ".reasoning")
+    calls: list[tuple[str, str, str, int]] = []
+    if api == "responses":
+        for i in range(int(d.get("output", "a0")[1:])):
+            p = f"output.{i}"
+            kind = sval(d, p + ".type")
+            if kind == "reasoning":
+                add("reasoning", "", reasoning_item(d, p))
+                visible_thinking += reasoning_text(d, p)
+            elif kind == "function_call":
+                cid = sval(d, p + ".call_id")
+                if not cid: raise Failed("Responses function call has no call_id")
+                rep = stream_final_replaced.get("response." + p + ".arguments", 0) if streamed_answer else rep_at.get(p + ".arguments", 0)
+                calls.append((cid, sval(d, p + ".name"), args_text(d, p + ".arguments"), rep))
+            elif kind == "message":
+                for j in range(int(d.get(p + ".content", "a0")[1:])):
+                    part = p + f".content.{j}"
+                    content += sval(d, part + ".text") + sval(d, part + ".refusal")
+        if sval(d, "status") == "failed":
+            raise Failed("Responses answer failed")
+        if sval(d, "status") == "incomplete":
+            if sval(d, "incomplete_details.reason") == "max_output_tokens":
+                truncated = True
+                finish_reason = "length"
+            else:
+                raise Failed("Responses answer incomplete")
+    last_content = content
+    if stream_thinking:
+        visible_thinking = stream_thinking
+    if visible_thinking:
+        if not streamed_answer:
+            show_thinking(visible_thinking)
+        ensure_thinking_block(visible_thinking)
+        add("thinking", "", thinking_message(visible_thinking))
+    if content.strip() and not streamed_answer:
+        say(content.strip(), "model")
+    n = 0
+    while m + f".tool_calls.{n}.function.name" in d:
+        t = m + f".tool_calls.{n}"
+        cid = sval(d, t + ".id")
+        rep = stream_replaced[n] if streamed_answer and n < len(stream_replaced) else rep_at.get(t + ".function.arguments", 0)
+        calls.append((cid if cid else f"call_{n}", sval(d, t + ".function.name"), args_text(d, t + ".function.arguments"), rep))
+        n += 1
+    if not calls and content:
+        tname, targs = text_call(content)
+        if tname:
+            say("agent: the model wrote this call as text; running it as a tool call", "note")
+            calls.append(("call_0", tname, targs, stream_content_replaced if streamed_answer else rep_at.get(m + ".content", 0)))
+    if truncated:
+        # A length stop can cut a call's arguments in half: run none of
+        # them, and tell the model plainly so it writes less at once.
+        add("assistant", "", assistant_out(content, visible_thinking, False) + "}")
+        completion = ival(d, "usage.output_tokens", 0) if api == "responses" else ival(d, "usage.completion_tokens", 0)
+        used = (ival(d, "usage.input_tokens", 0) + completion if api == "responses" else
+                ival(d, "usage.prompt_tokens", 0) + completion)
+        used_at = chars()
+        record_answer(completion, len(content) + len(visible_thinking))
+        say("agent: the answer was cut off by the output limit; no tool call from it was run", "error")
+        add("note", "", '{"role":"user","content":' + jstr(
+            "Your last answer was cut off by the output limit (finish_reason=" + finish_reason +
+            "), so none of its tool calls ran and any call in it may be incomplete. Continue the task, "
+            "but write less at once: split a large write into smaller files or follow it with edit calls, "
+            "and do not repeat the truncated call unchanged.") + "}")
+        return False
+    if not calls and not content.strip():
+        if visible_thinking.strip() and not reason_nudged:
+            # A thinking model can spend the whole answer on reasoning
+            # and stop with no text and no call (with thinking hidden
+            # or folded the user then sees nothing at all). That is
+            # not an answer: say so on screen and ask once, this task,
+            # for the answer itself.
+            reason_nudged = True
+            add("assistant", "", assistant_out(content, visible_thinking, False) + "}")
+            completion = ival(d, "usage.output_tokens", 0) if api == "responses" else ival(d, "usage.completion_tokens", 0)
+            used = (ival(d, "usage.input_tokens", 0) + completion if api == "responses" else
+                    ival(d, "usage.prompt_tokens", 0) + completion)
+            used_at = chars()
+            record_answer(completion, len(content) + len(visible_thinking))
+            say("agent: the model sent only reasoning, with no answer and no tool call; asking it for the answer", "note")
+            add("note", "", '{"role":"user","content":' + jstr(
+                "Your last reply contained only reasoning, with no answer and no tool call, so the "
+                "user saw no reply. Give the answer now, or call a tool if the task needs one.") + "}")
+            return False
+        if visible_thinking.strip():
+            raise Failed("the model sent only reasoning, with no answer and no tool call, twice in this task; "
+                         "nothing was run, and the task was left out of the conversation so it can be sent again")
+        raise Failed("the endpoint returned an empty answer with no tool call")
+    if not calls and not nudged and announces(content):
+        # One nudge a task: the model promised work but called nothing.
+        nudged = True
+        add("assistant", "", assistant_out(content, visible_thinking, False) + "}")
+        completion = ival(d, "usage.output_tokens", 0) if api == "responses" else ival(d, "usage.completion_tokens", 0)
+        used = (ival(d, "usage.input_tokens", 0) + completion if api == "responses" else
+                ival(d, "usage.prompt_tokens", 0) + completion)
+        used_at = chars()
+        record_answer(completion, len(content) + len(visible_thinking))
+        add("note", "", '{"role":"user","content":' + jstr(
+            "You described an action but called no tool. If the task still needs that action, "
+            "call the tool now; if the task is done, give the final answer without announcing "
+            "further work.") + "}")
+        return False
+    out = assistant_out(content, visible_thinking, len(calls) > 0)
+    if calls:
+        js: list[str] = []
+        for cid, name, args, rep in calls:
+            js.append('{"id":' + jstr(cid) + ',"type":"function","function":{"name":' + jstr(name) +
+                      ',"arguments":' + jstr(args) + "}}")
+        out += ',"tool_calls":[' + ",".join(js) + "]"
+    add("assistant", "", out + "}")
+    completion = ival(d, "usage.output_tokens", 0) if api == "responses" else ival(d, "usage.completion_tokens", 0)
+    used = (ival(d, "usage.input_tokens", 0) + completion if api == "responses" else
+            ival(d, "usage.prompt_tokens", 0) + completion)
+    used_at = chars()
+    record_answer(completion, len(content) + len(visible_thinking))
+    for cid, name, args, rep in calls:
+        if tui:
+            state = "tool " + name
+            work_input()
+        result = call_tool(name, args, rep)
+        event("tool", '{"id":' + jstr(cid) + ',"name":' + jstr(name) + ',"arguments":' + jstr(args) + ',"result":' + jstr(result) + '}', tool_status)
+        add("tool", cid, '{"role":"tool","tool_call_id":' + jstr(cid) + ',"content":' + jstr(result) + "}")
+        if tool_status != 0 or result.startswith("error:"):
+            failed = name + "\n" + args + "\n" + result
+            if failed == last_failed:
+                fail_repeats += 1
+            else:
+                last_failed = failed
+                fail_repeats = 1
+            if fail_repeats >= 3:
+                repeat_stop = True
+        else:
+            last_failed = ""
+            fail_repeats = 0
+    return not calls
+
+def session_ids() -> list[str]:
+    ids: list[str] = []
+    if os.path.isdir(session_dir):
+        for name in os.listdir(session_dir):
+            if name.endswith(".json") and valid_id(name[:-5]):
+                ids.append(name[:-5])
+    return sorted(ids)[::-1]
+
+def valid_id(s: str) -> bool:
+    parts = s.split("-")
+    if len(parts) != 2 or len(parts[0]) != 10 or not isnum(parts[0]) or len(parts[1]) != 32: return False
+    for c in parts[1]:
+        if c not in HEX: return False
+    return True
+
+def session_data(sid: str) -> dict[str, str]:
+    if not valid_id(sid): raise Failed("invalid session id")
+    with open(session_dir + "/" + sid + ".json") as f:
+        return parse(f.read().encode())
+
+def save_session() -> None:
+    os.makedirs(session_dir, mode=0o700, exist_ok=True)
+    rows: list[str] = []
+    for i in range(len(msgs)):
+        rows.append('{"kind":' + jstr(kinds[i]) + ',"id":' + jstr(tids[i]) + ',"value":' + jstr(msgs[i]) + "}")
+    data = ('{"id":' + jstr(session) + ',"started":' + str(started) + ',"cwd":' + jstr(session_cwd) +
+            ',"url":' + jstr(url) + ',"model":' + jstr(model) + ',"api":' + jstr(api) + ',"effort":' + jstr(effort) +
+            ',"goal":' + jstr(goal) +
+            ',"profile":' + jstr(profile_name) + ',"messages":[' + ",".join(rows) + "]}")
+    temp = session_dir + "/pending-" + str(os.getpid())
+    os.mkdir(temp, 0o700)
+    pending = temp + "/session"
+    try:
+        with open(pending, "w") as f:
+            os.chmod(pending, 0o600)
+            f.write(redact(data))
+        os.replace(pending, session_dir + "/" + session + ".json")
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+        os.rmdir(temp)
+    for sid in session_ids()[100:]:
+        os.unlink(session_dir + "/" + sid + ".json")
+
+def fresh_session() -> None:
+    global session, started, session_cwd, session_ready, msgs, kinds, tids, used, used_at, goal
+    goal = ""
+    now = int(time.time())
+    seq = now
+    ids = session_ids()
+    if ids:
+        seq = max(seq, int(ids[0].split("-")[0]) + 1)
+    sid = str(seq) + "-" + os.urandom(16).hex()
+    session_ready = False
+    started, session = now, sid
+    session_cwd = os.getcwd()
+    msgs, kinds, tids = [], [], []
+    used, used_at = 0, 0
+    add("system", "", '{"role":"system","content":' + jstr(system_prompt()) + "}")
+    session_ready = True
+
+def list_sessions() -> None:
+    global recent
+    recent = session_ids()
+    for n in range(len(recent)):
+        try:
+            d = session_data(recent[n])
+            first = ""
+            for i in range(int(d.get("messages", "a0")[1:])):
+                if sval(d, f"messages.{i}.kind") == "user":
+                    first = sval(parse(sval(d, f"messages.{i}.value").encode()), "content").split("\n")[0]
+                    break
+            say(f"{n + 1}. " + sval(d, "id") + " | " + str(ival(d, "started", 0)) + " | " + sval(d, "cwd") + " | " + first, "note")
+        except (OSError, BadJSON, ValueError):
+            say(f"{n + 1}. {recent[n]} (unreadable)", "note")
+    if not recent:
+        say("No saved sessions", "note")
+
+def resume_session(wanted: str) -> None:
+    global session, started, session_cwd, msgs, kinds, tids, url, model, api, effort, used, used_at, session_ready, recent, profile_name, key, goal
+    sid = wanted
+    elsewhere = ""
+    if not sid:
+        ids = session_ids()
+        for candidate in ids:
+            d = session_data(candidate)
+            if sval(d, "cwd") == os.getcwd():
+                sid = candidate
+                break
+        if not sid:
+            # none started here: the latest one, wherever it was started
+            if not ids: raise Failed("no saved sessions")
+            sid = ids[0]
+            elsewhere = sval(session_data(sid), "cwd")
+    elif isnum(sid):
+        if not recent:
+            recent = session_ids()                    # agent -r N: the numbers /sessions shows
+        n = int(sid)
+        if n < 1 or n > len(recent): raise Failed(f"session number is out of range: there are {len(recent)}; /sessions lists them")
+        sid = recent[n - 1]
+    d = session_data(sid)
+    new_msgs: list[str] = []
+    new_kinds: list[str] = []
+    new_tids: list[str] = []
+    for i in range(int(d.get("messages", "a0")[1:])):
+        p = f"messages.{i}"
+        value = sval(d, p + ".value")
+        parse(value.encode())
+        new_msgs.append(value)
+        new_kinds.append(sval(d, p + ".kind"))
+        new_tids.append(sval(d, p + ".id"))
+    new_api, new_effort = sval(d, "api"), sval(d, "effort")
+    if not new_msgs or new_kinds[0] != "system" or new_api not in ["chat", "responses"] or (new_effort and new_effort not in EFFORTS):
+        raise Failed("invalid saved session")
+    split_url(sval(d, "url"))
+    saved_profile = sval(d, "profile")
+    # A session never holds a key, so resolve one as at startup: the
+    # restored profile's key when it has one, then the environment,
+    # and what is left when both are empty is the key this agent
+    # already had (from the profile or environment it started with):
+    # a resume must not empty a key that was there and send the next
+    # request with no Authorization header at all.
+    running_key = key
+    profile_key = ""
+    if saved_profile and saved_profile in profile_names(config_doc):
+        apply_profile(saved_profile)
+        profile_key = key
+    apply_environment()
+    if not key:
+        key = profile_key if profile_key else running_key
+    session_ready = False
+    session, started, session_cwd = sid, ival(d, "started", 0), sval(d, "cwd")
+    msgs, kinds, tids = new_msgs, new_kinds, new_tids
+    url, model, api, effort = sval(d, "url"), sval(d, "model"), new_api, new_effort
+    goal = sval(d, "goal")          # a session saved before goals has none
+    used, used_at = 0, 0
+    note = "\n\nResume: tools now run in " + os.getcwd() + ", not necessarily the original directory."
+    prompt = sval(parse(msgs[0].encode()), "content")
+    if not prompt.endswith(note):
+        msgs[0] = '{"role":"system","content":' + jstr(prompt + note) + "}"
+    pending: list[str] = []
+    for i in range(len(msgs)):
+        if kinds[i] == "assistant":
+            m = parse(msgs[i].encode())
+            for n in range(int(m.get("tool_calls", "a0")[1:])):
+                pending.append(sval(m, f"tool_calls.{n}.id"))
+        elif kinds[i] == "tool" or kinds[i] == "dropped":
+            if tids[i] in pending:
+                rest: list[str] = []
+                for cid in pending:
+                    if cid != tids[i]:
+                        rest.append(cid)
+                pending = rest
+    for cid in pending:
+        add("tool", cid, '{"role":"tool","tool_call_id":' + jstr(cid) + ',"content":"interrupted before result saved; the tool may already have run"}')
+    session_ready = True
+    save_session()
+    if elsewhere:
+        say("No session was started in this directory; resuming the latest, started in " + elsewhere, "note")
+    if goal:
+        say("goal: " + goal, "note")
+
+def redraw_session() -> None:
+    """the transcript again from msgs: one frame at the end, not one a line
+    (a long session took minutes over a slow terminal)"""
+    global tlines, troles, tstyles, scroll, batch, think_texts, think_states, think_starts, think_ends, think_current, shown_any, last_role
+    shown_any, last_role = False, ""
+    tlines, troles, tstyles, scroll = [], [], [], 0
+    think_texts, think_states, think_starts, think_ends = [], [], [], []
+    think_current = -1
+    batch = True
+    try:
+        replay()
+    finally:
+        batch = False
+    say("Resumed session " + session, "note")
+
+def replay() -> None:
+    for i in range(1, len(msgs)):
+        if kinds[i] == "reasoning": continue
+        m = parse(msgs[i].encode())
+        content = sval(m, "content")
+        if kinds[i] == "thinking":
+            place_thinking(content, thinking_display_mode())
+        elif kinds[i] == "user":
+            say("You: " + content, "you")
+        elif kinds[i] == "assistant":
+            if content:
+                say(content, "model")
+            for n in range(int(m.get("tool_calls", "a0")[1:])):
+                p = f"tool_calls.{n}.function"
+                try:
+                    shown = tool_summary(sval(m, p + ".name"), parse(sval(m, p + ".arguments").encode()))
+                except BadJSON:
+                    shown = sval(m, p + ".name")
+                say(shown, "tool")
+        else:
+            show(content, False)
+
+def task_summary(turns: int, task_started: int) -> None:
+    """the one quiet line that ends a task: rounds, time, the
+    answers' tokens and their average speed, and the context"""
+    elapsed = max(1, tryton.monotonic_ms() - task_started)
+    secs = (elapsed + 500) // 1000
+    rate = task_tokens * 1000 // elapsed
+    pct = estimate() * 100 // context if context > 0 else 0
+    say(f"[done: {turns} round" + ("" if turns == 1 else "s") +
+        f", {secs} s, {task_tokens} tok at {rate} tok/s; context {pct}% of {fmt_size(context)}]", "note")
+
+def task(what: str) -> int:
+    global msgs, kinds, tids, used, used_at, nudged, reason_nudged, last_failed, fail_repeats, repeat_stop, task_tokens, goal
+    run = skill_task(what)              # /NAME [ARGS] of a skill, from any mode
+    if run:
+        what = run
+    task_tokens = 0
+    nudged = False
+    reason_nudged = False
+    last_failed = ""
+    fail_repeats = 0
+    repeat_stop = False
+    saved_used, saved_at = used, used_at
+    saved_msgs, saved_kinds, saved_tids = msgs.copy(), kinds.copy(), tids.copy()
+    tools_before = 0
+    for k in kinds:
+        if k == "tool":
+            tools_before += 1
+    task_started = tryton.monotonic_ms()
+    try:
+        add("user", "", '{"role":"user","content":' + jstr(what) + "}")
+        step = 0
+        turns = 0
+        continues = 0
+        while True:
+            while True:
+                done = turn()
+                turns += 1
+                if repeat_stop:
+                    say(f"agent: stopped: the same failing call repeated {fail_repeats} times in a row", "error")
+                    event("outcome", "rounds_limit", 3)
+                    return 3
+                if done:
+                    break
+                step += 1
+                if rounds > 0 and step % rounds == 0:
+                    # full screen asks whether to go on; plain modes stop
+                    if not tui or confirm(f"{step} rounds of tools. Go on for {rounds} more? [y/n]") != "y":
+                        say(f"agent: stopped after {step} rounds of tools", "error")
+                        event("outcome", "rounds_limit", 3)
+                        return 3
+            # an answer with no tool call ends the round; a standing
+            # goal the model has not said is reached goes on by
+            # itself, up to goal_rounds continuations (Esc, Ctrl-C
+            # and errors stop it through the handlers below)
+            if goal and goal_reached(last_content):
+                say("agent: goal reached", "note")
+                goal = ""
+                try:
+                    save_session()
+                except OSError as e:
+                    say(f"agent: cannot save session: {e}", "error")
+            elif goal:
+                if continues >= goal_rounds:
+                    task_summary(turns, task_started)
+                    say(f"agent: goal not reached after {continues} continuations; stopping, the goal is still set", "error")
+                    event("outcome", "rounds_limit", 3)
+                    return 3
+                continues += 1
+                say(f"agent: continuing toward the goal ({continues} of {goal_rounds})", "note")
+                add("note", "", '{"role":"user","content":' + jstr(
+                    "Continue toward the standing goal: " + goal +
+                    "\nThe goal is not reached yet. Keep working; when and only when it is "
+                    "fully reached, end your answer with a line containing only " + GOAL_DONE + ".") + "}")
+                continue
+            task_summary(turns, task_started)
+            event("outcome", "finished", 0)
+            return 0
+    except KeyboardInterrupt:
+        # Discard the interrupted exchange, including unmatched tool calls.
+        msgs, kinds, tids = saved_msgs, saved_kinds, saved_tids
+        used, used_at = saved_used, saved_at
+        try:
+            save_session()
+        except OSError as e:
+            say(f"agent: cannot save cancelled session: {e}", "error")
+        say("Request cancelled", "note")
+        event("outcome", "cancelled", 5)
+        return 5
+    except (Failed, OSError, ValueError) as e:
+        # Keep the conversation usable after a failure: when no tool
+        # ran in this task, the whole failed exchange (the user's
+        # message, any reasoning, a continuation note) is taken back
+        # out, so the next task does not follow a dangling user
+        # message or a note meant for a reply that never came; when
+        # tools did run their results stay, with only a trailing
+        # reasoning block or note dropped. The screen keeps what it
+        # showed; Up recalls the task as typed.
+        tools_now = 0
+        for k in kinds:
+            if k == "tool":
+                tools_now += 1
+        if tools_now <= tools_before:
+            msgs, kinds, tids = saved_msgs, saved_kinds, saved_tids
+            used, used_at = saved_used, saved_at
+        else:
+            while kinds and (kinds[-1] == "note" or kinds[-1] == "thinking"):
+                msgs.pop()
+                kinds.pop()
+                tids.pop()
+        try:
+            save_session()
+        except OSError as se:
+            say(f"agent: cannot save session after the failure: {se}", "error")
+        say(f"agent: {e}", "error")
+        event("outcome", "endpoint_failed", 4)
+        return 4
+
+# ---- skills ----
+# A skill is a directory with a SKILL.md: optional front matter between
+# --- lines (name:, description:), then instructions. Found in the
+# project's .agent/skills, the user's ~/.config/agent/skills and the
+# system's /usr/share/agent/skills (the first of a name wins). The model
+# sees their names and descriptions and reads a SKILL.md with the read
+# tool when a task needs it; /NAME [ARGS] runs one by hand.
+
+def skill_dirs() -> list[str]:
+    home = os.environ.get("HOME", "/root")
+    return [os.path.join(os.getcwd(), ".agent/skills"), home + "/.config/agent/skills", "/usr/share/agent/skills"]
+
+def skill_meta(path: str) -> list[str]:
+    """[name, description, body] of a SKILL.md (name empty: not read)"""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except (OSError, ValueError):
+        return ["", "", ""]
+    name, desc, body = "", "", text
+    if text.startswith("---"):
+        lines = text.split("\n")
+        end = -1
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                end = i
+                break
+        if end > 0:
+            for line in lines[1:end]:
+                if line.startswith("name:"):
+                    name = line[5:].strip()
+                elif line.startswith("description:"):
+                    desc = line[12:].strip()
+            body = "\n".join(lines[end + 1:])
+    return [name, desc, body.strip()]
+
+def skills() -> list[list[str]]:
+    """[name, description, path] of every skill found, by name"""
+    found: list[list[str]] = []
+    seen: list[str] = []
+    for d in skill_dirs():
+        if not os.path.isdir(d):
+            continue
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for e in entries:
+            p = os.path.join(d, e + "/SKILL.md")
+            if not os.path.isfile(p):
+                continue
+            meta = skill_meta(p)
+            name = meta[0] if meta[0] else e
+            if name in seen or name.startswith("/") or " " in name:
+                continue
+            seen.append(name)
+            found.append([name, meta[1], p])
+    return found
+
+COMMANDS = ["/ai", "/api", "/auto", "/clear", "/cmd", "/context", "/demo", "/effort", "/goal", "/help",
+            "/model", "/new", "/quit", "/resume", "/save", "/sessions", "/skills", "/theme", "/think", "/url"]
+
+def set_input(s: str) -> None:
+    """the input line's text replaced by s, the cursor at its end"""
+    term.line("RESET")
+    for ch in s:
+        term.line(ch)
+
+def complete_input() -> None:
+    """Tab: a /command or a skill's name, as far as the matches agree;
+    with several left, they are listed. The argument of /ai (profiles)
+    and /theme, /think, /api, /auto, /goal off complete too."""
+    text = term.text()
+    if not text.startswith("/") or "\n" in text:
+        return
+    cands: list[str] = []
+    if " " not in text:
+        for c in COMMANDS:
+            if c.startswith(text):
+                cands.append(c)
+        for sk in skills():
+            if ("/" + sk[0]).startswith(text) and ("/" + sk[0]) not in cands:
+                cands.append("/" + sk[0])
+    else:
+        parts = text.split(" ", 1)
+        head = parts[0]
+        word = parts[1]
+        words: list[str] = []
+        if head == "/ai":
+            words = profile_names(config_doc)
+        elif head == "/theme":
+            words = ["dark", "light"]
+        elif head == "/think":
+            words = ["show", "fold", "hide"]
+        elif head == "/api":
+            words = ["chat", "responses"]
+        elif head == "/auto":
+            words = ["on", "off"]
+        elif head == "/goal":
+            words = ["off"]
+        for w in words:
+            if w.startswith(word):
+                cands.append(head + " " + w)
+    if not cands:
+        return
+    cands = sorted(cands)
+    common = cands[0]
+    for c in cands[1:]:
+        n = 0
+        while n < len(common) and n < len(c) and common[n] == c[n]:
+            n += 1
+        common = common[:n]
+    if len(cands) == 1:
+        common += " "
+    if common != text:
+        set_input(common)
+    elif len(cands) > 1:
+        say("  ".join(cands), "note")
+
+def skill_task(line: str) -> str:
+    """the task text for /NAME [ARGS] when NAME is a skill, else empty"""
+    if not line.startswith("/"):
+        return ""
+    ws = line[1:].split(" ", 1)
+    name = ws[0]
+    args = ws[1].strip() if len(ws) > 1 else ""
+    for sk in skills():
+        if sk[0] == name:
+            body = skill_meta(sk[2])[2]
+            return (f"Use the skill \"{sk[0]}\" ({sk[2]}):\n\n{body}" +
+                    (f"\n\nArguments: {args}" if args else ""))
+    return ""
+
+def system_prompt() -> str:
+    s = INSTRUCTIONS.replace("{cwd}", os.getcwd())
+    found = skills()
+    if found:
+        s += ("\n\nSkills: instructions for particular kinds of task, each in a SKILL.md. "
+              "When a task matches one, read its file with the read tool first and follow it.")
+        for sk in found:
+            s += f"\n- {sk[0]}: {sk[1] if sk[1] else '(no description)'} ({sk[2]})"
+    if os.path.isfile("AGENTS.md"):
+        try:
+            with open("AGENTS.md") as f:
+                s += "\n\nThe project's AGENTS.md:\n\n" + clip(f.read())
+        except (OSError, ValueError) as e:
+            say(f"agent: AGENTS.md: {e}", "error")
+    return s
+
+HELP = """Enter sends a task; Tab completes a /command; a paste keeps its lines (Alt-Enter adds one); PgUp/PgDn scroll; Up/Down recall; Esc or Ctrl-C stops work; Ctrl-T folds thinking; Ctrl-D quits.
+/ai [NAME]            list profiles, or switch to one
+/model [NAME|N]      select a model (no word: list endpoint models)
+/url [URL]           the endpoint, as -u
+/api [chat|responses] the API, as -a (no word: show)
+/effort [EFFORT]     none, minimal, low, medium, high or xhigh (no word: show)
+/context [N]         the context in tokens, as -c
+/auto [on|off]       run tools without asking (as -y), or ask again
+/theme [dark|light]  colors for a dark or a light terminal (no word: switch)
+/think [show|fold|hide] reasoning display (no word: cycle the newest block; Ctrl-T too)
+/save                save url, model, api, effort, context, thinking and theme
+/goal [TEXT|off]     a standing goal: shown, set, or cleared; while set, work goes on by itself
+/cmd                 the last sh command in full (a header shows its first line)
+/skills              the skills found (/NAME [ARGS] runs one; Tab completes commands and skills)
+/sessions            list recent saved sessions
+/resume N|ID         load a saved conversation
+/new                 start a fresh conversation (/clear is an alias)
+/demo                show every element of this screen (nothing is sent)
+/quit                leave (as Ctrl-D)"""
+
+def hint() -> None:
+    say("Enter sends, PgUp/PgDn scroll, Esc or Ctrl-C stops work, Ctrl-D quits; /help lists the commands, /goal TEXT sets a standing goal.", "note")
+
+def demo() -> None:
+    say("You: a task as you typed it", "you")
+    say("# A model's answer\n\nIt is **done**: run `make hello` to build it.\n\n```c\nint main(void) { return 0; }\n```\n\n- one thing\n- another", "model")
+    say("▸ sh make hello", "tool")
+    show("cc -o hello hello.c\n[exit status 0]", False)
+    say("▸ edit hello.c +1 -1", "tool")
+    show_diff('\tprintf("hello\\n");', '\tprintf("hello, trinix\\n");')
+    say("Request cancelled", "note")
+    say("agent: an error", "error")
+    try:
+        a = confirm("A question, as before a tool runs: [y/n/a]")
+    except KeyboardInterrupt:
+        a = "n"
+    say(f"demo: the answer was {a}", "note")
+
+def command(line: str) -> bool:
+    """a /command typed in the full-screen mode; True to quit"""
+    global model, url, context, theme, effort, api, ask, used, used_at, scroll, tlines, troles, tstyles, available, think_texts, think_states, think_starts, think_ends, think_current, goal, shown_any, last_role
+    ws = line.split()
+    c = ws[0]
+    arg = " ".join(ws[1:])
+    if c == "/help":
+        say(HELP, "note")
+    elif c == "/goal":
+        if not arg:
+            say("goal: " + goal if goal else "goal: none (set one with /goal TEXT, clear it with /goal off)", "note")
+        elif arg == "off":
+            goal = ""
+            say("goal: off", "note")
+        else:
+            goal = arg
+            say("goal: " + goal, "note")
+        try:
+            save_session()          # a goal set before any task is kept too
+        except OSError as e:
+            say(f"agent: cannot save session: {e}", "error")
+    elif c == "/cmd":
+        if last_command:
+            say(last_command, "out")
+        else:
+            say("agent: no sh command yet", "note")
+    elif c == "/quit":
+        return True
+    elif c == "/ai":
+        names = profile_names(config_doc)
+        if not arg:
+            for name in names:
+                say(name + (" *" if name == profile_name else ""), "note")
+            if not names:
+                say("No profiles", "note")
+        elif arg not in names:
+            say("agent: no such profile: " + arg, "error")
+        else:
+            apply_profile(arg)
+            apply_environment()
+            say("profile: " + arg + " (" + model + " at " + url + ")", "note")
+    elif c == "/model":
+        try:
+            if not arg:
+                list_models()
+            elif isnum(arg):
+                if not available:
+                    list_models()
+                if int(arg) < 1 or int(arg) > len(available): raise Failed("model number is out of range")
+                model = available[int(arg) - 1]
+            else:
+                model = arg
+            say(f"model: {model}", "note")
+        except KeyboardInterrupt:
+            say("Request cancelled", "note")
+            event("outcome", "cancelled", 5)
+        except (Failed, OSError, ValueError) as e:
+            say(f"agent: {e}", "error")
+    elif c == "/url":
+        if arg:
+            try:
+                split_url(arg)
+                url = arg
+                available = []
+            except Failed as e:
+                say(f"agent: {e}", "error")
+                return False
+        say(f"endpoint: {url}", "note")
+    elif c == "/api":
+        if arg and arg not in ["chat", "responses"]:
+            say("agent: api must be chat or responses", "error")
+            return False
+        if arg:
+            api = arg
+        say("api: " + api, "note")
+    elif c == "/effort":
+        if arg and arg not in EFFORTS:
+            say("agent: effort must be none, minimal, low, medium, high or xhigh", "error")
+            return False
+        if arg:
+            effort = arg
+        say("effort: " + (effort if effort else "unset"), "note")
+    elif c == "/context":
+        if arg and (not isnum(arg) or int(arg) < 1000):
+            say(f"agent: {arg}: the context is a number of tokens, 1000 or more", "error")
+            return False
+        if arg:
+            context = int(arg)
+        say(f"context: {context} tokens", "note")
+    elif c == "/auto":
+        if arg != "" and arg != "on" and arg != "off":
+            say("agent: /auto takes on or off", "error")
+            return False
+        ask = arg == "off"
+        say("tools run without asking" if not ask else "each tool call asks first", "note")
+    elif c == "/think":
+        if arg and arg not in ["show", "fold", "hide"]:
+            say("agent: /think takes show, fold or hide", "error")
+            return False
+        if arg:
+            set_thinking(arg)
+        else:
+            cycle_thinking()
+    elif c == "/theme":
+        if arg != "" and arg != "dark" and arg != "light":
+            say("agent: /theme takes dark or light", "error")
+            return False
+        theme = arg if arg else ("light" if theme == "dark" else "dark")
+        for k in range(len(troles)):
+            tstyles[k] = look(troles[k])
+        say(f"theme: {theme}", "note")
+    elif c == "/save":
+        try:
+            save_config()
+        except (Failed, OSError, ValueError) as e:
+            say(f"agent: {e}", "error")
+    elif c == "/sessions" or c == "/resume":
+        try:
+            if c == "/sessions":
+                list_sessions()
+            else:
+                if not arg: raise Failed("use /resume N or /resume ID")
+                resume_session(arg)
+                redraw_session()
+        except (Failed, OSError, BadJSON, ValueError) as e:
+            say(f"agent: {e}", "error")
+    elif c == "/clear" or c == "/new":
+        fresh_session()
+        used, used_at, scroll = 0, 0, 0
+        shown_any, last_role = False, ""
+        tlines, troles, tstyles = [], [], []
+        think_texts, think_states, think_starts, think_ends = [], [], [], []
+        think_current = -1
+        hint()
+    elif c == "/demo":
+        demo()
+    elif c == "/skills":
+        found = skills()
+        if not found:
+            say("No skills (put one in ~/.config/agent/skills/NAME/SKILL.md or .agent/skills/NAME/SKILL.md)", "note")
+        for sk in found:
+            say(f"/{sk[0]}  {sk[1] if sk[1] else '(no description)'}  ({sk[2]})", "note")
+    else:
+        say(f"agent: {c}: no such command; /help lists them", "error")
+    if len(msgs) > 1:
+        try:
+            save_session()
+        except OSError as e:
+            say(f"agent: cannot save session: {e}", "error")
+    return False
+
+def process_line(line: str) -> bool:
+    """one submitted line at the prompt; True when agent should leave"""
+    global working
+    run = skill_task(line)              # /NAME [ARGS] of a skill: a task
+    if line.startswith("/") and not run:
+        return command(line)
+    if run:
+        line = run
+    working = True
+    try:
+        task(line)
+    finally:
+        working = False
+    return False
+
+def drain_queued() -> bool:
+    """send what Enter queued during the last turn, oldest first"""
+    while queued_input:
+        line = queued_input.pop(0)
+        say("You: " + line, "you")
+        if process_line(line):
+            return True
+    return False
+
+def load_history() -> None:
+    lines: list[str] = []
+    try:
+        with open(history_path) as f:
+            for line in f:
+                if line.endswith("\n"):
+                    line = line[:len(line) - 1]
+                if line.endswith("\r"):
+                    line = line[:len(line) - 1]
+                if line:
+                    lines.append(line)
+        term.sethistory(lines)
+    except (OSError, ValueError):
+        pass
+
+def save_history() -> None:
+    folder = os.path.dirname(history_path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    temp = history_path + "." + str(os.getpid())
+    os.mkdir(temp, 0o700)
+    pending = temp + "/history"
+    try:
+        with open(pending, "w") as f:
+            os.chmod(pending, 0o600)
+            for line in term.history():
+                f.write(line + "\n")
+        os.replace(pending, history_path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+        os.rmdir(temp)
+
+def ppath(name: str, field: str) -> str:
+    return "profiles." + name + "." + field
+
+def prof_value(d: dict[str, str], name: str, field: str) -> str:
+    v = d.get(ppath(name, field), "")
+    return v[1:] if v.startswith("s") or v.startswith("n") else ""
+
+def profile_names(d: dict[str, str]) -> list[str]:
+    names: list[str] = []
+    prefix = "profiles."
+    for k in d:
+        if k.startswith(prefix):
+            rest = k[len(prefix):]
+            if "." not in rest and rest and d[k].startswith("o"):
+                names.append(rest)
+    return names
+
+def valid_temperature(s: str) -> bool:
+    """a decimal from 0 to 2 written with digits and at most one dot;
+    Tryton has no floats, so the text itself is what gets sent"""
+    parts = s.split(".")
+    if len(parts) > 2 or not isnum(parts[0]) or int(parts[0]) > 2:
+        return False
+    if len(parts) == 2:
+        if not isnum(parts[1]):
+            return False
+        if int(parts[0]) == 2 and int(parts[1]) != 0:
+            return False
+    return True
+
+def validate_config(d: dict[str, str]) -> None:
+    fields = ["url", "model", "api", "effort", "context", "rounds", "goal_rounds", "thinking", "key", "temperature", "max_tokens", "sh_timeout"]
+    for k in d:
+        if k == "":
+            raise Failed("config.json: the top level must be an object")
+        v = d[k]
+        if k == "profile" or k == "theme":
+            if not v.startswith("s"): raise Failed("config.json: " + k + " must be a string")
+            continue
+        if k == "profiles":
+            if not v.startswith("o"): raise Failed("config.json: profiles must be an object")
+            continue
+        if not k.startswith("profiles."):
+            raise Failed("config.json: unknown setting " + k.split(".")[0])
+        rest = k[len("profiles."):]
+        if "." not in rest:
+            if not v.startswith("o"): raise Failed("config.json: profile " + rest + " must be an object")
+            continue
+        parts = rest.split(".")
+        if len(parts) != 2 or not parts[0]:
+            raise Failed("config.json: profile objects hold only settings")
+        if parts[1] not in fields:
+            raise Failed("config.json: unknown profile setting " + parts[1])
+        if parts[1] == "context":
+            if ((not v.startswith("n") and not v.startswith("s")) or not isnum(v[1:])
+                    or int(v[1:]) < 1000):
+                raise Failed("config.json: context must be a number of tokens, 1000 or more")
+        elif parts[1] == "rounds":
+            if (not v.startswith("n") and not v.startswith("s")) or not isnum(v[1:]):
+                raise Failed("config.json: rounds must be a number, 0 for no limit")
+        elif parts[1] == "goal_rounds":
+            if (not v.startswith("n") and not v.startswith("s")) or not isnum(v[1:]) or int(v[1:]) < 1:
+                raise Failed("config.json: goal_rounds must be a number, 1 or more")
+        elif parts[1] == "max_tokens":
+            if (not v.startswith("n") and not v.startswith("s")) or not isnum(v[1:]):
+                raise Failed("config.json: max_tokens must be a number, 0 for no output cap")
+        elif parts[1] == "sh_timeout":
+            if (not v.startswith("n") and not v.startswith("s")) or not isnum(v[1:]):
+                raise Failed("config.json: sh_timeout must be a number of seconds, 0 for no limit")
+        elif parts[1] == "temperature":
+            if (not v.startswith("n") and not v.startswith("s")) or not valid_temperature(v[1:]):
+                raise Failed("config.json: temperature must be a number from 0 to 2, as 0.2")
+        elif not v.startswith("s"):
+            raise Failed("config.json: " + parts[1] + " must be a string")
+    theme_value = sval(d, "theme")
+    if theme_value and theme_value != "dark" and theme_value != "light":
+        raise Failed("config.json: theme must be dark or light")
+    for name in profile_names(d):
+        api_value = prof_value(d, name, "api")
+        if api_value and api_value not in ["chat", "responses"]:
+            raise Failed("config.json: api must be chat or responses")
+        effort_value = prof_value(d, name, "effort")
+        if effort_value and effort_value not in EFFORTS:
+            raise Failed("config.json: invalid effort")
+        thinking_value = prof_value(d, name, "thinking")
+        if thinking_value and thinking_value not in ["show", "fold", "hide"]:
+            raise Failed("config.json: thinking must be show, fold or hide")
+        url_value = prof_value(d, name, "url")
+        if url_value:
+            split_url(url_value)
+    chosen = sval(d, "profile")
+    if chosen and chosen not in profile_names(d):
+        raise Failed("config.json: no such profile: " + chosen)
+
+def config_has_key(d: dict[str, str]) -> bool:
+    for name in profile_names(d):
+        if prof_value(d, name, "key"):
+            return True
+    return False
+
+def read_old_config() -> dict[str, str]:
+    values: dict[str, str] = {}
+    with open(config_path) as f:
+        for line in f:
+            words = line.strip().split()
+            if not words or words[0].startswith("#"): continue
+            if len(words) < 2: raise Failed("config: expected key value")
+            name = words[0]
+            if name not in ["url", "model", "context", "key", "theme", "effort", "api", "temperature", "max_tokens", "sh_timeout"]: raise Failed("config: unknown setting")
+            values[name] = " ".join(words[1:])
+    return values
+
+def old_config_doc(values: dict[str, str]) -> dict[str, str]:
+    d: dict[str, str] = {}
+    d["profile"] = "sdefault"
+    if "theme" in values:
+        d["theme"] = "s" + values["theme"]
+    count = 0
+    for name in ["url", "model", "api", "effort", "context", "key", "temperature", "max_tokens", "sh_timeout"]:
+        if name in values:
+            d[ppath("default", name)] = "s" + values[name]
+            count += 1
+    d["profiles"] = "o1"
+    d["profiles.default"] = "o" + str(count)
+    return d
+
+def read_config() -> dict[str, str]:
+    global config_kind
+    if os.path.exists(config_json_path):
+        config_kind = "json"
+        with open(config_json_path) as f:
+            raw = f.read()
+        if not raw.lstrip().startswith("{"):
+            raise Failed("config.json: the top level must be an object at byte 0")
+        try:
+            d = parse(raw.encode())
+        except BadJSON as e:
+            raise Failed(f"config.json: {e}")
+        validate_config(d)
+        if config_has_key(d) and os.stat(config_json_path).st_mode & 0o077:
+            raise Failed("config.json: refusing key in a file readable by others; chmod 600 ~/.config/agent/config.json")
+        return d
+    if os.path.exists(config_path):
+        config_kind = "old"
+        values = read_old_config()
+        if "key" in values and os.stat(config_path).st_mode & 0o077:
+            raise Failed("config: refusing key in a file readable by others; chmod 600 ~/.config/agent/config")
+        d = old_config_doc(values)
+        validate_config(d)
+        return d
+    config_kind = "none"
+    empty: dict[str, str] = {}
+    return empty
+
+def selected_profile(d: dict[str, str]) -> str:
+    chosen = sval(d, "profile")
+    if chosen:
+        return chosen
+    names = profile_names(d)
+    return names[0] if names else ""
+
+def apply_profile(name: str) -> None:
+    global profile_name, url, key, stored_key, model, ctx, api, effort, available, context, rounds, goal_rounds, thinking_mode, temperature, max_tokens, sh_timeout
+    profile_name = name
+    url = prof_value(config_doc, name, "url") or "https://api.openai.com/v1"
+    key = prof_value(config_doc, name, "key")
+    stored_key = key
+    model = prof_value(config_doc, name, "model") or "gpt-4.1-mini"
+    ctx = prof_value(config_doc, name, "context") or "32768"
+    api = prof_value(config_doc, name, "api") or "chat"
+    effort = prof_value(config_doc, name, "effort")
+    context = int(ctx)
+    rv = prof_value(config_doc, name, "rounds")
+    rounds = int(rv) if isnum(rv) else ROUNDS
+    gv = prof_value(config_doc, name, "goal_rounds")
+    goal_rounds = int(gv) if isnum(gv) and int(gv) >= 1 else GOAL_ROUNDS
+    thinking_mode = prof_value(config_doc, name, "thinking") or "fold"
+    temperature = prof_value(config_doc, name, "temperature") or "0.2"
+    mv = prof_value(config_doc, name, "max_tokens")
+    max_tokens = int(mv) if isnum(mv) else 8192
+    sv = prof_value(config_doc, name, "sh_timeout")
+    sh_timeout = int(sv) if isnum(sv) else 120
+    available = []
+
+def apply_environment() -> None:
+    global url, key, model, ctx, context
+    if "OPENAI_BASE_URL" in os.environ:
+        url = os.environ["OPENAI_BASE_URL"]
+    if "OPENAI_API_KEY" in os.environ:
+        key = os.environ["OPENAI_API_KEY"]
+    if "OPENAI_MODEL" in os.environ:
+        model = os.environ["OPENAI_MODEL"]
+    if "AGENT_CONTEXT" in os.environ:
+        ctx = os.environ["AGENT_CONTEXT"]
+    if isnum(ctx):
+        context = int(ctx)
+
+def profile_json(name: str, current: bool) -> str:
+    rows: list[str] = []
+    for field in ["url", "model", "api", "effort", "context", "rounds", "goal_rounds", "thinking", "temperature", "max_tokens", "sh_timeout", "key"]:
+        raw = config_doc.get(ppath(name, field), "")
+        if current and field != "key":
+            if field == "context":
+                rows.append('      "context": ' + str(context))
+            elif field == "rounds":
+                if rounds != ROUNDS:
+                    rows.append('      "rounds": ' + str(rounds))
+            elif field == "goal_rounds":
+                if goal_rounds != GOAL_ROUNDS:
+                    rows.append('      "goal_rounds": ' + str(goal_rounds))
+            elif field == "temperature":
+                if temperature != "0.2":
+                    rows.append('      "temperature": ' + temperature)
+            elif field == "max_tokens":
+                if max_tokens != 8192:
+                    rows.append('      "max_tokens": ' + str(max_tokens))
+            elif field == "sh_timeout":
+                if sh_timeout != 120:
+                    rows.append('      "sh_timeout": ' + str(sh_timeout))
+            elif field == "effort":
+                if effort:
+                    rows.append('      "effort": ' + jstr(effort))
+            elif field == "thinking":
+                rows.append('      "thinking": ' + jstr(thinking_mode))
+            elif field == "url":
+                rows.append('      "url": ' + jstr(url))
+            elif field == "model":
+                rows.append('      "model": ' + jstr(model))
+            elif field == "api":
+                rows.append('      "api": ' + jstr(api))
+        elif raw.startswith("s") or raw.startswith("n"):
+            value = raw[1:] if raw.startswith("n") else jstr(raw[1:])
+            rows.append("      " + jstr(field) + ": " + value)
+    if not rows:
+        return "    " + jstr(name) + ": {}"
+    return "    " + jstr(name) + ": {\n" + ",\n".join(rows) + "\n    }"
+
+def save_config() -> None:
+    global profile_name, config_doc
+    name = profile_name if profile_name else "default"
+    profile_name = name
+    config_doc["profile"] = "s" + name
+    config_doc["theme"] = "s" + theme
+    config_doc["profiles"] = "o1"
+    config_doc["profiles." + name] = "o1"
+    config_doc[ppath(name, "url")] = "s" + url
+    config_doc[ppath(name, "model")] = "s" + model
+    config_doc[ppath(name, "api")] = "s" + api
+    config_doc[ppath(name, "context")] = "n" + str(context)
+    config_doc[ppath(name, "thinking")] = "s" + thinking_mode
+    ep = ppath(name, "effort")
+    if effort:
+        config_doc[ep] = "s" + effort
+    elif ep in config_doc:
+        del config_doc[ep]
+    names = profile_names(config_doc)
+    if name not in names:
+        names.append(name)
+    objects: list[str] = []
+    for pname in names:
+        objects.append(profile_json(pname, pname == name))
+    data = ('{\n  "profile": ' + jstr(name) + ',\n  "theme": ' + jstr(theme) +
+            ',\n  "profiles": {\n' + ",\n".join(objects) + '\n  }\n}\n')
+    folder = os.path.dirname(config_json_path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    temp = config_json_path + "." + str(os.getpid())
+    os.mkdir(temp, 0o700)
+    pending = temp + "/config.json"
+    try:
+        with open(pending, "w") as f:
+            os.chmod(pending, 0o600)
+            f.write(data)
+        os.replace(pending, config_json_path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+        os.rmdir(temp)
+    say("Configuration saved", "note")
+
+def usage() -> None:
+    say("usage: agent [-y] [-P PROFILE] [-m MODEL] [-u URL] [-c TOKENS] [-e EFFORT] [-a API] [-r [ID]] [--rounds N] [--log FILE] [TASK ...]", "error")
+    sys.exit(2)
+EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"]
+effort = ""
+temperature = "0.2"             # sent as written; a profile decimal
+max_tokens = 8192               # per-answer output cap; 0 sends none
+sh_timeout = 120                # seconds one sh call may run; 0 for no limit
+rounds = ROUNDS
+key, stored_key = "", ""
+tui = False
+batch = False               # say() leaves the frame to whoever ends the batch
+question, state = "", "ready"
+scroll = 0
+theme = "dark"
+tlines: list[str] = []          # the full-screen transcript, a line each,
+troles: list[str] = []          # with its role
+tstyles: list[str] = []         # and that role's style in the theme
+config_path = os.path.join(os.environ.get("HOME", "/root"), ".config/agent/config")
+config_json_path = config_path + ".json"
+history_path = os.path.join(os.environ.get("HOME", "/root"), ".local/share/agent/history")
+config_kind = "none"
+config_doc: dict[str, str] = {}
+profile_name = ""
+try:
+    config_doc = read_config()
+    profile_name = selected_profile(config_doc)
+    if profile_name:
+        apply_profile(profile_name)
+    else:
+        url = "https://api.openai.com/v1"
+        key = ""
+        model = "gpt-4.1-mini"
+        ctx = "32768"
+        api = "chat"
+        effort = ""
+        stored_key = ""
+    apply_environment()
+    theme = sval(config_doc, "theme") or "dark"
+except (Failed, OSError, ValueError) as e:
+    say(f"agent: {e}", "error")
+    sys.exit(2)
+if config_kind == "old":
+    say("agent: ~/.config/agent/config is the old format; /save writes config.json", "note")
+logfile = ""
+session = os.urandom(16).hex()
+session_ready = False
+session_dir = os.path.join(os.environ.get("HOME", "/root"), ".local/share/agent/sessions")
+started = 0
+session_cwd = ""
+recent: list[str] = []
+resume = False
+resume_id = ""
+tool_status = 0
+sh_counter = 0
+nudged = False                  # this task already got its continue-nudge
+reason_nudged = False           # ... and its reasoning-only nudge
+last_failed = ""                # name, arguments and result of the last failed call
+fail_repeats = 0                # how many times in a row it failed identically
+repeat_stop = False             # task() stops: the same failing call kept repeating
+ask = True
+used = 0                    # tokens of the conversation at the last answer
+used_at = 0                 # chars() then
+words: list[str] = []
+flag_model = ""
+flag_url = ""
+flag_ctx = ""
+flag_effort = ""
+flag_api = ""
+flag_profile = ""
+flag_rounds = ""
+have_model = False
+have_url = False
+have_ctx = False
+have_effort = False
+have_api = False
+have_profile = False
+i = 1
+while i < len(sys.argv):
+    w = sys.argv[i]
+    if w == "-r":
+        resume = True
+        if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("-"):
+            i += 1
+            resume_id = sys.argv[i]
+    elif w == "-y":
+        ask = False
+    elif (w == "-m" or w == "-u" or w == "-c" or w == "-e" or w == "-a" or w == "-P" or w == "--profile" or w == "--log" or w == "--rounds") and i + 1 < len(sys.argv):
+        i += 1
+        if w == "-m":
+            flag_model = sys.argv[i]
+            have_model = True
+        elif w == "-c":
+            flag_ctx = sys.argv[i]
+            have_ctx = True
+        elif w == "-a":
+            flag_api = sys.argv[i]
+            have_api = True
+            if flag_api not in ["chat", "responses"]: usage()
+        elif w == "-e":
+            flag_effort = sys.argv[i]
+            have_effort = True
+            if flag_effort not in EFFORTS: usage()
+        elif w == "-P" or w == "--profile":
+            flag_profile = sys.argv[i]
+            have_profile = True
+        elif w == "--log":
+            logfile = sys.argv[i]
+        elif w == "--rounds":
+            flag_rounds = sys.argv[i]
+            if not isnum(flag_rounds): usage()
+        else:
+            flag_url = sys.argv[i]
+            have_url = True
+    elif w.startswith("-") and not words:
+        usage()
+    else:
+        words.append(w)
+    i += 1
+if have_profile:
+    if flag_profile not in profile_names(config_doc):
+        say("agent: no such profile: " + flag_profile, "error")
+        sys.exit(2)
+    apply_profile(flag_profile)
+    apply_environment()
+listing = have_model and flag_model == "list"   # -m list: the configured model stays current
+if have_model and not listing:
+    model = flag_model
+if have_url:
+    url = flag_url
+if have_ctx:
+    ctx = flag_ctx
+if have_effort:
+    effort = flag_effort
+if have_api:
+    api = flag_api
+if flag_rounds:
+    rounds = int(flag_rounds)
+initial_model = model
+if not isnum(ctx) or int(ctx) < 1000:
+    say(f"agent: {ctx}: the context is a number of tokens, 1000 or more", "error")
+    sys.exit(2)
+context = int(ctx)
+try:
+    split_url(url)
+except Failed as e:
+    say(f"agent: {e}", "error")
+    sys.exit(2)
+msgs: list[str] = []
+kinds: list[str] = []
+tids: list[str] = []
+try:
+    if resume:
+        resume_session(resume_id)
+    else:
+        fresh_session()
+except (Failed, OSError, BadJSON, ValueError) as e:
+    say(f"agent: session: {e}", "error")
+    sys.exit(2)
+available: list[str] = []
+term.interrupts()
+if listing:
+    try:
+        list_models()
+        event("outcome", "finished", 0)
+    except KeyboardInterrupt:
+        event("outcome", "cancelled", 5)
+        sys.exit(5)
+    except (Failed, OSError, ValueError) as e:
+        say(f"agent: {e}", "error")
+        event("outcome", "endpoint_failed", 4)
+        sys.exit(4)
+elif words:
+    sys.exit(task(" ".join(words)))
+elif ask and term.start():
+    tui = True
+    load_history()
+    hint()
+    if resume:
+        redraw_session()
+    try:
+        state = "ready"
+        draw()
+        quit_now = False
+        while True:
+            if drain_queued():
+                break
+            state = "ready"
+            draw()
+            k = term.key(-1)
+            if k == "ESCAPE":
+                draw_input()            # alone at the prompt it is harmless
+                continue
+            if k == "CTRL-T":
+                cycle_thinking()
+                continue
+            if k == "TAB" and not term.pasting():
+                complete_input()
+                draw()
+                continue
+            if k == "PGUP" or k == "PGDN" or k == "RESIZE":
+                ui_event(k)
+                continue
+            action = term.line(k)
+            if action == "eof": break
+            if action != "submit":
+                draw_input()            # a key in the input line: redraw just that
+                continue
+            entered = term.text()
+            line = entered.strip()
+            if not line: break
+            save_typed_history()
+            say("You: " + line, "you")
+            term.line("RESET")
+            try:
+                if process_line(line): break
+            except EOFError:
+                break
+            except (Failed, OSError, BadJSON, ValueError) as e:
+                say(f"agent: {e}", "error")
+            state = "ready"
+            draw()
+    finally:
+        term.stop()
+else:
+    outcome = 0
+    try:
+        while True:
+            try:
+                line = input("> ").strip()
+            except EOFError:
+                break
+            if not line: break
+            if line == "/goal" or line.startswith("/goal ") or line == "/cmd":
+                # in the plain modes only these two are commands, so a
+                # goal can be set from a pipe or a script too; the
+                # other / commands are full-screen ones
+                if process_line(line): break
+                continue
+            outcome = task(line)
+            if outcome != 0: break
+    except KeyboardInterrupt:
+        event("outcome", "cancelled", 5)
+        outcome = 5
+    sys.exit(outcome)

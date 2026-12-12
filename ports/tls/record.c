@@ -2,8 +2,56 @@
  * their protection with ChaCha20-Poly1305 (RFC 8439) or AES-128-GCM,
  * alerts, and the key schedule's HKDF (RFC 5869) on SHA-256. */
 #include "tlsint.h"
+#ifdef __trivm__
+#include "tomcrypt_trivm.h"                /* rijndael_trivm_ctr */
+#endif
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/crypto.h>
 
-int tls_sha256 = -1;
+/* the machine's crypto engine (crypto(4)), when it has one: the VisionFive
+ * 2's does AES-128-GCM some ten times faster than this code. Opened once
+ * a process; a failing call turns it off and the records go on here. */
+static int hwfd = -2;
+
+int tls_hw_aes(void)
+{
+    if (hwfd == -2) hwfd = open("/dev/crypto", O_RDWR | O_CLOEXEC);
+    return hwfd >= 0;
+}
+
+/* AES-128-GCM of a record by the engine, in place; decrypting, tag gets
+ * the record's own tag when it matched (so the caller's comparison
+ * passes) and its complement when not. 0, or -1: do it here */
+static int hwgcm(struct tls_key *k, const unsigned char *nc, const unsigned char *aad, long alen,
+                 unsigned char *p, long n, int enc, unsigned char *tag)
+{
+    struct crypto_aes a;
+    unsigned char iv[12];
+    if (!tls_hw_aes() || n > CRYPTO_MAX || alen > CRYPTO_AAD_MAX) return -1;
+    memcpy(iv, nc, 12);
+    a.op = enc ? CRYPTO_ENCRYPT : CRYPTO_DECRYPT;
+    a.mode = CRYPTO_GCM;
+    a.keylen = k->keylen;
+    a.key = (long)k->key;
+    a.iv = (long)iv;
+    a.aad = (long)aad;
+    a.aadlen = alen;
+    a.src = a.dst = (long)p;
+    a.len = n;
+    a.tag = (long)(enc ? tag : p + n);          /* a record's tag follows its text */
+    if (ioctl(hwfd, CRYPTO_AES, &a) < 0) {
+        close(hwfd);
+        hwfd = -1;
+        return -1;
+    }
+    if (!enc)
+        for (int i = 0; i < 16; i++) tag[i] = (unsigned char)(a.verified ? p[n + i] : ~p[n + i]);
+    return 0;
+}
+
+int tls_sha256 = -1, tls_sha384 = -1;
 
 void tls_setup(void)
 {
@@ -14,6 +62,7 @@ void tls_setup(void)
     register_cipher(&aes_desc);
     ltc_mp = ltm_desc;
     tls_sha256 = find_hash("sha256");
+    tls_sha384 = find_hash("sha384");
 }
 
 void tls_put16(unsigned char *p, long v) { p[0] = (unsigned char)(v / 256 % 256); p[1] = (unsigned char)(v % 256); }
@@ -61,20 +110,20 @@ void tls_alert(struct tls *t, int desc)
     tls_rec_write(t, 21, a, 2);
 }
 
-/* ---- HKDF on SHA-256 and the key schedule ---- */
+/* ---- HKDF on the suite's hash (SHA-256 or SHA-384) and the key schedule ---- */
 
-void tls_hkdf_extract(const unsigned char *salt, const unsigned char *ikm, unsigned char *out)
+void tls_hkdf_extract(int h, const unsigned char *salt, const unsigned char *ikm, long ikmlen, unsigned char *out)
 {
-    unsigned long n = 32;
-    hmac_memory(tls_sha256, salt, 32, ikm, 32, out, &n);
+    unsigned long n = hash_descriptor[h].hashsize;
+    hmac_memory(h, salt, n, ikm, (unsigned long)ikmlen, out, &n);
 }
 
 /* HKDF-Expand-Label(secret, label, ctx, n) */
-void tls_expand_label(const unsigned char *secret, const char *label, const unsigned char *ctx, long ctxlen,
+void tls_expand_label(int h, const unsigned char *secret, const char *label, const unsigned char *ctx, long ctxlen,
                       unsigned char *out, long n)
 {
-    unsigned char info[100], t[32], c;
-    long ln = strlen(label), k = 0, done = 0;
+    unsigned char info[120], t[64], c;
+    long ln = strlen(label), k = 0, done = 0, hl = (long)hash_descriptor[h].hashsize;
     tls_put16(info, n);
     info[2] = (unsigned char)(6 + ln);
     memcpy(info + 3, "tls13 ", 6);
@@ -82,49 +131,51 @@ void tls_expand_label(const unsigned char *secret, const char *label, const unsi
     info[9 + ln] = (unsigned char)ctxlen;
     if (ctxlen) memcpy(info + 10 + ln, ctx, ctxlen);
     for (c = 1; done < n; c++) {
-        hmac_state h;
-        unsigned long tl = 32;
-        hmac_init(&h, tls_sha256, secret, 32);
-        if (k) hmac_process(&h, t, 32);
-        hmac_process(&h, info, 10 + ln + ctxlen);
-        hmac_process(&h, &c, 1);
-        hmac_done(&h, t, &tl);
-        k = n - done < 32 ? n - done : 32;
+        hmac_state hs;
+        unsigned long tl = (unsigned long)hl;
+        hmac_init(&hs, h, secret, (unsigned long)hl);
+        if (k) hmac_process(&hs, t, (unsigned long)hl);
+        hmac_process(&hs, info, 10 + ln + ctxlen);
+        hmac_process(&hs, &c, 1);
+        hmac_done(&hs, t, &tl);
+        k = n - done < hl ? n - done : hl;
         memcpy(out + done, t, k);
         done += k;
     }
 }
 
-void tls_hash_now(hash_state *th, unsigned char *out)
+void tls_hash_now(int h, hash_state *th, unsigned char *out)
 {
     hash_state c = *th;
-    sha256_done(&c, out);
+    hash_descriptor[h].done(&c, out);
 }
 
 /* Derive-Secret(secret, label, transcript); th 0: the empty one */
-void tls_derive(const unsigned char *secret, const char *label, hash_state *th, unsigned char *out)
+void tls_derive(int h, const unsigned char *secret, const char *label, hash_state *th, unsigned char *out)
 {
-    unsigned char h[32];
-    if (th) tls_hash_now(th, h);
+    unsigned char d[64];
+    long hl = (long)hash_descriptor[h].hashsize;
+    if (th) tls_hash_now(h, th, d);
     else {
         hash_state e;
-        sha256_init(&e);
-        sha256_done(&e, h);
+        hash_descriptor[h].init(&e);
+        hash_descriptor[h].done(&e, d);
     }
-    tls_expand_label(secret, label, h, 32, out, 32);
+    tls_expand_label(h, secret, label, d, hl, out, hl);
 }
 
 void tls_set_key(struct tls *t, struct tls_key *k, const unsigned char *secret)
 {
     unsigned char zero[16], h[16];
-    memcpy(k->secret, secret, 32);
-    tls_expand_label(secret, "key", 0, 0, k->key, t->keylen);
-    tls_expand_label(secret, "iv", 0, 0, k->iv, 12);
+    memcpy(k->secret, secret, t->hlen);
+    tls_expand_label(t->hash, secret, "key", 0, 0, k->key, t->keylen);
+    tls_expand_label(t->hash, secret, "iv", 0, 0, k->iv, 12);
+    k->keylen = t->keylen;
     k->seq = 0;
     k->on = 1;
-    if (t->suite == 0x1301) {
+    if (t->suite != 0x1303) {
         memset(zero, 0, 16);
-        aes_setup(k->key, 16, 0, &k->aes);
+        aes_setup(k->key, t->keylen, 0, &k->aes);
         aes_ecb_encrypt(zero, h, &k->aes);
         ghash_init(&k->gcm, h);
     }
@@ -179,12 +230,13 @@ static void aesgcm(struct tls_key *k, const unsigned char *nc, const unsigned ch
                    unsigned char *p, long n, int enc, unsigned char *tag)
 {
     unsigned char j[16], ej0[16], ks[16];
-    long y[4], off, i, m;
+    long y[GHASH_WORDS], off, i, m;
+    if (hwgcm(k, nc, aad, alen, p, n, enc, tag) == 0) return;
     memcpy(j, nc, 12);
     j[12] = j[13] = j[14] = 0;
     j[15] = 1;
     aes_ecb_encrypt(j, ej0, &k->aes);
-    y[0] = y[1] = y[2] = y[3] = 0;
+    ghash_zero(y);
     ghash_add(&k->gcm, y, aad, alen);
     if (!enc) ghash_add(&k->gcm, y, p, n);
     for (off = 0; off < n; off += 16) {

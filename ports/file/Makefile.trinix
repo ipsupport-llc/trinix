@@ -1,0 +1,52 @@
+# file 5.48, without upstream's configure or makefiles (see TRINIX.md).
+file_PROGS = file
+file_MAN = doc/file.man doc/magic.man
+file_LIBSRC = \
+	src/buffer.c \
+	src/magic.c \
+	src/apprentice.c \
+	src/softmagic.c \
+	src/ascmagic.c \
+	src/encoding.c \
+	src/compress.c \
+	src/is_csv.c \
+	src/is_json.c \
+	src/is_simh.c \
+	src/is_tar.c \
+	src/readelf.c \
+	src/print.c \
+	src/fsmagic.c \
+	src/funcs.c \
+	src/apptype.c \
+	src/der.c \
+	src/cdf.c \
+	src/cdf_time.c \
+	src/readcdf.c \
+	src/swap.c \
+	src/strcasestr.c \
+	src/fmtcheck.c \
+	src/asctime_r.c \
+	src/ctime_r.c \
+	src/pread.c
+file_CLISRC = src/file.c
+
+file_DIR = ports/file
+file_OUT = $(OSO)/ports/file
+file_INCLUDE = -I $(file_DIR) -I $(file_DIR)/src
+file_DEFS = -D HAVE_CONFIG_H -D__trinix__
+file_CLIOBJ = $(file_CLISRC:%.c=$(file_OUT)/%.o)
+file_HEADERS = $(wildcard $(file_DIR)/*.h $(file_DIR)/src/*.h)
+file_MAGICSRC = $(file_DIR)/magic/Header $(file_DIR)/magic/Localstuff $(sort $(wildcard $(file_DIR)/magic/Magdir/*))
+
+$(addprefix $(file_OUT)/,$(file_LIBSRC:.c=.tas) $(file_CLISRC:.c=.tas)): $(file_OUT)/%.tas: $(file_DIR)/%.c $(file_HEADERS) $(OSHDRS) $(OUT)/trc
+	@mkdir -p $(dir $@)
+	$(TRC) $(file_DEFS) $(file_INCLUDE) -o $@ $<
+
+$(file_OUT)/file.$(X): $(file_CLIOBJ) $(file_OUT)/libport.a $(file_OUT)/magic $(OSO)/lib/crt0.o $(OSO)/lib/libc.a $(OUT)/tld
+	$(PLINK) $(file_CLIOBJ) $(file_OUT)/libport.a $(OSO)/lib/libc.a
+
+$(file_OUT)/magic: $(file_MAGICSRC)
+	@mkdir -p $(dir $@)
+	cat $(file_MAGICSRC) > $@
+# run-time data the ports suite puts beside the program (tests/ports/run.sh)
+file_DATA = magic

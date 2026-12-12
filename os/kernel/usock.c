@@ -6,7 +6,7 @@
  * (net.unix.bufsize trytes, frames taken when it is needed). A stream
  * connection is two pcbs pointing at each other; the data written on
  * one goes into the other's ring. Data is trytes, as in a pipe: the
- * core does not take it mod 256 (sockops.trytes).
+ * core preserves it without conversion.
  *
  * Names: bind() makes a socket node (T_SOCK) and keeps it referenced
  * while the socket is bound; connect() and sendto() find the bound pcb
@@ -116,7 +116,10 @@ static void pcb_free(struct upcb *u)
 static int sun_path(char *a, long alen, char *p)
 {
     long off = sizeof(int), n = alen - off;     /* sa_family_t is an int */
-    if (alen < off || *(int *)a != AF_UNIX) return -EAFNOSUPPORT;
+    if (alen < off) return -EAFNOSUPPORT;
+    int family;
+    kmemcpy(&family, a, sizeof family);
+    if (family != AF_UNIX) return -EAFNOSUPPORT;
     if (n > SUN_PATH) n = SUN_PATH;
     long k = 0;
     while (k < n && a[off + k]) { p[k] = a[off + k]; k++; }
@@ -126,7 +129,8 @@ static int sun_path(char *a, long alen, char *p)
 
 static void sun_put(char *a, long *alen, char *path, long plen)
 {
-    *(int *)a = AF_UNIX;
+    int family = AF_UNIX;
+    kmemcpy(a, &family, sizeof family);
     long off = sizeof(int);
     for (long i = 0; i < plen; i++) a[off + i] = path[i];
     a[off + plen] = 0;
@@ -413,7 +417,6 @@ static int us_pair(struct socket *a, struct socket *b)
 
 void unix_init(void)
 {
-    ops.trytes = 1;
     ops.create = us_create;
     ops.bind = us_bind;
     ops.connect = us_connect;

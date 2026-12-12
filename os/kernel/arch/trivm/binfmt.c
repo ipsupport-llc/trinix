@@ -51,6 +51,8 @@ int binfmt_load(struct proc *p, struct inode *ip, long *entry)
         return -ENOMEM;
     for (long pg = UTEXT / PAGE; pg * PAGE < tend; pg++)      /* text read-only */
         pmap_enter(p->tg->pt, pg, pmap_lookup(p->tg->pt, pg, 0), PROT_R);
+    p->tg->text_lo = UTEXT / PAGE * PAGE;
+    p->tg->text_hi = pageup(tend);
     *entry = h[1];
     return 0;
 }

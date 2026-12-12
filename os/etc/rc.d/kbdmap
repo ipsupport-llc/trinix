@@ -1,0 +1,38 @@
+# The USB keyboards' layouts (kbdmap(8)): $kbdmap_layouts, one or two
+# names in /usr/share/kbdmap (us is the kernel's own), and the chord
+# $kbdmap_switch that switches between two.
+. /etc/rc.subr
+
+name=kbdmap
+start_cmd=kbdmap_start
+stop_cmd=kbdmap_stop
+
+kbdmap_start()
+{
+    /sbin/kbdmap -s "${kbdmap_switch:-none}" $kbdmap_layouts
+}
+
+kbdmap_stop()
+{
+    /sbin/kbdmap -s none us
+}
+
+# a screen is attached: /proc/vt starts "vt N cursor ..." (vt.c). Here,
+# not in rc.subr: /etc/rc.subr is the system's own copy, which sysupdate
+# leaves as it was, while this script comes with the base.
+screen_attached()
+{
+    _vt=
+    read _vt _rest < /proc/vt 2>/dev/null
+    [ "$_vt" = vt ]
+}
+
+load_rc_config
+if [ "$kbdmap_enable" = AUTO ]; then
+    kbdmap_enable=NO
+    if screen_attached ||                                           # a screen
+       grep -q 'driver=[a-z,]*usbkbd' /proc/bus/usb 2>/dev/null; then   # or a USB keyboard
+        kbdmap_enable=YES
+    fi
+fi
+run_rc_command "$1"

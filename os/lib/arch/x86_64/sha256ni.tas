@@ -1,0 +1,229 @@
+; sha256ni.tas - x86-64: one SHA-256 block on SHA-NI, for the
+; crypto port's sha256_compress (sha2/sha256.c), which calls this
+; only when <cpuid.h> says CPUID_SHA and CPUID_SSSE3 and keeps its
+; C rounds everywhere else. The layout is the one the instructions
+; dictate: the state rides in two registers, ABEF (A in the top
+; dword, then B, E, F) and CDGH likewise; SHA256RNDS2 takes CDGH as
+; its destination, ABEF as its source and the two message-plus-K
+; dwords of its two rounds in the low half of xmm0, and leaves the
+; new ABEF in the destination - so the two state registers swap
+; roles every two rounds and swap back every four. The message
+; schedule is SHA256MSG1/SHA256MSG2 over four rolling vectors of
+; four words; PALIGNR brings the word 14 back that MSG2 needs.
+; The state in and out is eight unsigned words a..h in order.
+        .text
+        .global sha256ni_block
+
+; void sha256ni_block(unsigned *state, const unsigned char *p)
+sha256ni_block:
+        MOVDQU xmm1, 0(rdi)
+        MOVDQU xmm2, 16(rdi)
+        MOVDQA xmm7, xmm1
+        PUNPCKLQDQ xmm7, xmm2
+        PUNPCKHQDQ xmm1, xmm2
+        MOVDQA xmm2, xmm1
+        MOVDQA xmm1, xmm7
+        PSHUFD xmm1, xmm1, 27
+        PSHUFD xmm2, xmm2, 27
+        MOVDQA xmm9, xmm1
+        MOVDQA xmm10, xmm2
+        LA     rax, sha256ni_k
+        LA     rcx, sha256ni_flip
+        MOVDQA xmm8, 0(rcx)
+        ; rounds 0-3
+        MOVDQU xmm0, 0(rsi)
+        PSHUFB xmm0, xmm8
+        MOVDQA xmm3, xmm0
+        PADDD  xmm0, 0(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        ; rounds 4-7
+        MOVDQU xmm0, 16(rsi)
+        PSHUFB xmm0, xmm8
+        MOVDQA xmm4, xmm0
+        PADDD  xmm0, 16(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        ; rounds 8-11
+        MOVDQU xmm0, 32(rsi)
+        PSHUFB xmm0, xmm8
+        MOVDQA xmm5, xmm0
+        PADDD  xmm0, 32(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        ; rounds 12-15
+        MOVDQU xmm0, 48(rsi)
+        PSHUFB xmm0, xmm8
+        MOVDQA xmm6, xmm0
+        PADDD  xmm0, 48(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm3, xmm4
+        MOVDQA xmm7, xmm6
+        PALIGNR xmm7, xmm5, 4
+        PADDD  xmm3, xmm7
+        SHA256MSG2 xmm3, xmm6
+        ; rounds 16-19
+        MOVDQA xmm0, xmm3
+        PADDD  xmm0, 64(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm4, xmm5
+        MOVDQA xmm7, xmm3
+        PALIGNR xmm7, xmm6, 4
+        PADDD  xmm4, xmm7
+        SHA256MSG2 xmm4, xmm3
+        ; rounds 20-23
+        MOVDQA xmm0, xmm4
+        PADDD  xmm0, 80(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm5, xmm6
+        MOVDQA xmm7, xmm4
+        PALIGNR xmm7, xmm3, 4
+        PADDD  xmm5, xmm7
+        SHA256MSG2 xmm5, xmm4
+        ; rounds 24-27
+        MOVDQA xmm0, xmm5
+        PADDD  xmm0, 96(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm6, xmm3
+        MOVDQA xmm7, xmm5
+        PALIGNR xmm7, xmm4, 4
+        PADDD  xmm6, xmm7
+        SHA256MSG2 xmm6, xmm5
+        ; rounds 28-31
+        MOVDQA xmm0, xmm6
+        PADDD  xmm0, 112(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm3, xmm4
+        MOVDQA xmm7, xmm6
+        PALIGNR xmm7, xmm5, 4
+        PADDD  xmm3, xmm7
+        SHA256MSG2 xmm3, xmm6
+        ; rounds 32-35
+        MOVDQA xmm0, xmm3
+        PADDD  xmm0, 128(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm4, xmm5
+        MOVDQA xmm7, xmm3
+        PALIGNR xmm7, xmm6, 4
+        PADDD  xmm4, xmm7
+        SHA256MSG2 xmm4, xmm3
+        ; rounds 36-39
+        MOVDQA xmm0, xmm4
+        PADDD  xmm0, 144(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm5, xmm6
+        MOVDQA xmm7, xmm4
+        PALIGNR xmm7, xmm3, 4
+        PADDD  xmm5, xmm7
+        SHA256MSG2 xmm5, xmm4
+        ; rounds 40-43
+        MOVDQA xmm0, xmm5
+        PADDD  xmm0, 160(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm6, xmm3
+        MOVDQA xmm7, xmm5
+        PALIGNR xmm7, xmm4, 4
+        PADDD  xmm6, xmm7
+        SHA256MSG2 xmm6, xmm5
+        ; rounds 44-47
+        MOVDQA xmm0, xmm6
+        PADDD  xmm0, 176(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm3, xmm4
+        MOVDQA xmm7, xmm6
+        PALIGNR xmm7, xmm5, 4
+        PADDD  xmm3, xmm7
+        SHA256MSG2 xmm3, xmm6
+        ; rounds 48-51
+        MOVDQA xmm0, xmm3
+        PADDD  xmm0, 192(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm4, xmm5
+        MOVDQA xmm7, xmm3
+        PALIGNR xmm7, xmm6, 4
+        PADDD  xmm4, xmm7
+        SHA256MSG2 xmm4, xmm3
+        ; rounds 52-55
+        MOVDQA xmm0, xmm4
+        PADDD  xmm0, 208(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm5, xmm6
+        MOVDQA xmm7, xmm4
+        PALIGNR xmm7, xmm3, 4
+        PADDD  xmm5, xmm7
+        SHA256MSG2 xmm5, xmm4
+        ; rounds 56-59
+        MOVDQA xmm0, xmm5
+        PADDD  xmm0, 224(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        SHA256MSG1 xmm6, xmm3
+        MOVDQA xmm7, xmm5
+        PALIGNR xmm7, xmm4, 4
+        PADDD  xmm6, xmm7
+        SHA256MSG2 xmm6, xmm5
+        ; rounds 60-63
+        MOVDQA xmm0, xmm6
+        PADDD  xmm0, 240(rax)
+        SHA256RNDS2 xmm2, xmm1
+        PSHUFD xmm0, xmm0, 14
+        SHA256RNDS2 xmm1, xmm2
+        PADDD  xmm1, xmm9
+        PADDD  xmm2, xmm10
+        PSHUFD xmm1, xmm1, 27
+        PSHUFD xmm2, xmm2, 27
+        MOVDQA xmm7, xmm1
+        PUNPCKLQDQ xmm7, xmm2
+        PUNPCKHQDQ xmm1, xmm2
+        MOVDQU 0(rdi), xmm7
+        MOVDQU 16(rdi), xmm1
+        RET
+
+        .data
+        .align 16
+sha256ni_flip:
+        .byte 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12
+        .align 16
+sha256ni_k:
+        .word 1116352408, 1899447441, -1245643825, -373957723
+        .word 961987163, 1508970993, -1841331548, -1424204075
+        .word -670586216, 310598401, 607225278, 1426881987
+        .word 1925078388, -2132889090, -1680079193, -1046744716
+        .word -459576895, -272742522, 264347078, 604807628
+        .word 770255983, 1249150122, 1555081692, 1996064986
+        .word -1740746414, -1473132947, -1341970488, -1084653625
+        .word -958395405, -710438585, 113926993, 338241895
+        .word 666307205, 773529912, 1294757372, 1396182291
+        .word 1695183700, 1986661051, -2117940946, -1838011259
+        .word -1564481375, -1474664885, -1035236496, -949202525
+        .word -778901479, -694614492, -200395387, 275423344
+        .word 430227734, 506948616, 659060556, 883997877
+        .word 958139571, 1322822218, 1537002063, 1747873779
+        .word 1955562222, 2024104815, -2067236844, -1933114872
+        .word -1866530822, -1538233109, -1090935817, -965641998

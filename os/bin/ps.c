@@ -37,12 +37,19 @@ static int cmpint(const void *a, const void *b) { return *(const int *)a - *(con
 
 int main(void)
 {
-    int pids[64], n = 0;
+    int *pids = 0, n = 0, cap = 0;      /* as many as /proc lists: the kernel's table grows */
     DIR *d = opendir("/proc");
     struct dirent *e;
     if (!d) { perror("/proc"); return 1; }
-    while ((e = readdir(d)) && n < 64)
-        if (e->d_name[0] >= '0' && e->d_name[0] <= '9') pids[n++] = atoi(e->d_name);
+    while ((e = readdir(d)))
+        if (e->d_name[0] >= '0' && e->d_name[0] <= '9') {
+            if (n == cap) {
+                int *np = realloc(pids, (cap = cap ? cap * 2 : 128) * sizeof(int));
+                if (!np) { perror("ps"); return 1; }
+                pids = np;
+            }
+            pids[n++] = atoi(e->d_name);
+        }
     closedir(d);
     qsort(pids, n, sizeof(int), cmpint);
     printf("  PID  PPID  UID STATE   PAGES COMMAND\n");

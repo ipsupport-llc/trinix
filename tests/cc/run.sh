@@ -25,4 +25,10 @@ for src in tests/cc/*.c; do
         echo "ok   $n"
     fi
 done
+# what trc must refuse: a negative array size (a static assertion that
+# fails, char x[cond ? 1 : -1], must stop the build, not pass)
+printf 'typedef char must_fail[1 == 2 ? 1 : -1];\nint main(void) { return 0; }\n' > $O/negarr.c
+if out/trc -o $O/negarr.tas $O/negarr.c 2> $O/negarr.err; then echo "FAIL negative array size accepted"; fail=1
+elif grep -q "array size is negative" $O/negarr.err; then echo "ok   negative array size refused"
+else echo "FAIL negative array size: $(cat $O/negarr.err)"; fail=1; fi
 exit $fail

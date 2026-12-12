@@ -87,8 +87,8 @@ static int cconnect(char *host, int port, int https, int verify)
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
-    sa.sin_port = port;
-    sa.sin_addr.s_addr = *(long *)h->h_addr;
+    sa.sin_port = htons((in_port_t)port);
+    memcpy(&sa.sin_addr, h->h_addr, sizeof sa.sin_addr);
     sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0 || connect(sock, (struct sockaddr *)&sa, sizeof sa) < 0) {
         fprintf(stderr, "wget: %s:%d: %s\n", host, port, strerror(errno));

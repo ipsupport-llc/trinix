@@ -7,17 +7,21 @@
         .text
         .global _exit, _fork, __thread_start, read, _write, _open, close
         .global _wait, execve, getpid, sbrk, msleep, dup, pipe, chdir, mkdir
-        .global unlink, _fstat, kill, uptime, poweroff, lseek, _getcwd
+        .global unlink, _fstat, kill, _tkill, _thread_cancel, _cancel_ctl, uptime, poweroff, lseek, _getcwd
         .global procinfo, setpgid, _tcsetpgrp, dup2, getppid, rename, _ioctl
-        .global link, symlink, readlink, _lstat, _time, _sigaction
+        .global link, symlink, readlink, _lstat, _stat, _time, _sigaction
         .global __sigtramp, alarm, pause, poll, getuid, geteuid, getgid
         .global getegid, setuid, setgid, chmod, chown, umask, _access
         .global _waitopt, getpgid, _atbase, ftruncate, truncate, _utime
-        .global _futimens, _fchmod, klogctl, _statfs, remount, setjmp
+        .global _futimens, _fchmod, klogctl, _statfs, _mount60, setjmp
         .global longjmp, modalloc, modload, modunload, _socketcall, _fcntl
         .global _setsid, getsid, setresuid, setresgid, _corelimit, _rlimit
         .global _thread_create, _thread_exit, _futex, gettid, _guard, __cas, __casi
-        .extern __errno, __pthread_main
+        .global _mmap, munmap, mprotect, _sigmask, _sigsuspend, _itimer, sched_yield
+        .global _waitpid, _sigaction2, jail, jail_attach, jail_get, jail_remove
+        .global chroot, _getpriority, _setpriority, mknod, flock, _fsync
+        .global _getrealtime, _setrealtime, _fchown, _kqueue, _kevent
+        .extern __errno, __sysfail, __pthread_main
 
 _exit:   LI    a7, 1
         ECALL
@@ -73,6 +77,15 @@ _fstat:  LI    a7, 17
 kill:    LI    a7, 18
         ECALL
         J     sysret
+_tkill:  LI    a7, 105
+        ECALL
+        J     sysret
+_thread_cancel:  LI    a7, 106
+        ECALL
+        J     sysret
+_cancel_ctl:  LI    a7, 107
+        ECALL
+        J     sysret
 uptime:  LI    a7, 19
         ECALL
         J     sysret
@@ -116,6 +129,24 @@ readlink:  LI    a7, 32
         ECALL
         J     sysret
 _lstat:  LI    a7, 33
+        ECALL
+        J     sysret
+_stat:   LI    a7, 102
+        ECALL
+        J     sysret
+_getrealtime: LI a7, 103
+        ECALL
+        J     sysret
+_setrealtime: LI a7, 104
+        ECALL
+        J     sysret
+_fchown: LI    a7, 108
+        ECALL
+        J     sysret
+_kqueue: LI    a7, 109
+        ECALL
+        J     sysret
+_kevent: LI    a7, 110
         ECALL
         J     sysret
 _time:   LI    a7, 34
@@ -181,6 +212,9 @@ _fchmod:  LI    a7, 54
 _waitopt:  LI    a7, 55
         ECALL
         J     sysret
+_waitpid:  LI    a7, 85
+        ECALL
+        J     sysret
 getpgid:  LI    a7, 56
         ECALL
         J     sysret
@@ -190,7 +224,7 @@ _atbase:  LI    a7, 57
 klogctl:  LI    a7, 58
         ECALL
         J     sysret
-remount:  LI    a7, 60
+_mount60: LI    a7, 60
         ECALL
         J     sysret
 _statfs:  LI    a7, 59
@@ -236,6 +270,60 @@ gettid:  LI    a7, 74
         ECALL
         J     sysret
 _guard:  LI    a7, 75
+        ECALL
+        J     sysret
+_mmap:  LI    a7, 90
+        ECALL
+        J     sysret
+munmap:  LI    a7, 91
+        ECALL
+        J     sysret
+mprotect:  LI    a7, 92
+        ECALL
+        J     sysret
+_sigmask:  LI    a7, 93
+        ECALL
+        J     sysret
+_sigsuspend:  LI    a7, 94
+        ECALL
+        J     sysret
+_sigaction2:  LI    a7, 97
+        ECALL
+        J     sysret
+jail:     LI    a7, 98
+        ECALL
+        J     sysret
+jail_attach:  LI    a7, 99
+        ECALL
+        J     sysret
+jail_get:  LI    a7, 100
+        ECALL
+        J     sysret
+jail_remove:  LI    a7, 101
+        ECALL
+        J     sysret
+_itimer:  LI    a7, 95
+        ECALL
+        J     sysret
+sched_yield:  LI    a7, 96
+        ECALL
+        J     sysret
+chroot:  LI    a7, 77
+        ECALL
+        J     sysret
+_getpriority:  LI    a7, 78
+        ECALL
+        J     sysret
+_setpriority:  LI    a7, 79
+        ECALL
+        J     sysret
+mknod:  LI    a7, 80
+        ECALL
+        J     sysret
+flock:  LI    a7, 81
+        ECALL
+        J     sysret
+_fsync:  LI    a7, 82
         ECALL
         J     sysret
 
@@ -316,14 +404,13 @@ __casi: SEXT.W a1, a1
         RET
 
 ; a negative result: errno (per thread: __errno, os/lib/stdlib.c) and -1
+; an error: __sysfail(e) sets errno, or for ECANCELED (a cancellation
+; point of a cancelled thread) ends the thread
 sysret: BGEZ  a0, .Lsysok
         ADDI  sp, sp, -16
         SD    ra, 8(sp)
         NEG   a0, a0
-        SD    a0, 0(sp)
-        CALL  __errno
-        LD    t0, 0(sp)
-        SW    t0, 0(a0)
+        CALL  __sysfail
         LD    ra, 8(sp)
         ADDI  sp, sp, 16
         LI    a0, -1

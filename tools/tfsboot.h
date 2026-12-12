@@ -8,7 +8,11 @@
  * kernel's words, with hdr[1] its entry, hdr[2] its load address and
  * hdr[3] its size in words (a raw TRX on trivm, an ELF file in 8-byte
  * words on a binary machine). */
+#ifdef __trinix__
+#include <sys/boot.h>                  /* inside trinix (newfs, the self-build) */
+#else
 #include "../os/include/sys/boot.h"
+#endif
 
 static long *slot_of(long *bb, long s) { return bb + BB_SLOT + s * BB_SLOTW; }
 

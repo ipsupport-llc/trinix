@@ -19,6 +19,9 @@ char *strsignal(int sig);
 char *strndup(const char *s, size_t n);
 size_t strnlen(const char *s, size_t n);
 char *stpcpy(char *d, const char *s);
+size_t strlcpy(char *d, const char *s, size_t n);
+size_t strlcat(char *d, const char *s, size_t n);
+char *strsep(char **sp, const char *delim);
 char *strtok(char *s, const char *delim);
 size_t strspn(const char *s, const char *accept);
 size_t strcspn(const char *s, const char *reject);
@@ -28,4 +31,5 @@ void *memmove(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 void *memchr(const void *s, int c, size_t n);
+void *memmem(const void *h, size_t hn, const void *n, size_t nn);
 #endif

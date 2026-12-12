@@ -97,8 +97,12 @@ code runs on the machine:**
   integer code.
 - Q2 in TOOLCHAIN-TARGETS-PLAN.md keeps `lp64d` open for later.
 
-**Frame layout.** The frame pointer is always kept; tdb and crash
-reports walk it, as on trivm.
+**Frame layout.** A function that has a frame keeps s0 as its frame
+pointer. A function that calls nothing and addresses nothing off s0
+or sp (every value in registers, see "Registers by liveness" below)
+has no frame: no prologue, its body and `ret`. Nothing on riscv64
+walks the s0 chain (tdb and the emulator's crash backtrace are
+trivm's).
 
 ```
  higher   stack arguments 9, 10, ...           <- entry sp = s0
@@ -121,16 +125,88 @@ frame size, the spill depth and the saved registers are known.
 
 **Parameters:**
 
-- A parameter that regs.c gives an s-register is moved there in the
-  prologue.
+- A parameter that regs.c gives a register home is moved there from
+  its argument register, narrowed as its type's load would leave it
+  (`addiw` for an int, a mask or a shift pair for chars and shorts).
+  Its slot is not stored unless the body names it.
 - Otherwise its home is a frame slot (the save area when the function
-  is variadic) and the prologue stores it there.
+  is variadic) and the prologue stores it there, as wide as the type
+  (all eight registers, whole, in a variadic function).
+- These moves and stores, and the copies of structs passed by
+  address, are put in front of the body before the peephole pass, so
+  they are optimised with it.
+
+**Registers by liveness (tools/trc/rv64/alloc.c).** After the
+peephole, the finished function is read back as a control-flow graph
+and its candidates get registers again by liveness, the way QBE's
+allocator works on its IL (owner, 2026-12-07: QBE's ideas, trc's own
+code). Candidates are the s-registers the body names and every scalar
+frame slot (local, parameter slot, spill or temporary) loaded and
+stored only at its own offset, with one width, and never addressed
+(`addi x, s0, N`). One that is not live across a call goes to a
+caller-saved register the body never names (a2..a7, t0..t6), the
+others to s1..s11; the most used, weighted by loop depth, choose
+first; a slot that finds nothing, or is not worth a new callee-saved
+register, stays in memory. A caller-saved register that the body
+names only in moves with one variable (a parameter arriving in a3, a
+value handed to a call in a2, a parameter narrowed in place) becomes
+that variable's home, and the moves go. A promoted store becomes a move narrowed
+for its loads, a load a move. Anything the pass does not understand
+leaves the function as it was; the peephole runs once more after it.
+`TRC_NOALLOC` turns the pass off.
+
+The peephole also folds an address computed by an add into the
+displacement of the load or store that uses it, when the add's result
+is read nowhere else: `ADDI t, i, 1; ADD a0, p, t; LBU a1, 0(a0)`
+(p[i + 1]) becomes `ADD a0, p, i; LBU a1, 1(a0)`.
 
 **System calls (libc's sys.tas, not the compiler):**
 
 - `ecall` with a7 = trinix's call number, arguments in a0..a5, the
   result in a0; negative means an error, as now.
 - The numbers stay trinix's (ARCH.md Q10).
+
+**The SSA middle end (tools/trc/ir/; owner, 2026-12-07).** The
+default way through the back end since it passed the full run; it
+replaces everything above from the expression trees on, and
+`TRC_OLDBE` selects the text back end above instead. It now
+serves both byte machines: what is machine in it (registers and
+classes, calling convention, caller/callee-saved sets, frame,
+immediate range, emission) sits behind a per-target table
+(ir/mach.c), riscv64's output unchanged (proven byte for byte
+over the kernel and world when the table landed); x86-64's
+emission and measurements are in docs/PORT-X86-64.md §2:
+
+- `lower.c` turns the trees into IR: blocks of instructions on virtual
+  registers, riscv64's integer operations in a uniform form (`bin`,
+  `bini`, `set`, `ext`, `load`, `store`, `call`, `br`, ...), with the
+  value rules of the old back end (int sign-extended, unsigned char
+  zero-extended, a float's bits in an integer register). stmt.c's
+  labels, jumps and dropped branches reach it through out.c's hooks.
+  regs.c gives every eligible variable a home; the frame is laid out
+  as before (frame.c).
+- `cfg.c`: successors, predecessors, reverse postorder, dominators,
+  loop depth. `ssa.c`: pruned SSA in, parallel copies out (critical
+  edges split, a temporary only for a cycle).
+- `opt.c`, twice: copy propagation, constant folding with riscv64's
+  semantics and immediate forms, GVN down the dominator tree, load
+  forwarding within a block (not in a function that mentions
+  volatile), loop-invariant code motion into a preheader, dead code
+  (loads stay).
+- `ra.c`: graph colouring (Chaitin and Briggs) with the calling
+  convention's registers precoloured, a call defining every
+  caller-saved one, conservative coalescing (Briggs, George), moves
+  biasing the colour, spills into frame slots and another round; t6
+  is kept for large offsets.
+- `emit_rv.c` (and `emit_x86.c` for x86-64): the old frame, blocks
+  in order (unreached ones left out), a leaf with nothing in memory
+  gets no frame.
+
+`TRC_NOSSA` skips the SSA passes, `TRC_IROFF=letters` single ones (c
+copies, k constants, g GVN, l loads, m code motion, d dead code),
+`TRC_IRDUMP` prints the IR after each stage. Measured with `trivm -m
+rv64 -v` on tests/cc: 12-25% fewer instructions executed than the
+text back end above; the kernel's text 315 KB against 382 KB.
 
 ### 3.3 Instruction selection
 
@@ -292,8 +368,9 @@ the same `__riscv_float_abi_soft`.
   between a7 and the stack is contiguous; a struct over 16 bytes,
   passed by address, is copied into a frame slot by the prologue. The
   prologue moves sp in two steps (the 16 + save-area bytes, then the
-  rest) and saves ra, s0 and the s-registers regs.c handed out
-  (s1..s11); offsets beyond 12 bits go through t6.
+  rest) and saves ra, s0 and the s-registers the finished body uses
+  (s1..s11, after alloc.c); offsets beyond 12 bits go through t6. A
+  leaf with nothing in memory has no frame.
 - **Expressions** into a0; spills to frame slots by depth; calls
   evaluate every argument into a spill slot right to left, then load
   a0..a7 and the stack area (the frame reserves the most any call

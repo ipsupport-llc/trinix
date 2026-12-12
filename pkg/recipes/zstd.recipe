@@ -1,0 +1,23 @@
+# zstd, ports/zstd (ports/zstd/TRINIX.md)
+name = zstd
+version = 1.6.0
+revision = 1
+summary = Zstandard compression, decompression and integrity checks
+license = BSD-3-Clause
+homepage = https://facebook.github.io/zstd/
+machines = trivm riscv64 x86_64
+depends =
+file = bin/zstd {build}/ports/zstd/zstd.{x}
+link = bin/zstd
+file = bin/unzstd {build}/ports/zstd/zstd.{x}
+link = bin/unzstd
+file = bin/zstdcat {build}/ports/zstd/zstd.{x}
+link = bin/zstdcat
+file = share/man/man1/zstd.md out/man/man1/zstd.md
+link = share/man/man1/zstd.md
+file = share/man/man1/unzstd.md man/man1/unzstd.md
+link = share/man/man1/unzstd.md
+file = share/man/man1/zstdcat.md man/man1/zstdcat.md
+link = share/man/man1/zstdcat.md
+file = share/licenses/zstd licenses/zstd.txt
+link = share/licenses/zstd

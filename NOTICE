@@ -6,7 +6,9 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This repository also contains software by others, each under its own
 license, in the directory named:
 
-  ports/sbase      sbase (suckless Unix tools)                MIT
+  ports/sbase      sbase (suckless Unix tools; Connor Lane    MIT; parts of libutil ISC,
+                   Smith, Dimitris Papastamos, Laslo Hunhold  BSD 3-clause, MIT, their own
+                   and others)                                (licenses/sbase.txt)
   ports/deco       Demos Commander, Serge Vakulenko           MIT
   ports/neatvi     neatvi, Ali Gholami Rudi                   ISC (in its source headers)
   ports/kilo       kilo, Salvatore Sanfilippo                 BSD 2-Clause
@@ -15,17 +17,90 @@ license, in the directory named:
   ports/bzip2      bzip2, Julian Seward                       bzip2 license (BSD-style)
   ports/crypto     libtomcrypt (Tom St Denis)                 public domain or WTFPL v2
                    libtommath (Tom St Denis)                  Unlicense (public domain)
-                   parts of dropbear (Matt Johnston)          MIT-style (its LICENSE)
-  ports/dropbear   dropbear SSH (Matt Johnston and others)    MIT-style (its LICENSE)
-  ports/screen     GNU screen (Free Software Foundation)      GPL-3.0-or-later (COPYING)
+                   parts of dropbear (Matt Johnston)          as dropbear
+  ports/dropbear   dropbear SSH (Matt Johnston and others)    MIT, and BSD 2- and 3-clause
+                                                              and others in some files
+                                                              (licenses/dropbear.txt)
+  ports/screen     GNU screen (Oliver Laumann, Juergen        GPL-3.0-or-later (COPYING)
+                   Weigert, Michael Schroeder and others)
+  ports/sftp-server OpenSSH portable sftp-server              ISC and BSD-style
+                                                              (licenses/sftp-server.txt)
   ports/sqlite     SQLite (D. Richard Hipp and others)        public domain
+  ports/bc         bc and dc (Gavin D. Howard and others)    BSD-2-Clause and MIT (licenses/bc.txt)
   ports/lua        Lua (Lua.org, PUC-Rio)                     MIT (LICENSE)
-  ports/tls        Mozilla's CA certificate bundle            MPL-2.0 (the bundle only;
-                   the TLS client is trinix's own)
+  ports/tls/cacert.pem  ca-certificates: Mozilla's CA         MPL-2.0 (LICENSE.MPL; the
+                   certificate bundle                         rest of ports/tls is trinix's)
+  ports/awk        The One True Awk (Lucent Technologies,     MIT-style (LICENSE)
+                   Brian Kernighan and others)
+  ports/doas       OpenDoas and OpenBSD compatibility code  ISC and BSD-3-Clause (licenses/doas.txt)
+  ports/tcpdump   tcpdump and libpcap (the University of   BSD 3-Clause
+                   California, the Tcpdump Group and
+                   others; licenses/tcpdump.txt)
+  ports/libpcap   (the libpcap half of tcpdump)
+  ports/iperf3     iperf3 (the University of California       BSD 3-clause with LBNL's
+                   through LBNL; cJSON, Russ Cox and MIT,     terms, MIT, BSD 2- and
+                   Lucent, Eric Jackson, the University       3-clause, NCSA-style,
+                   of Illinois, OpenSSH, NetBSD)              public domain
+                                                              (licenses/iperf3.txt)
+  ports/patch      patch from OpenBSD (Larry Wall, Marc       BSD 1-clause (Larry Wall),
+                   Espie, Tobias Stoeckmann, David MacKenzie, ISC, BSD 3-clause; backupfile.c
+                   University of California, Free Software   FSF "without restriction";
+                   Foundation)                                in the sources
+  ports/jq         jq (Stephen Dolan and the jq contributors; MIT, ICU (decNumber), Lucent's
+                   decNumber by IBM; dtoa and g_fmt by David  dtoa notice, BSD 2-clause
+                   M. Gay, Lucent; Heimdal (KTH); NetBSD)     (licenses/jq.txt)
+  ports/xz         XZ Utils (the XZ Utils authors and contributors, 0BSD) (ports/xz/COPYING.0BSD)
+  ports/byacc      Berkeley Yacc (Robert Corbett, Thomas     public domain (LICENSE)
+                   Dickey, Sylvain Schmitz and contributors)
+  ports/m4         m4 from OpenBSD (the University of         BSD 3- and 2-clause, ISC;
+                   California, Marc Espie; Bison skeleton    the skeleton under Bison's
+                   copyright the Free Software Foundation)    exception (licenses/m4.txt)
+  ports/zstd       zstd (Meta Platforms, Inc. and affiliates; BSD 3-clause
+                   Yann Collet's xxhash, Tino Reichardt's    (licenses/zstd.txt)
+                   threading)
+  ports/file       file and libmagic (Ian F. Darwin,        BSD 2- and 3-clause
+                   Christos Zoulas and others)               (licenses/file.txt)
+
+os/lib/wctype.c (towlower, towupper) holds case mappings generated by
+os/lib/mkwctype.py from the Unicode Character Database (Unicode, Inc.;
+Unicode License v3, licenses/unicode.txt); the code is trinix's own.
+diff (pkg/src/diff) is trinix's own as well.
+
+The screen's font is unscii-16 by Viznut (http://viznut.fi/unscii/),
+in the public domain (licenses/unscii.txt): os/share/fonts/unscii-16.hex,
+from which tools/mkfont.py generates the kernel's built-in glyphs and
+the disks' /usr/share/vtfont/unscii-16.vtf.gz.
+
+The release's emulator builds link in libraries by others, whose
+texts their archives carry under licenses/:
+
+  musl               the C library of the Linux builds    MIT (licenses/musl.txt)
+                     (Rich Felker and others)
+  zig-compiler-rt    zig's runtime routines, in the        MIT (licenses/zig.txt)
+                     Linux builds and macOS builds made
+                     with zig cc (Zig contributors)
+  mingw-w64-runtime  the runtime of the Windows builds     BSD-style, ISC and others
+                     (the mingw-w64 project and others)    (licenses/mingw-w64-runtime.txt)
+  winpthreads        POSIX threads of the Windows builds   MIT and BSD 3-clause
+                     (the mingw-w64 project, Lockless)     (licenses/winpthreads.txt)
+
+The Windows builds also hold LLVM's compiler-rt builtins, under the
+Apache License 2.0 with LLVM Exceptions, whose exception lets object
+code embedded by compiling go without the license's notices. A macOS
+build made on a Mac links its libraries dynamically.
+
+licenses/components lists all of the above, with where each goes; a
+trinix disk has the texts of the base's in /usr/share/licenses, and a
+package brings its own (/pkg/share/licenses).
 
 `make trilm` downloads TriLM 99M (SpectraSuite, Nolano.ai; Apache 2.0)
-and converts it; the model is not in the repository. nn/trilm/NOTICE
-says what the conversion changes; both go into trinix with the model.
+and converts it, and nn/trilm/trilm.ty in trinix offers to download the
+converted model; the model is not in the repository. nn/trilm/NOTICE
+says what the conversion changes; it and nn/trilm/LICENSE are on every
+disk (/usr/share/licenses/trilm, trilm.NOTICE) and go beside the
+model in /var/db/nn.
 
-Their license files are kept next to their sources. Changes made for
-trinix are marked in the sources (mostly #ifdef __trivm__).
+Their license files are kept next to their sources (where a port has
+none, licenses/NAME.txt collects the notices from its sources'
+headers). Changes made for trinix are marked in the sources (mostly
+#ifdef __trivm__).

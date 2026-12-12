@@ -7,6 +7,7 @@
  */
 #include "../trc.h"
 #include "rv64.h"
+#include "../ir/ir.h"
 
 int rv_regof(struct node *n) { return n->kind == N_VAR && n->sym->kind == S_LOCAL ? n->sym->reg : 0; }
 
@@ -78,6 +79,18 @@ static void bin(struct node *n)
     if (n->op >= OP_EQ && n->op <= OP_GE) rv_cmp_operands(n, &ot);
     else if (n->op == OP_SHL || n->op == OP_SHR) ot = n->ty;
     uns = rv_uns(ot);
+    if (rv_regof(n->a) && !rv_simple(n->b)) {
+        /* a variable in a register on the left: the right side first (C
+         * leaves the order open, and nothing it can do changes a register
+         * variable defined), so the variable needs no temporary */
+        rv_expr(n->b);
+        if (n->op != OP_SHL && n->op != OP_SHR) rv_conv(RA0, ot, decay(n->b->ty));
+        emit("MV a1, a0");
+        rv_simple_into(n->a, RA0);
+        rv_conv(RA0, ot, decay(n->a->ty));
+        rv_binop_ab(n->op, ot, uns);
+        return;
+    }
     rv_expr(n->a);
     rv_conv(RA0, ot, decay(n->a->ty));
     rv_binop(n->op, ot, uns, n->b);
@@ -86,6 +99,7 @@ static void bin(struct node *n)
 /* branch to label when n is true (jump_if) or false */
 void rv_cond(struct node *n, int target, int jump_if)
 {
+    if (ir_on) { ir_cond(n, target, jump_if); return; }
     int skip;
     struct cval c;
     switch (n->kind) {
@@ -159,6 +173,7 @@ void rv_cond(struct node *n, int target, int jump_if)
 
 void rv_expr(struct node *n)
 {
+    if (ir_on) { ir_expr(n); return; }
     int l1, l2;
     switch (n->kind) {
     case N_NUM: case N_STR: case N_VAR:
@@ -246,6 +261,7 @@ void rv_expr(struct node *n)
 /* an expression whose value is not used */
 void rv_void(struct node *n)
 {
+    if (ir_on) { ir_void(n); return; }
     switch (n->kind) {
     case N_PREINC: case N_POSTINC: rv_incdec(n, 0, 0); return;
     case N_COMMA: rv_void(n->a); rv_void(n->b); return;

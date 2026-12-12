@@ -1,0 +1,46 @@
+# The mouse on the screen's terminals (moused(8)): selection, paste, the
+# wheel and mouse reports to programs. AUTO: when a screen is attached.
+. /etc/rc.subr
+
+name=moused
+command=/sbin/moused
+command_args=
+start_precmd=moused_prepare
+start_postcmd=moused_ready
+
+moused_prepare()
+{
+    rm -f /var/run/moused.ready
+}
+
+# up for the logins: it has /dev/mouse open (a mouse moved before that
+# is not replayed)
+moused_ready()
+{
+    _tries=0
+    while kill -0 "$1" 2>/dev/null && [ "$_tries" -lt 10 ]; do
+        [ -e /var/run/moused.ready ] && return 0
+        _tries=$((_tries + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# a screen is attached: /proc/vt starts "vt N cursor ..." (vt.c). Here,
+# not in rc.subr: /etc/rc.subr is the system's own copy, which sysupdate
+# leaves as it was, while this script comes with the base.
+screen_attached()
+{
+    _vt=
+    read _vt _rest < /proc/vt 2>/dev/null
+    [ "$_vt" = vt ]
+}
+
+load_rc_config
+if [ "$moused_enable" = AUTO ]; then
+    moused_enable=NO
+    if screen_attached; then
+        moused_enable=YES
+    fi
+fi
+run_rc_command "$1"

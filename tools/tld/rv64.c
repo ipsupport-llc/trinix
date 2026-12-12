@@ -244,8 +244,9 @@ static void shdr(FILE *f, long name, long type, long flags, long addr, long off,
 static char shnames[] = "\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab";
 
 void rv_write(char *out, long eaddr, long base, long etext, long dbase, long edata, long end,
-              int raw, int strip)
+              int raw, int strip, long pbase)
 {
+    (void)pbase;   /* only the ELF writer's -p (x86-64's kernel) */
     FILE *f = fopen(out, "wb");
     if (!f) die("cannot write", out);
     if (raw) {

@@ -5,10 +5,18 @@
 # (python3 for hashes, HMAC, Poly1305, bignums and DH; openssl for
 # AES-CTR, ChaCha20, RSA, X25519, Ed25519, ECDH and ECDSA). Files go in
 # with tfs put/putb, results come back with tfs cat/getb.
+# CRYPTO_PART=light runs the fast half, =math the bignum and public-key
+# half (run-all runs both side by side); unset, everything in one boot.
 cd "$(dirname "$0")/../.."
 fail=0
-D=out/test-crypto.img
-W=out/test-crypto
+PART=${CRYPTO_PART:-all}
+case $PART in
+all|light) N=crypto ;;
+math) N=cryptobn ;;
+*) echo "FAIL crypto: CRYPTO_PART is all, light or math"; exit 2 ;;
+esac
+D=out/test-$N.img
+W=out/test-$N
 rm -rf $W && mkdir -p $W
 OPENSSL=${OPENSSL:-openssl}
 $OPENSSL version >/dev/null 2>&1 || { echo "FAIL crypto: no openssl on the host"; exit 1; }
@@ -16,11 +24,16 @@ sh os/mkdisk.sh $D >/dev/null
 out/tfs put $D tests/lib/autologin /etc/autologin
 
 # the inputs, the guest script ($W/t.sh) and the host's answers ($W/want)
-python3 -I - "$W" "$D" "$OPENSSL" <<'EOF' || exit 1
+python3 -I - "$W" "$D" "$OPENSSL" "$PART" <<'EOF' || exit 1
 import hashlib, hmac, os, random, re, subprocess, sys
-W, D, OPENSSL = sys.argv[1], sys.argv[2], sys.argv[3]
+W, D, OPENSSL, PART = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 rnd = random.Random(int.from_bytes(os.urandom(8), 'little'))
-script, want, skip = [], [], []
+script, want, skip, ran = [], [], [], []
+
+def heavy(name):
+    return name == 'kat' or bool(re.match(r'^(bn|dh14|rsa|x25519|ecdh|ecdsa)', name))
+def use(name):
+    return PART == 'all' or heavy(name) == (PART == 'math')
 
 def run(*args, data=None):
     return subprocess.run(list(args), input=data, capture_output=True, check=True).stdout
@@ -41,6 +54,9 @@ def hfile(name, text):          # a text (hex) file
     put(wfile(name, text), '/tmp/c/' + name)
     return '@/tmp/c/' + name
 def cmd(name, line, answer=None):
+    if not use(name):
+        return
+    ran.append(name)
     script.append('cryptotest %s > /tmp/o/%s' % (line, name))
     if answer is not None:
         want.append('%s %s' % (name, answer))
@@ -52,7 +68,7 @@ def works(*args):
 
 subprocess.run(['out/tfs', 'mkdir', D, '/tmp/c'], check=True)
 subprocess.run(['out/tfs', 'mkdir', D, '/tmp/o'], check=True)
-script.append('cryptotest kat -q > /tmp/o/kat')
+cmd('kat', 'kat -q')
 
 # hashes and HMAC: lengths around the block boundaries
 lens = [0, 1, 3, 55, 56, 57, 63, 64, 65, 111, 112, 113, 127, 128, 129, 1000, 4097]
@@ -77,7 +93,7 @@ for kl, iv in [(16, rbytes(16)), (32, rbytes(16)), (16, bytes(8) + b'\xff' * 7 +
     name = 'aes%d_%s' % (kl * 8, iv[-1:].hex())
     wfile(name + '.want', ssl('enc', '-aes-%d-ctr' % (kl * 8), '-K', key.hex(), '-iv', iv.hex(), data=big))
     cmd(name, 'aesctr %s %s %s /tmp/c/%s.out' % (key.hex(), iv.hex(), bigf, name))
-    want.append('%s file' % name)
+    if use(name): want.append('%s file' % name)
 
 # ChaCha20: the RFC 8439 form (32-bit counter, 96-bit nonce) and the
 # SSH form dropbear uses (64-bit counter, 64-bit nonce). openssl's
@@ -86,12 +102,12 @@ key, nonce = rbytes(32), rbytes(12)
 if works('enc', '-chacha20', '-K', key.hex(), '-iv', bytes(16).hex(), '-in', '/dev/null'):
     wfile('chacha.want', ssl('enc', '-chacha20', '-K', key.hex(), '-iv', ((5).to_bytes(4, 'little') + nonce).hex(), data=big))
     cmd('chacha', 'chacha %s %s 5 %s /tmp/c/chacha.out' % (key.hex(), nonce.hex(), bigf))
-    want.append('chacha file')
+    if use('chacha'): want.append('chacha file')
     n8 = nonce[:8]
     for c in [0, 1]:
         wfile('chacha64_%d.want' % c, ssl('enc', '-chacha20', '-K', key.hex(), '-iv', (c.to_bytes(8, 'little') + n8).hex(), data=big))
         cmd('chacha64_%d' % c, 'chacha64 %s %s %d %s /tmp/c/chacha64_%d.out' % (key.hex(), n8.hex(), c, bigf, c))
-        want.append('chacha64_%d file' % c)
+        if use('chacha64_%d' % c): want.append('chacha64_%d file' % c)
 else:
     skip.append('chacha20')
 
@@ -288,9 +304,10 @@ open(os.path.join(W, 't.sh'), 'w').write('\n'.join(script) + '\n')
 put(os.path.join(W, 't.sh'), '/tmp/c/t.sh')
 open(os.path.join(W, 'want'), 'w').write('\n'.join(want) + '\n')
 open(os.path.join(W, 'skip'), 'w').write(' '.join(skip))
+open(os.path.join(W, 'commands'), 'w').write('\n'.join(ran) + '\n')
 EOF
 
-timeout 1800 out/trivm -q -d $D out/bios.trx > $W/console 2>&1 <<'EOS'
+timeout -k 10 1800 out/trivm -q -d $D out/bios.trx > $W/console 2>&1 <<'EOS'
 sh /tmp/c/t.sh
 EOS
 grep -q "trinix: shutdown" $W/console || { echo "FAIL crypto: trinix did not shut down"; tail -20 $W/console; fail=1; }
@@ -313,9 +330,11 @@ def fail(msg):
     print('FAIL crypto: ' + msg)
 def ssl(*args):
     return subprocess.run([OPENSSL] + list(args), capture_output=True)
-k = got('kat')
-if not k.endswith(', 0 failed') or 'FAIL' in k:
-    fail('known answers: ' + k.replace('\n', '; '))
+ran = set(open(os.path.join(W, 'commands')).read().split())
+if 'kat' in ran:
+    k = got('kat')
+    if not k.endswith(', 0 failed') or 'FAIL' in k:
+        fail('known answers: ' + k.replace('\n', '; '))
 for l in open(os.path.join(W, 'want')).read().split('\n'):
     if not l: continue
     name, w = l.split(' ', 1)
@@ -332,7 +351,7 @@ for l in open(os.path.join(W, 'want')).read().split('\n'):
                                                    (wl[i] if i < len(wl) else '-')[:100]))
 msg = os.path.join(W, 'msg')
 skip = open(os.path.join(W, 'skip')).read().split()
-if 'ed25519' not in skip:
+if 'ed25519' not in skip and 'edkey' in ran:
     sk, pk = got('edkey').split()
     open(os.path.join(W, 'nk.der'), 'wb').write(bytes.fromhex('302e020100300506032b657004220420' + sk))
     r = ssl('pkey', '-inform', 'DER', '-in', os.path.join(W, 'nk.der'), '-pubout', '-outform', 'DER')
@@ -345,6 +364,8 @@ def der(*ints):
         body += bytes([2, len(b)]) + b
     return bytes([0x30, 0x81, len(body)]) + body if len(body) > 127 else bytes([0x30, len(body)]) + body
 for bits, h in [(256, 'sha256'), (384, 'sha384'), (521, 'sha512')]:
+    if 'ecdsasign%d' % bits not in ran:
+        continue
     try:
         r, s = (int(x, 16) for x in got('ecdsasign%d' % bits).split())
     except ValueError:
@@ -354,13 +375,14 @@ for bits, h in [(256, 'sha256'), (384, 'sha384'), (521, 'sha512')]:
     v = ssl('dgst', '-' + h, '-verify', os.path.join(W, 'ea%d.pub' % bits), '-signature', p, msg)
     if v.returncode:
         fail('ecdsasign%d: openssl does not verify the signature' % bits)
-r1, r2 = got('rand1'), got('rand2')
-if len(r1) != 128 or len(r2) != 128 or r1 == r2:
-    fail('random: %s %s' % (r1, r2))
+if 'rand1' in ran:
+    r1, r2 = got('rand1'), got('rand2')
+    if len(r1) != 128 or len(r2) != 128 or r1 == r2:
+        fail('random: %s %s' % (r1, r2))
 if skip:
     print('     (crypto: openssl here has no %s; not checked)' % ', '.join(skip))
 sys.exit(bad)
 EOF
-[ $fail -eq 0 ] && echo "ok   crypto (cryptotest known answers; hashes, HMAC, AES-CTR, ChaCha20, Poly1305, bignums, DH, RSA, X25519, Ed25519, ECDH, ECDSA agree with the host)"
+[ $fail -eq 0 ] && echo "ok   $N (cryptotest known answers; hashes, HMAC, AES-CTR, ChaCha20, Poly1305, bignums, DH, RSA, X25519, Ed25519, ECDH, ECDSA agree with the host)"
 rm -f $D
 exit $fail

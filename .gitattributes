@@ -1,2 +1,4 @@
 # Windows batch files keep CRLF line ends
 *.cmd text eol=crlf
+# a compiler test of CRLF sources keeps its line ends
+tests/cc/crlf.c -text

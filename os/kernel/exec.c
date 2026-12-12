@@ -5,15 +5,23 @@
  */
 #include "kernel.h"
 
-#define ARGBUF 19683                /* argument and environment strings, trytes */
-#define MAXENV 64
+/* argument and environment strings (ARG_MAX, <limits.h>: the same
+ * numbers) and how many of each: a shell's `rm *` in a big directory */
+#ifdef __trivm__
+#define ARGBUF 177147               /* trytes: 3^11 */
+#else
+#define ARGBUF 262144               /* bytes: 256 KiB */
+#endif
+#define MAXARGS (ARGBUF / 16)       /* arguments: 11071 on trivm, 16384 */
+#define MAXENV 1024
 
 /* argument and environment strings, collected from the old image: in
  * frames of their own for each exec, since the new image is loaded
  * with the kernel lock let go (another hart may exec meanwhile) */
 struct xargs {
     char args[ARGBUF];
-    long argoff[MAXARG + 8], envoff[MAXENV];
+    long argoff[MAXARGS + 8], envoff[MAXENV];
+    long av[MAXARGS + 9], ev[MAXENV + 1];         /* the new image's argv and envp, built here */
     int argc, envc;
     long used;
 };
@@ -38,7 +46,7 @@ static int collect(struct xargs *x, long vec, long *offs, int *count, int max)
 static int add_arg(struct xargs *x, char *s, int at)
 {
     long n = kstrlen(s) + 1;
-    if (x->used + n > ARGBUF || x->argc >= MAXARG + 8) return -E2BIG;
+    if (x->used + n > ARGBUF || x->argc >= MAXARGS + 8) return -E2BIG;
     kmemcpy(x->args + x->used, s, n);
     for (int i = x->argc; i > at; i--) x->argoff[i] = x->argoff[i - 1];
     x->argoff[at] = x->used;
@@ -48,13 +56,14 @@ static int add_arg(struct xargs *x, char *s, int at)
 }
 
 static int load(struct xargs *x, char *path, int depth);
+static int load_image(struct xargs *x, char *path, struct inode *ip, long setuid, long setgid);
 
 int do_exec(char *path, long argv_va, long envp_va)
 {
     int r;
     struct xargs *x = (struct xargs *)frames_alloc((int)XPAGES);
     if (!x) return -ENOMEM;
-    if ((r = collect(x, argv_va, x->argoff, &x->argc, MAXARG)) >= 0 &&
+    if ((r = collect(x, argv_va, x->argoff, &x->argc, MAXARGS)) >= 0 &&
         (r = collect(x, envp_va, x->envoff, &x->envc, MAXENV)) >= 0 &&
         (x->argc > 0 || (r = add_arg(x, path, 0)) >= 0))
         UNLOCK_OK(r = load(x, path, 0));
@@ -98,7 +107,14 @@ static int load(struct xargs *x, char *path, int depth)
         if ((r = add_arg(x, ipath, 0)) < 0) return r;
         return load(x, ipath, depth + 1);
     }
+    return load_image(x, path, ip, setuid, setgid);
+}
 
+/* the image of ip, and the switch to it. A function of its own: its big
+ * locals (a scratch proc and tgroup, argv and envp) take the kernel
+ * stack once, not once per #! level of load()'s recursion */
+static int load_image(struct xargs *x, char *path, struct inode *ip, long setuid, long setgid)
+{
     /* 3. build the new image in a scratch process slot's page table */
     struct proc tmp;
     struct tgroup tmg;
@@ -107,7 +123,10 @@ static int load(struct xargs *x, char *path, int depth)
     tmp.tg = &tmg;
     tmg.pt = pmap_create();
     if (!tmg.pt) { iput(ip); return -ENOMEM; }
-    tmg.stack_lo = USTACK_TOP - 2 * PAGE;
+    /* the stack's first pages: the strings, the two arrays, argc and
+     * the three words above it, and two pages for the program to start in */
+    long need = x->used + (x->argc + x->envc + 6) * WORD + 2 * PAGE;
+    tmg.stack_lo = USTACK_TOP - (need + PAGE - 1) / PAGE * PAGE;
     long entry;
     int r = binfmt_load(&tmp, ip, &entry);        /* arch/<machine>/binfmt.c */
     iput(ip);
@@ -120,7 +139,7 @@ static int load(struct xargs *x, char *path, int depth)
     /* 4. stack: strings, argv[], envp[], then argc, argv, envp */
     long sp = USTACK_TOP - (x->used + (WORD - 1)) / WORD * WORD - WORD;
     long strbase = sp;
-    long av[MAXARG + 9], ev[MAXENV + 1];
+    long *av = x->av, *ev = x->ev;
     if (copyout(&tmp, strbase, x->args, x->used) < 0) { uvm_free(&tmp); return -ENOMEM; }
     for (int i = 0; i < x->argc; i++) av[i] = strbase + x->argoff[i];
     av[x->argc] = 0;
@@ -141,10 +160,13 @@ static int load(struct xargs *x, char *path, int depth)
 
     /* 5. commit */
     uvm_free(cur);
+    mm_free(cur->tg);                             /* the old image's mappings */
     cur->tg->pt = tmg.pt;
     cur->tg->heap_lo = tmg.brk;
     cur->tg->brk = tmg.brk;
     cur->tg->stack_lo = tmg.stack_lo;
+    cur->tg->text_lo = tmg.text_lo;               /* the text: never copy-on-write (mem.c cow_page) */
+    cur->tg->text_hi = tmg.text_hi;
     arch_exec_frame(cur, entry, sp);
     char *last = path;
     for (char *s = path; *s; s++) if (*s == '/' && s[1]) last = s + 1;
@@ -158,6 +180,7 @@ static int load(struct xargs *x, char *path, int depth)
     }
     sig_exec_reset(cur);
     cur->ctid = 0;                                /* a thread's join word is in the old image */
+    cur->cancel = 0;                              /* a new program: enabled, nothing asked (POSIX) */
     if (setuid >= 0) cur->uid = (int)setuid;
     if (setgid >= 0) cur->gid = (int)setgid;
     cur->suid = cur->uid;                         /* the saved ids, as POSIX */

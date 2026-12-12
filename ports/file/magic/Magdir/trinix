@@ -1,0 +1,28 @@
+# trinix: file(1) magic for trinix's own formats (ports/file/TRINIX.md)
+
+# A TRX executable inside trivm is trytes. Word 0 is 3^14 = 4782969,
+# whose three trytes are 0, 243, 0; in the byte view they are
+# 00 C3 B3 00. Later words do not sit at fixed byte offsets, since a
+# tryte's byte view is one to three bytes.
+0	string		\0\xC3\xB3\0	trivm TRX executable
+!:mime	application/x-trx
+!:ext	trx
+
+# A trivm TFS disk image on a host is 729-word blocks of 8-byte BCT
+# words. A new image's superblock is block 973 (byte 5674536); word 0
+# is 1594325, whose BCT bytes are 06 00 00 04 00 00 00 00. The first format
+# had it at block 244 (byte 1423008).
+5674536	string		\006\0\0\004\0\0\0\0	trivm TFS file system image
+!:mime	application/x-tfs
+1423008	string		\006\0\0\004\0\0\0\0	old trivm TFS file system image
+!:mime	application/x-tfs
+
+# The binary TFS of riscv64 and x86_64 has 4096-byte blocks. Its
+# superblock is block 257 (byte 1052672), and word 0 is the little-endian
+# word "TFS9" followed by four zero bytes.
+1052672	string		TFS9\0\0\0\0	trinix binary TFS file system image
+!:mime	application/x-tfs
+
+# Package (.tpk) and base-set (.tbase) archives are gzip'd tar archives;
+# their trinix-specific first members are inside the compressed stream,
+# so no uncompressed byte pattern identifies them reliably.

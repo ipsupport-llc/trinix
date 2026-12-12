@@ -1,0 +1,11 @@
+level 1 round trip passed
+unzstd decoded by name
+repeated data round trip passed
+level 19 round trip passed
+good stream passed -t
+damaged stream rejected
+zstdcat decoded two frames
+pipe round trip passed
+listing reported the frame
+host archive matched
+level 19 compression matched host stream

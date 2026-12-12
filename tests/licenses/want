@@ -1,0 +1,37 @@
+# tests/licenses/want - every component of licenses/components and where it goes
+# (its in field), kept by hand: the suite compares the manifest with it, so
+# a component dropped or moved there fails until this list says so too
+sbase base
+deco base
+neatvi base
+pdpmake base
+zlib base
+bzip2 base
+libtomcrypt base
+libtommath base
+dropbear base
+sftp-server base
+sqlite base
+ca-certificates base
+unicode base
+kilo package kilo
+bc package bc
+lua package lua
+screen package screen
+awk package awk
+patch package patch
+doas package doas
+tcpdump package tcpdump
+iperf3 package iperf3
+jq package jq
+xz package xz
+byacc package byacc
+m4 package m4
+zstd package zstd
+file package file
+trilm model trivm riscv64
+musl emulator zig-linux
+zig-compiler-rt emulator zig-linux zig-macos
+mingw-w64-runtime emulator llvm-mingw
+winpthreads emulator llvm-mingw
+unscii base

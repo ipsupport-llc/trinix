@@ -1,0 +1,6 @@
+. /etc/rc.subr
+name=qemu_ga
+command=/sbin/qemu-ga
+
+load_rc_config
+run_rc_command "$1"
